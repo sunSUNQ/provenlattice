@@ -147,11 +147,18 @@ UNINITIALIZED_USE_KEY = "uninit"
 # number, for the same reason `mismatch`/`uninit` are names.
 INVALID_FREE = "invalid_free"
 INVALID_FREE_KEY = "invalid_free"
+# M9-B (parent #140): buffer *content* read before any provable content write.
+# Distinct from M9's `uninitialized_use` (local scalars/pointers via #84 facts).
+# This query reads the frozen `buffer_extent_v1` / `memory_access_v1` facts (the
+# same bundle B2 reads) plus `control_position_v1`. Named key, no matrix number,
+# exactly like `uninitialized_use`.
+UNINITIALIZED_BUFFER = "uninitialized_buffer"
+UNINITIALIZED_BUFFER_KEY = "uninit_buffer"
 QUERY_NAMES = (
     RESOURCE_LIFETIME, LOCK_ORDER, RACE_CONDITION,
     NULL_FLOW, USE_AFTER_FREE, DOUBLE_FREE, TAINT_PATH, ERROR_HANDLING,
     MISMATCHED_FREE, INTEGER_OVERFLOW, OUT_OF_BOUNDS_WRITE, OUT_OF_BOUNDS_READ,
-    UNINITIALIZED_USE, INVALID_FREE,
+    UNINITIALIZED_USE, INVALID_FREE, UNINITIALIZED_BUFFER,
 )
 
 # The matrix keys the stage 6 queries answer. `taint_path` has no matrix family:
@@ -533,6 +540,12 @@ _MISSING_OOB_RELEASE_SCOPE = (
 _LOCAL_ACCESS_KEY = "local_access_v1"
 _LOCAL_DECLARATION_KEY = "local_declaration_v1"
 _CONTROL_POSITION_KEY = "control_position_v1"
+_MISSING_BUFFER_INIT_WRITE = (
+    "the buffer's write-through events: an indirect write (pointer offset, "
+    "memcpy length, external callee) and a brace initializer are not modelled "
+    "as a per-element cover, so an element read stays explicit (maybe/unknown) "
+    "rather than being claimed definitely initialized"
+)
 
 # Matrix grades, used only for *selection* (see Candidate.rank_key). The grade
 # column was carried in defect_patterns.toml from the start but nothing read it,
@@ -719,6 +732,7 @@ def run(
         STATE_MACHINE: state_machine,
         UNINITIALIZED_USE: uninitialized_use,
         INVALID_FREE: invalid_free,
+        UNINITIALIZED_BUFFER: uninitialized_buffer,
     }
     try:
         function = functions[query]
@@ -9681,6 +9695,341 @@ def uninitialized_use(
         coverage=coverage, truncated=truncated,
     )
 
+
+# ----------------------------------------------------------------------
+# M9-B (issue-pilot #145): uninitialized buffer content
+#
+# A buffer element read (READ/RMW through a subscript or pointer offset) before
+# any provable content write covers it. Pure reader of the frozen
+# `buffer_extent_v1` / `memory_access_v1` facts (the same bundle B2 reads), plus
+# the `control_position_v1` facts M9 reads. No source re-parse, no second extent
+# model, no per-element points-to.
+#
+# Buffer element accesses ARE contiguous CFG nodes (unlike M9's scalar carriers,
+# which hang off control points), so "covered" is a dominance question over the
+# published CONTROL_REACHES adjacency: a same-object cover-write that lies on
+# every path to the read is a definite initialization.
+#
+# `unknown_write_through` is a *pointer-alias* gap, not a *control-flow* gap: it
+# says some indirect write may exist, not that the CFG is incomplete. It is read
+# for the "no direct cover" arm (where an invisible write could have initialized
+# the element) but never blocks the dominance of a direct subscript write.
+
+
+_UNINIT_BUFFER_WRITE_KINDS = frozenset({"subscript", "pointer_offset"})
+_UNINIT_BUFFER_JUMP_REASONS = frozenset({"goto", "partial_parse", "macro"})
+_CALLOC_LIKE = frozenset({"calloc", "reallocarray"})
+
+
+def _uninit_buffer_key(event: Mapping[str, Any]) -> str | None:
+    """The buffer object a fact names: ``(owner, plain decl, scope byte)``.
+
+    `scoped_decl` carries the declaration byte for locals; globals/fields keep a
+    plain `decl` with no byte. The key never joins on the spelling alone.
+    """
+    fact = _annotation_fact(event, MEMORY_ACCESS_KEY)
+    if fact is None:
+        return None
+    obj = fact.get("object") or {}
+    decl = str(obj.get("decl", ""))
+    if not decl:
+        return None
+    scope = _scope_byte(obj.get("scoped_decl")) if obj.get("scoped_decl") else None
+    return f"{event.get('owner_symbol_id')}|{decl}|{scope}"
+
+
+def _uninit_buffer_record(
+    event: Mapping[str, Any],
+    annotations: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """One buffer operation, from the buffer fact (not the carrier event type)."""
+    fact = _uninit_fact(annotations, MEMORY_ACCESS_KEY)
+    if fact is None:
+        return None
+    access = str(fact.get("access", ""))
+    kind = str(fact.get("kind", ""))
+    if access not in {"READ", "WRITE", "READ_MODIFY_WRITE"}:
+        return None
+    if kind not in _UNINIT_BUFFER_WRITE_KINDS:
+        return None
+    position = _uninit_fact(annotations, _CONTROL_POSITION_KEY)
+    return {
+        "fact": dict(fact),
+        "event_id": str(_uninit_field(event, "event_id", "") or ""),
+        "event_type": str(_uninit_field(event, "event_type", "") or ""),
+        "access": access,
+        "kind": kind,
+        "status": str(fact.get("status", "")),
+        "constant": fact.get("constant"),
+        "object": dict(fact.get("object") or {}),
+        "owner_symbol_id": str(_uninit_field(event, "owner_symbol_id", "") or ""),
+        "relative_path": str(
+            _uninit_field(event, "relative_path", "")
+            or annotations.get("relative_path", "") or ""),
+        "start_line": _uninit_number(_uninit_field(event, "start_line", 0)) or 0,
+        "end_line": _uninit_number(_uninit_field(event, "end_line", 0)) or 0,
+        "start_byte": _uninit_number(_uninit_field(event, "start_byte", 0)),
+        "position": dict(position) if position is not None else None,
+        "contexts": _uninit_contexts(position) if position is not None else (),
+    }
+
+
+def _uninit_buffer_candidate(
+    record: Mapping[str, Any],
+    state: str,
+    reasons: Collection[str],
+    *,
+    names: Mapping[str, str] | None,
+) -> Candidate:
+    """One uninitialized/maybe buffer-content candidate."""
+    obj = record["object"]
+    name = _object_display_name(obj)
+    return Candidate(
+        defect_key=UNINITIALIZED_BUFFER_KEY,
+        query=UNINITIALIZED_BUFFER,
+        subject={
+            "kind": "buffer_content",
+            "name": name,
+            "decl": obj.get("decl", ""),
+            "member": obj.get("member", ""),
+            "storage": obj.get("storage", ""),
+            "type": obj.get("type", ""),
+            "scoped_decl": obj.get("scoped_decl", ""),
+            "owner_symbol_id": record.get("owner_symbol_id", ""),
+        },
+        anchor=record["event_id"],
+        discriminator=(
+            f"{UNINITIALIZED_BUFFER_KEY}|{record.get('owner_symbol_id', '')}|"
+            f"{obj.get('decl', '')}|{record.get('event_id', '')}"
+        ),
+        resolution_status=(
+            "resolved" if state == _UNINIT_DEFINITE else "ambiguous"
+        ),
+        confidence=1.0 if state == _UNINIT_DEFINITE else 0.4,
+        facts=(_point_fact(record["event_id"], record, names),),
+        uncertain_facts=(),
+        paths=(),
+        source_evidence=(_span(record),),
+        missing_evidence=(_MISSING_BUFFER_INIT_WRITE,),
+        metadata={
+            "state": state,
+            "access": record["access"],
+            "kind": record["kind"],
+            "index": record.get("constant"),
+            "coverage_reasons": sorted(reasons),
+            "anchor_span": {
+                "relative_path": record.get("relative_path", ""),
+                "start_line": record.get("start_line", 0),
+                "end_line": record.get("end_line", 0),
+            },
+            "methods": [item for item in
+                        (_method_name(record, names),) if item],
+            "flow_class": "buffer_initialization",
+            "reach": "",
+            "path_recorded": False,
+            "paths_truncated": False,
+            "exit_point": "",
+        },
+    )
+
+
+def uninitialized_buffer(
+    events: Iterable[Any],
+    edges: Iterable[Any],
+    *,
+    subject: str | None = None,
+    identity: bool = True,
+    max_hops: int = 64,
+    max_paths: int = 8,
+    max_candidates: int = 20,
+    names: Mapping[str, str] | None = None,
+    defect_keys: Collection[str] | None = None,
+) -> DefectQueryResult:
+    """M9-B: buffer element read before any provable content write.
+
+    Reuses the frozen buffer fact bundle B2 reads and the CONTROL_REACHES
+    adjacency M9 walks. States:
+
+    * ``uninitialized`` -- no prior cover reaches the read on any path;
+    * ``maybe_uninitialized`` -- a cover reaches the read on some path, not all;
+    * ``initialized`` -- a prior cover (direct write, calloc, or a prior memset)
+      reaches on every path, so no candidate;
+    * ``unknown`` -- a dynamic/non-constant index, an incomplete control
+      position (goto/macro), or a write-through signal with no direct cover
+      (memcpy / unknown alias) -- explicit coverage, never silent safety.
+
+    V1 non-goals: memory_length write-throughs other than a prior `memset` are
+    not per-element covers (`memcpy` copies unknown content); non-constant
+    indices and dynamic extents are not judged; VLA/flexible/multidimensional
+    arrays, array brace initializers, and cross-function write-through are
+    `unknown`. The `unknown_write_through` pointer-alias gap never blocks the
+    dominance of a direct subscript write, because it is a flow gap, not a
+    control-flow gap.
+    """
+    wanted = _wanted(UNINITIALIZED_BUFFER_KEY, defect_keys)
+    adjacency = _uninit_control_adjacency(edges)
+    roots = _uninit_cfg_roots(adjacency)
+
+    # Buffer access records grouped by object key; a calloc/memset zero-init
+    # node, keyed by (owner, plain decl) -> list of CFG event ids, ordered so
+    # the join is decided by CFG reachability (a zeroing node that reaches the
+    # read on the published CFG is the one that actually initialized it).
+    by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    zeroing_nodes: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for event in events:
+        annotations = _uninit_annotations(event)
+        event_type = str(_uninit_field(event, "event_type", "") or "")
+        owner = str(_uninit_field(event, "owner_symbol_id", "") or "")
+        matched = str(_uninit_field(event, "matched_name", "") or "")
+        event_id = str(_uninit_field(event, "event_id", "") or "")
+        if event_type == "ALLOC":
+            extent = _annotation_fact(event, BUFFER_EXTENT_KEY)
+            if extent is not None and extent.get("source") == "allocation":
+                decl = str((extent.get("object") or {}).get("decl", ""))
+                if decl and matched in _CALLOC_LIKE and event_id:
+                    zeroing_nodes[(owner, decl)].append(event_id)
+            continue
+        if event_type == "CALL":
+            fact = _uninit_fact(annotations, MEMORY_ACCESS_KEY)
+            if (
+                fact is not None
+                and fact.get("kind") == "memory_length"
+                and str(fact.get("function", "")) == "memset"
+            ):
+                decl = str((fact.get("object") or {}).get("decl", ""))
+                if decl and event_id:
+                    zeroing_nodes[(owner, decl)].append(event_id)
+            continue
+        record = _uninit_buffer_record(event, annotations)
+        if record is None:
+            continue
+        key = _uninit_buffer_key(event)
+        if key is None:
+            continue
+        by_key[key].append(record)
+
+    counts = {
+        "objects": 0, "reads": 0, "reads_initialized": 0,
+        "reads_uninitialized": 0, "reads_maybe": 0, "reads_unknown": 0,
+        "dynamic_index": 0,
+    }
+    candidates: list[Candidate] = []
+    for key in sorted(by_key):
+        records = sorted(by_key[key],
+                         key=lambda r: (r.get("start_byte") or 0, r["event_id"]))
+        reads = [r for r in records
+                 if r["access"] in {"READ", "READ_MODIFY_WRITE"}]
+        writes = [
+            r for r in records
+            if r["access"] in {"WRITE", "READ_MODIFY_WRITE"}
+            and r["kind"] in _UNINIT_BUFFER_WRITE_KINDS
+            and r.get("status") == "constant"
+        ]
+        if not reads:
+            continue
+        counts["objects"] += 1
+        for read in reads:
+            counts["reads"] += 1
+            obj = read["object"]
+            if subject is not None and subject not in {
+                str(obj.get("decl", "")),
+                str(obj.get("member", "")),
+                _object_display_name(obj),
+            }:
+                continue
+            if read.get("status") != "constant":
+                counts["dynamic_index"] += 1
+                continue
+            read_id = read["event_id"]
+            read_start = read.get("start_byte") or 0
+            plain = str(obj.get("decl", ""))
+
+            # Control-flow gap (goto/macro/partial parse) makes the CFG
+            # unreliable for dominance; fail closed to unknown.
+            position = read.get("position")
+            control_gap = False
+            write_through_signal = False
+            if isinstance(position, Mapping):
+                if position.get("status") == "unreachable":
+                    continue
+                for reason in position.get("coverage_reasons") or ():
+                    reason = str(reason)
+                    if reason in _UNINIT_BUFFER_JUMP_REASONS:
+                        control_gap = True
+                    elif reason == "unknown_write_through":
+                        write_through_signal = True
+
+            prior_writes = [
+                w for w in writes
+                if w["event_id"] != read_id
+                and (w.get("start_byte") or 0) < read_start
+            ]
+            reaching = [
+                w for w in prior_writes
+                if _uninit_cfg_reaches(adjacency, (w["event_id"],), read_id)
+            ]
+            dominated = bool(reaching) and not _uninit_cfg_reaches(
+                adjacency, roots, read_id,
+                blocked=frozenset(w["event_id"] for w in reaching),
+            )
+
+            if control_gap:
+                state = _UNINIT_UNKNOWN
+                reasons = {"control_flow_gap"}
+            elif dominated:
+                counts["reads_initialized"] += 1
+                continue
+            elif reaching:
+                state = _UNINIT_MAYBE
+                reasons = {"partial_write"}
+            else:
+                # No direct cover. A calloc/memset zero-init node that reaches
+                # the read on the published CFG makes the element definitely
+                # initialized (that node dominates). A write-through signal
+                # (memcpy or unknown alias) means an invisible write may have
+                # occurred, so the read is unknown rather than definitely
+                # uninitialized.
+                zeroed = any(
+                    zd != read_id
+                    and _uninit_cfg_reaches(adjacency, (zd,), read_id)
+                    for zd in zeroing_nodes.get((read["owner_symbol_id"], plain), ())
+                )
+                if zeroed:
+                    counts["reads_initialized"] += 1
+                    continue
+                if write_through_signal:
+                    state = _UNINIT_UNKNOWN
+                    reasons = {"unknown_write_through"}
+                else:
+                    state = _UNINIT_DEFINITE
+                    reasons = set()
+
+            if state == _UNINIT_DEFINITE:
+                counts["reads_uninitialized"] += 1
+            elif state == _UNINIT_MAYBE:
+                counts["reads_maybe"] += 1
+            else:
+                counts["reads_unknown"] += 1
+            if not wanted:
+                continue
+            candidates.append(_uninit_buffer_candidate(
+                read, state, reasons, names=names))
+
+    candidates.sort(key=Candidate.rank_key)
+    truncated = len(candidates) > max_candidates
+    coverage = {
+        "uninit_buffer_population": dict(sorted(counts.items())),
+        "uninit_buffer_candidates": len(candidates),
+        "uninit_buffer_candidates_by_key": _count_by_key(candidates),
+        "max_hops": max_hops,
+        "max_paths": max_paths,
+        "semantic_edges": sum(len(item) for item in adjacency.values()),
+    }
+    return DefectQueryResult(
+        query=UNINITIALIZED_BUFFER,
+        candidates=tuple(candidates[:max_candidates]),
+        coverage=coverage, truncated=truncated,
+    )
 
 def candidate_evidence(
     candidate: Candidate,

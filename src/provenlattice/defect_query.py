@@ -85,6 +85,7 @@ CATEGORY_QUERIES: dict[str, tuple[tuple[str, dict[str, object]], ...]] = {
         # with no memory sink is not one of its shapes -- exactly the frozen
         # category contract. `--type integer_overflow` and `--type all` stay put.
         (defect.INTEGER_OVERFLOW, {}),
+        (defect.UNINITIALIZED_BUFFER, {}),
     ),
     "concurrency": (
         (defect.RACE_CONDITION, {}),
