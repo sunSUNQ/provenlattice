@@ -175,12 +175,22 @@ class CppExtractor:
             self.local_callables.add(short_name)
         if node.type == "function_definition":
             self._collect_parameter_callables(declarator)
-        self.scope.append((short_name, kind))
+        # E3-M1: push every explicit_scope segment so owner() inside an
+        # out-of-line member definition matches the symbol's qualified_name
+        # (e.g. `void Foo::bar(){}` body owner == "Foo.bar"). In-line members
+        # have an empty explicit_scope, so this degenerates to the old
+        # single-element push and stays behavior-identical for them.
+        # (Frozen design writes scope.append((*[...], (short_name, kind))),
+        # which would nest the tuples into a single scope item; extend with
+        # the same element list realizes the design's stated semantics:
+        # N+1 flat scope entries, N+1 pops.)
+        self.scope.extend((*[(part, kind) for part in explicit_scope], (short_name, kind)))
         body = node.child_by_field_name("body")
         if body:
             for child in body.named_children:
                 self._walk(child)
-        self.scope.pop()
+        for _ in range(len(explicit_scope) + 1):
+            self.scope.pop()
         if node.type in {"declaration", "field_declaration"}:
             # Variable initializers can contain calls (`int x = f();`); walk
             # only the initializer values so they are captured, owned by the

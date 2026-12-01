@@ -3,6 +3,24 @@
 所有已发布里程碑按时间倒序记录。tag 命名遵循 `provenlattice-*` 前缀约定；
 各阶段的"已完成 / 明确未包含"以对应发布文档为准（`docs/releases/`）。
 
+## Unreleased — E3：C++ 类外成员定义 owner 对齐（issue-pilot#156）
+
+- `parsing/cpp.py`：类外成员定义（`void Foo::bar(){}`）体内调用点的
+  `source_qualified_name` 从短名（`bar`）对齐为定义节点 qualified_name
+  （`Foo.bar`），CALLS caller 不再解析失败回退 File 节点。
+- `resolver.py`：File 回退路径 additive 诊断 metadata
+  （`owner_fallback="file"` + `intended_source`）；只记录，不参与解析选择、
+  候选阶梯或缓存复用判定。
+- `PARSER_FACTS_VERSION` 2→3（parse-time 事实契约版本）：首次
+  `incremental_update` 自动走 cache-upgrade 全量重解析，无需人工全量重建；
+  `CALL_KIND_VERSION` 不动（resolve-time 分类语义未变）。
+- **预期 ID 变化**：owner=File 的 C++ 引用 `raw_reference_id` 与 CALLS
+  `edge_id`（source.id 由 File 节点变为真实函数节点）随之变化；symbol_id、
+  callee 侧 edge_id、nodes 行数不变。规模口径见 issue-pilot#156 B5-5。
+- **回滚**：revert 本 PR 并回退 `PARSER_FACTS_VERSION`（回退部署须保证版本号
+  与缓存版本一致，见增量快路径门 `_parser_facts_current`）；随后全量重建
+  索引即与回退前语义一致。
+
 ## ProvenLattice 1.7.0 — 并发图谱事实与缺陷精度（2026-11-05）
 
 > 状态：待发布（tag 待 Owner 确定；基线 commit `2cb54466`）。PyPI 发布独立决策。
