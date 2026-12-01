@@ -9707,18 +9707,29 @@ def uninitialized_use(
 #
 # Buffer element accesses ARE contiguous CFG nodes (unlike M9's scalar carriers,
 # which hang off control points), so "covered" is a dominance question over the
-# published CONTROL_REACHES adjacency: a same-object cover-write that lies on
-# every path to the read is a definite initialization.
+# published CONTROL_REACHES adjacency: a same-object cover (a direct write with
+# the *same* constant index, a calloc zero-init, or a memset that reaches the
+# element) lies on every path to the read. A cover that reaches only some paths
+# is `maybe_uninitialized`; no reaching cover is `uninitialized` unless a
+# write-through signal (memcpy / unknown alias) makes the honest answer
+# `unknown`.
 #
 # `unknown_write_through` is a *pointer-alias* gap, not a *control-flow* gap: it
 # says some indirect write may exist, not that the CFG is incomplete. It is read
-# for the "no direct cover" arm (where an invisible write could have initialized
-# the element) but never blocks the dominance of a direct subscript write.
+# only on the "no direct cover" arm, never to block the dominance of a direct
+# cover.
 
 
 _UNINIT_BUFFER_WRITE_KINDS = frozenset({"subscript", "pointer_offset"})
 _UNINIT_BUFFER_JUMP_REASONS = frozenset({"goto", "partial_parse", "macro"})
-_CALLOC_LIKE = frozenset({"calloc", "reallocarray"})
+# `reallocarray` does NOT zero its allocation; only `calloc` is a zero-init
+# allocator. Keeping the two apart is what stops
+# `reallocarray(NULL, 4, 1); return p[0];` from being read as initialized.
+_CALLOC_LIKE = frozenset({"calloc"})
+# `std::memset` is the exact C++ spelling the buffer layer publishes; a bare
+# user-namespace `memset` is not the memory API's zeroing contract.
+_MEMSET_SPELLINGS = frozenset({"memset", "std::memset"})
+_CHAR_TYPES = frozenset({"char", "signed char", "unsigned char"})
 
 
 def _uninit_buffer_key(event: Mapping[str, Any]) -> str | None:
@@ -9805,7 +9816,9 @@ def _uninit_buffer_candidate(
         resolution_status=(
             "resolved" if state == _UNINIT_DEFINITE else "ambiguous"
         ),
-        confidence=1.0 if state == _UNINIT_DEFINITE else 0.4,
+        # Candidate-grade band, matching the other memory queries (resolved
+        # evidence-resolution status is not a calibrated probability).
+        confidence=0.5 if state == _UNINIT_DEFINITE else 0.4,
         facts=(_point_fact(record["event_id"], record, names),),
         uncertain_facts=(),
         paths=(),
@@ -9852,53 +9865,75 @@ def uninitialized_buffer(
 
     * ``uninitialized`` -- no prior cover reaches the read on any path;
     * ``maybe_uninitialized`` -- a cover reaches the read on some path, not all;
-    * ``initialized`` -- a prior cover (direct write, calloc, or a prior memset)
-      reaches on every path, so no candidate;
-    * ``unknown`` -- a dynamic/non-constant index, an incomplete control
-      position (goto/macro), or a write-through signal with no direct cover
+    * ``initialized`` -- a prior cover (a same-index direct write, calloc, or a
+      memset that reaches the element) lies on every path, so no candidate;
+    * ``unknown`` -- a non-char element, a brace initializer, a dynamic index,
+      an incomplete control position (goto/macro), or a write-through signal
       (memcpy / unknown alias) -- explicit coverage, never silent safety.
 
-    V1 non-goals: memory_length write-throughs other than a prior `memset` are
-    not per-element covers (`memcpy` copies unknown content); non-constant
-    indices and dynamic extents are not judged; VLA/flexible/multidimensional
-    arrays, array brace initializers, and cross-function write-through are
-    `unknown`. The `unknown_write_through` pointer-alias gap never blocks the
-    dominance of a direct subscript write, because it is a flow gap, not a
-    control-flow gap.
+    V1 non-goals (each an explicit reason, never silent safety): memcpy
+    write-throughs are not per-element covers (unknown source content);
+    non-constant indices and dynamic extents are not judged; VLA/flexible/
+    multidimensional arrays, array brace initializers, and cross-function
+    write-through are `unknown`.
     """
     wanted = _wanted(UNINITIALIZED_BUFFER_KEY, defect_keys)
     adjacency = _uninit_control_adjacency(edges)
     roots = _uninit_cfg_roots(adjacency)
 
-    # Buffer access records grouped by object key; a calloc/memset zero-init
-    # node, keyed by (owner, plain decl) -> list of CFG event ids, ordered so
-    # the join is decided by CFG reachability (a zeroing node that reaches the
-    # read on the published CFG is the one that actually initialized it).
+    # Buffer access records grouped by scoped object key; zero-init facts and
+    # write-through facts are keyed by (owner, plain decl) because a heap
+    # pointer's memory-API CALL object publishes no `scoped_decl` while the
+    # dereference object does. A shadowed same-name buffer is detected via
+    # scope_multiset and handled fail-closed (no cross-scope cover).
     by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    zeroing_nodes: dict[tuple[str, str], list[str]] = defaultdict(list)
+    declarations: dict[str, Mapping[str, Any]] = {}
+    scope_multiset: dict[tuple[str, str], set[int | None]] = defaultdict(set)
+    # calloc zero-init nodes, keyed (owner, plain decl) -> event ids.
+    calloc_nodes: dict[tuple[str, str], list[str]] = defaultdict(list)
+    # memset zero-init nodes, keyed (owner, plain decl) -> (event_id, length).
+    memset_nodes: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
+    # memcpy write-through nodes, keyed (owner, plain decl) -> event ids. A
+    # memcpy copies unknown content, so it is a write-through signal, not a cover.
+    memcpy_nodes: dict[tuple[str, str], list[str]] = defaultdict(list)
     for event in events:
         annotations = _uninit_annotations(event)
         event_type = str(_uninit_field(event, "event_type", "") or "")
         owner = str(_uninit_field(event, "owner_symbol_id", "") or "")
         matched = str(_uninit_field(event, "matched_name", "") or "")
         event_id = str(_uninit_field(event, "event_id", "") or "")
+        if event_type == "DECLARATION":
+            fact = _uninit_fact(annotations, _LOCAL_DECLARATION_KEY)
+            if fact is not None:
+                token = str(fact.get("declaration") or "")
+                if token:
+                    declarations[token] = fact
+                    decl = str(fact.get("decl") or "")
+                    scope = _scope_byte(token)
+                    if decl:
+                        scope_multiset[(owner, decl)].add(scope)
+            continue
         if event_type == "ALLOC":
             extent = _annotation_fact(event, BUFFER_EXTENT_KEY)
             if extent is not None and extent.get("source") == "allocation":
                 decl = str((extent.get("object") or {}).get("decl", ""))
                 if decl and matched in _CALLOC_LIKE and event_id:
-                    zeroing_nodes[(owner, decl)].append(event_id)
+                    calloc_nodes[(owner, decl)].append(event_id)
             continue
         if event_type == "CALL":
             fact = _uninit_fact(annotations, MEMORY_ACCESS_KEY)
-            if (
-                fact is not None
-                and fact.get("kind") == "memory_length"
-                and str(fact.get("function", "")) == "memset"
-            ):
-                decl = str((fact.get("object") or {}).get("decl", ""))
-                if decl and event_id:
-                    zeroing_nodes[(owner, decl)].append(event_id)
+            if fact is None or fact.get("kind") != "memory_length":
+                continue
+            function = str(fact.get("function", ""))
+            decl = str((fact.get("object") or {}).get("decl", ""))
+            if not decl:
+                continue
+            if function in _MEMSET_SPELLINGS:
+                length = fact.get("constant")
+                if isinstance(length, int):
+                    memset_nodes[(owner, decl)].append((event_id, length))
+            elif function in {"memcpy", "std::memcpy", "memmove", "std::memmove"}:
+                memcpy_nodes[(owner, decl)].append(event_id)
             continue
         record = _uninit_buffer_record(event, annotations)
         if record is None:
@@ -9911,7 +9946,9 @@ def uninitialized_buffer(
     counts = {
         "objects": 0, "reads": 0, "reads_initialized": 0,
         "reads_uninitialized": 0, "reads_maybe": 0, "reads_unknown": 0,
-        "dynamic_index": 0,
+        "dynamic_index": 0, "unit_mismatch": 0, "brace_initializer": 0,
+        "calloc_zeroed": 0, "memset_initialized": 0, "written_before_read": 0,
+        "partial_write": 0, "unknown_write": 0, "write_cover": 0,
     }
     candidates: list[Candidate] = []
     for key in sorted(by_key):
@@ -9919,12 +9956,6 @@ def uninitialized_buffer(
                          key=lambda r: (r.get("start_byte") or 0, r["event_id"]))
         reads = [r for r in records
                  if r["access"] in {"READ", "READ_MODIFY_WRITE"}]
-        writes = [
-            r for r in records
-            if r["access"] in {"WRITE", "READ_MODIFY_WRITE"}
-            and r["kind"] in _UNINIT_BUFFER_WRITE_KINDS
-            and r.get("status") == "constant"
-        ]
         if not reads:
             continue
         counts["objects"] += 1
@@ -9942,13 +9973,29 @@ def uninitialized_buffer(
                 continue
             read_id = read["event_id"]
             read_start = read.get("start_byte") or 0
+            read_index = read.get("constant")
+            if not isinstance(read_index, int):
+                counts["dynamic_index"] += 1
+                continue
+            owner = read["owner_symbol_id"]
             plain = str(obj.get("decl", ""))
+            element_type = str(obj.get("type", ""))
+            scoped = obj.get("scoped_decl")
+
+            # A non-char element's byte/element mapping is a target-ABI fact the
+            # buffer layer does not publish; comparing an element index to a
+            # byte extent would fabricate a cover. Explicit unit_mismatch.
+            if element_type not in _CHAR_TYPES:
+                counts["unit_mismatch"] += 1
+                if wanted:
+                    candidates.append(_uninit_buffer_candidate(
+                        read, _UNINIT_UNKNOWN, {"unit_mismatch"}, names=names))
+                continue
 
             # Control-flow gap (goto/macro/partial parse) makes the CFG
             # unreliable for dominance; fail closed to unknown.
             position = read.get("position")
             control_gap = False
-            write_through_signal = False
             if isinstance(position, Mapping):
                 if position.get("status") == "unreachable":
                     continue
@@ -9956,60 +10003,88 @@ def uninitialized_buffer(
                     reason = str(reason)
                     if reason in _UNINIT_BUFFER_JUMP_REASONS:
                         control_gap = True
-                    elif reason == "unknown_write_through":
-                        write_through_signal = True
+            # Note: `unknown_write_through` on the read is a *pointer-alias*
+            # gap, not a control-flow gap. A direct subscript write with a
+            # distinct constant index does not cover this element, and the alias
+            # gap alone is a false-positive-direction uncertainty (may flag a
+            # safe read as uninitialized), which V1 accepts as precision loss
+            # rather than promoting to unknown. Whole-object write-throughs
+            # (memcpy/memmove) are the real unknown signal, handled below.
+            write_through_signal = False
 
-            prior_writes = [
-                w for w in writes
-                if w["event_id"] != read_id
-                and (w.get("start_byte") or 0) < read_start
-            ]
-            reaching = [
-                w for w in prior_writes
-                if _uninit_cfg_reaches(adjacency, (w["event_id"],), read_id)
-            ]
-            dominated = bool(reaching) and not _uninit_cfg_reaches(
-                adjacency, roots, read_id,
-                blocked=frozenset(w["event_id"] for w in reaching),
-            )
+            # A brace initializer (`char b[4] = {1,2,3,4}`) is not modelled as a
+            # per-element write; the declaration fact only records the
+            # initializer expression. Its spelling starts with `{`, which is
+            # the one shape that names a brace initializer. A pointer
+            # initializer (`char *p = malloc(4)`) has `initialized=true` too but
+            # its expression is a call, not a brace list. Report explicit
+            # unknown rather than a definite uninitialized.
+            decl_fact = declarations.get(scoped) if scoped else None
+            if decl_fact is not None:
+                init_expr = str(decl_fact.get("initializer_expression") or "").strip()
+                if init_expr.startswith("{"):
+                    counts["brace_initializer"] += 1
+                    if wanted:
+                        candidates.append(_uninit_buffer_candidate(
+                            read, _UNINIT_UNKNOWN, {"brace_initializer"}, names=names))
+                    continue
 
             if control_gap:
                 state = _UNINIT_UNKNOWN
                 reasons = {"control_flow_gap"}
-            elif dominated:
-                counts["reads_initialized"] += 1
-                continue
-            elif reaching:
-                state = _UNINIT_MAYBE
-                reasons = {"partial_write"}
-            else:
-                # No direct cover. A calloc/memset zero-init node that reaches
-                # the read on the published CFG makes the element definitely
-                # initialized (that node dominates). A write-through signal
-                # (memcpy or unknown alias) means an invisible write may have
-                # occurred, so the read is unknown rather than definitely
-                # uninitialized.
-                zeroed = any(
-                    zd != read_id
-                    and _uninit_cfg_reaches(adjacency, (zd,), read_id)
-                    for zd in zeroing_nodes.get((read["owner_symbol_id"], plain), ())
-                )
-                if zeroed:
-                    counts["reads_initialized"] += 1
-                    continue
-                if write_through_signal:
-                    state = _UNINIT_UNKNOWN
-                    reasons = {"unknown_write_through"}
-                else:
-                    state = _UNINIT_DEFINITE
-                    reasons = set()
-
-            if state == _UNINIT_DEFINITE:
-                counts["reads_uninitialized"] += 1
-            elif state == _UNINIT_MAYBE:
-                counts["reads_maybe"] += 1
-            else:
                 counts["reads_unknown"] += 1
+            else:
+                # Every cover: a same-index direct write, a calloc, or a memset
+                # that reaches this element.
+                prior_writes = [
+                    w for w in records
+                    if w["access"] in {"WRITE", "READ_MODIFY_WRITE"}
+                    and w.get("status") == "constant"
+                    and w.get("constant") == read_index
+                    and w["event_id"] != read_id
+                    and (w.get("start_byte") or 0) < read_start
+                ]
+                covers: list[tuple[str, str]] = []
+                for w in prior_writes:
+                    covers.append((w["event_id"], "written_before_read"))
+                # A memory-API CALL (memset/calloc/memcpy) publishes no scoped
+                # token, so its (owner, plain) join is only sound when the name
+                # is not shadowed. When it is, the cover is fail-closed
+                # (unknown), never cross-scope.
+                single_scope = len(scope_multiset.get((owner, plain), ())) <= 1
+                if single_scope:
+                    for eid, length in memset_nodes.get((owner, plain), ()):
+                        if length > read_index:
+                            covers.append((eid, "memset_initialized"))
+                    covers.extend(
+                        (eid, "calloc_zeroed") for eid in calloc_nodes.get((owner, plain), ())
+                    )
+                elif memset_nodes.get((owner, plain)) or calloc_nodes.get((owner, plain)):
+                    counts["reads_unknown"] += 1
+                    if wanted:
+                        candidates.append(_uninit_buffer_candidate(
+                            read, _UNINIT_UNKNOWN, {"shadow_ambiguous"}, names=names))
+                    continue
+                if not covers:
+                    if write_through_signal or memcpy_nodes.get((owner, plain)):
+                        state = _UNINIT_UNKNOWN
+                        reasons = {"unknown_write"}
+                        counts["unknown_write"] += 1
+                    else:
+                        state = _UNINIT_DEFINITE
+                        reasons = set()
+                        counts["reads_uninitialized"] += 1
+                else:
+                    cover_ids = frozenset(cid for cid, _kind in covers)
+                    dominated = not _uninit_cfg_reaches(
+                        adjacency, roots, read_id, blocked=cover_ids)
+                    if dominated:
+                        counts["reads_initialized"] += 1
+                        continue
+                    state = _UNINIT_MAYBE
+                    reasons = {"partial_write"}
+                    counts["partial_write"] += 1
+
             if not wanted:
                 continue
             candidates.append(_uninit_buffer_candidate(
