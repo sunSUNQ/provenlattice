@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 from .identity import edge_id, path_id, repository_id, symbol_id
 from .models import Edge, Metrics, Node, ParsedFile, ParsedImport, ParsedReference, ParsedSymbol
 from .parser import parse_file_with_diagnostics
-from .resolver import ReferenceResolver
+from .resolver import CALL_KIND_VERSION, ReferenceResolver
 from .scanner import SourceFile, scan_repository
 from .shard import DirectoryShardStrategy, ShardStrategy, assign_shard, build_shards
 from .storage import SQLiteStorage
@@ -23,8 +23,11 @@ def parsed_to_dict(parsed: ParsedFile) -> dict:
         "imports": [asdict(item) for item in parsed.imports],
         "parser": parsed.parser,
         # Bump when extractor semantics change: incremental reuses this dict
-        # for unchanged files instead of re-parsing them.
+        # for unchanged files instead of re-parsing them. The resolver version
+        # is recorded too, because resolver-only semantics can leave stale
+        # raw-reference rows even when the parser facts are fine.
         "parser_facts_version": PARSER_FACTS_VERSION,
+        "call_kind_version": CALL_KIND_VERSION,
     }
 
 

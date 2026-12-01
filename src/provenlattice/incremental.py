@@ -9,6 +9,7 @@ from .identity import path_id, repository_id, symbol_id
 from .impact import compute_impact_frontier
 from .models import Delta, Metrics, ParsedFile
 from .parser import parse_file_with_diagnostics
+from .resolver import CALL_KIND_VERSION
 from .scanner import scan_repository
 from .shard import ShardStrategy
 from .storage import SQLiteStorage
@@ -69,22 +70,27 @@ def _node_changed(old: dict, new) -> bool:
 
 
 def _parser_facts_current(storage: SQLiteStorage, repo_id: str) -> bool:
-    """Whether every File node carries the current extractor facts version.
+    """Whether every File node carries the current extractor + resolver facts.
 
-    A cheap aggregate query, not ``parser_cache``: the no-change fast path must
-    stay one small read, yet an old cache must not be reused just because the
-    source hashes match.
+    One aggregate scan, not ``parser_cache``: the no-change fast path must stay
+    one small read, yet an old cache must not be reused just because the source
+    hashes match. Both versions are checked because a resolver-only change can
+    leave stale raw-reference rows even when the parser facts are unchanged.
     """
-    total = storage.row(
-        "SELECT COUNT(*) AS count FROM nodes WHERE repo_id=? AND kind='File'",
-        (repo_id,),
+    row = storage.row(
+        "SELECT COUNT(*) AS total, "
+        "SUM(json_extract(metadata, '$.parsed.parser_facts_version')=?) "
+        "AS parser_current, "
+        "SUM(json_extract(metadata, '$.parsed.call_kind_version')=?) "
+        "AS call_current "
+        "FROM nodes WHERE repo_id=? AND kind='File'",
+        (PARSER_FACTS_VERSION, CALL_KIND_VERSION, repo_id),
     )
-    current = storage.row(
-        "SELECT COUNT(*) AS count FROM nodes WHERE repo_id=? AND kind='File' "
-        "AND json_extract(metadata, '$.parsed.parser_facts_version')=?",
-        (repo_id, PARSER_FACTS_VERSION),
+    total = int(row["total"] or 0)
+    return (
+        total == int(row["parser_current"] or 0)
+        == int(row["call_current"] or 0)
     )
-    return int(total["count"]) == int(current["count"])
 
 
 def incremental_update(
@@ -140,8 +146,12 @@ def incremental_update(
             # when the source hash is unchanged.
             stale_parser = {
                 path for path in current_paths & old_paths
-                if (old_cache.get(path) or {}).get("parser_facts_version")
-                != PARSER_FACTS_VERSION
+                if (
+                    (old_cache.get(path) or {}).get("parser_facts_version")
+                    != PARSER_FACTS_VERSION
+                    or (old_cache.get(path) or {}).get("call_kind_version")
+                    != CALL_KIND_VERSION
+                )
             }
             changed |= stale_parser
         old_nodes = storage.snapshot_ids("nodes")
