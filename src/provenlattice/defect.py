@@ -5341,7 +5341,13 @@ def _explicit_scope(event: Mapping[str, Any]) -> int | None:
             byte = _scope_byte(scoped) if scoped else None
             if byte is not None:
                 return byte
-    return None
+    # #138 publishes the release's declaration identity directly on the
+    # RELEASE event (`subject_decl_scoped`, the same scoped token shape as the
+    # access facts above). Consuming it is what turns a shadowed `free(p)`
+    # from "the nearest preceding scoped event decides" into a fact.
+    scoped = (event.get("annotations") or {}).get("subject_decl_scoped")
+    byte = _scope_byte(scoped) if scoped else None
+    return byte
 
 
 def _event_plain_decl(event: Mapping[str, Any]) -> str:
@@ -5366,11 +5372,12 @@ def _event_scope(
 ) -> int | None:
     """The declaration a use belongs to, from frozen scoped tokens.
 
-    Access objects and M9 `local_access_v1` publish a scoped declaration;
-    allocation/release facts carry only the plain token. For those, the scope
-    is the one of the nearest preceding same-token event that *does* publish
-    it -- which follows block exit correctly, unlike a bare declaration-byte
-    maximum.
+    Access objects, M9 `local_access_v1`, and (since #138) RELEASE events
+    publish a scoped declaration. Allocation facts still carry only the plain
+    token: for those the scope is the one of the nearest preceding same-token
+    event that *does* publish it -- which follows block exit correctly, unlike
+    a bare declaration-byte maximum. A release without the token (an
+    unresolved name, an old cached row) falls back to the same inference.
     """
     explicit = _explicit_scope(event)
     if explicit is not None:
@@ -5483,6 +5490,13 @@ def _bounds_query(
     core and are reused unchanged. `query`, `defect_key`, the facet labels and
     the confidence band are supplied by the public wrapper so the two queries
     keep distinct public identities while sharing one judgement.
+
+    A release's own `subject_decl_scoped` (#138) attributes a shadowed
+    `free(p)` to the declaration it actually releases: a release of another
+    scope leaves this allocation alive (resolved), a release of this scope is
+    an `intervening_release` exclusion (UAF, not bounds). A token-less release
+    falls back to the inferred scope plus potential releases, and the
+    candidate stays ambiguous with a RELEASE_SCOPE fact.
     """
     events = list(events)
     points, adjacency = _published_graph(events, edges, points, adjacency)
@@ -5529,10 +5543,13 @@ def _bounds_query(
                 "extent": extent,
             })
         elif event_type == "RELEASE":
-            # A release carries no scoped token of its own. The inferred scope
-            # is definite; when the name is shadowed, the other scopes get a
-            # *potential* release that marks a candidate ambiguous instead of
-            # silently deciding which declaration was freed.
+            # #138 puts the release's own scoped declaration token on the
+            # event, so a shadowed `free(p)` is attributed by fact rather than
+            # by the nearest preceding scoped event. A token-less release (an
+            # unresolved name, an old cached row) keeps the old inference and
+            # the potential-release fan-out, which marks the candidate
+            # ambiguous instead of silently deciding which declaration was
+            # freed.
             known_scopes = {
                 byte for _start, byte in scope_table.get((owner, plain), ())
             }
@@ -5655,7 +5672,10 @@ def _bounds_query(
                 max_hops=max_hops, max_paths=max_paths,
             )
             if resolved is None:
-                exclusions["unknown_extent"] += 1
+                # Same reason vocabulary as the subscript branch: a release
+                # that kills the only allocation is a UAF handoff, not an
+                # unknown extent, and the coverage must name it that way.
+                exclusions[_fixup_reason(relevant, 0, access_byte)] += 1
                 continue
             alloc, path, alloc_bytes, reach, budget, extras, release_uncertain = resolved
             if int(length) <= alloc_bytes:

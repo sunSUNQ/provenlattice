@@ -1,14 +1,18 @@
-"""B2 out_of_bounds_write (M5/M6/M8) over the frozen #82/#94 facts.
+"""B2 out_of_bounds_write (M5/M6/M8) over the frozen #82/#94/#138 facts.
 
 The query is a pure reader: every fixture below exercises facts the sparse-CFG
-producer already published (`buffer_extent_v1`, `memory_access_v1`). No test
-asserts on source text parsing, and none hardcodes a benchmark identity.
+producer already published (`buffer_extent_v1`, `memory_access_v1`, and #138's
+`subject_decl_scoped` on RELEASE). No test asserts on source text parsing, and
+none hardcodes a benchmark identity.
 """
 
+import copy
 import tempfile
 import unittest
 from pathlib import Path
 
+from provenlattice import defect
+from provenlattice.analysis_query import query_analysis
 from provenlattice.defect_query import query_defect_candidates
 from provenlattice.graph import full_index
 from provenlattice.orchestrator import analyze_scope
@@ -371,6 +375,27 @@ void touch(void) {
 }
 """
 
+SHADOW_RELEASE_MEMSET = r"""
+#include <string.h>
+#include <stdlib.h>
+void touch(void) {
+    char *p = malloc(4);
+    { char *p = malloc(8); p[0] = 0; }
+    free(p);
+    memset(p, 0, 8);
+}
+"""
+
+INNER_SHADOW_RELEASE_MEMSET = r"""
+#include <string.h>
+#include <stdlib.h>
+void touch(void) {
+    char *p = malloc(4);
+    { char *p = malloc(8); free(p); }
+    memset(p, 0, 8);
+}
+"""
+
 
 class OutOfBoundsWriteTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -666,22 +691,88 @@ class OutOfBoundsWriteTests(unittest.TestCase):
         self.assertEqual(candidates[0]["metadata"]["extent"], 4)
         self.assertEqual(candidates[0]["metadata"]["index"], 4)
 
-    def test_shadow_release_scope_is_an_explicit_uncertainty(self) -> None:
-        # The fact layer publishes no scoped identity for a release, so a free
-        # under a shadowed name cannot be attributed to one declaration. The
-        # three-state answer is an ambiguous candidate with an explicit
-        # limitation -- neither a resolved finding nor a silent drop.
+    def test_shadow_release_of_this_scope_is_a_uaf_handoff(self) -> None:
+        # #138 publishes the release's scoped declaration. This `free(p)`
+        # releases the outer allocation, so the later `p[4]` is a
+        # use-after-free (M2), not an out-of-bounds write: B2 excludes it and
+        # names the handoff instead of keeping an ambiguous candidate.
         self.build(SHADOW_RELEASE)
         env = self.query(confidence_gate=None)
-        accesses = [
-            c for c in env["candidates"] if c["query"] == "out_of_bounds_write"
-        ]
-        self.assertEqual(len(accesses), 1)
-        self.assertEqual(accesses[0]["resolution_status"], "ambiguous")
-        self.assertTrue(any(
+        self.assertEqual(
+            [c for c in env["candidates"] if c["query"] == "out_of_bounds_write"],
+            [])
+        self.assertGreaterEqual(
+            env["coverage"]["exclusions"].get("intervening_release", 0), 1)
+
+    def test_inner_shadow_release_keeps_the_outer_allocation_resolved(self) -> None:
+        # The inner `free(p)` releases the inner declaration, so the outer
+        # malloc(4) is still alive at `p[4] = 0`: a definite OOB candidate.
+        self.build(INNER_SHADOW_RELEASE)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "resolved")
+        self.assertEqual(candidates[0]["metadata"]["index"], 4)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+        self.assertEqual(candidates[0]["uncertain_facts"], [])
+        self.assertFalse(any(
             "released declaration" in item
-            for item in accesses[0]["missing_evidence"]))
-        self.assertEqual(accesses[0]["uncertain_facts"][0]["fact"], "RELEASE_SCOPE")
+            for item in candidates[0]["missing_evidence"]))
+
+    def test_memory_api_shadow_release_outer_is_a_uaf_handoff(self) -> None:
+        self.build(SHADOW_RELEASE_MEMSET)
+        env = self.query(confidence_gate=None)
+        self.assertEqual(
+            [c for c in env["candidates"] if c["query"] == "out_of_bounds_write"],
+            [])
+        self.assertGreaterEqual(
+            env["coverage"]["exclusions"].get("intervening_release", 0), 1)
+
+    def test_memory_api_inner_shadow_release_is_resolved(self) -> None:
+        self.build(INNER_SHADOW_RELEASE_MEMSET)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "resolved")
+        self.assertEqual(candidates[0]["metadata"]["access_kind"], "memory_length")
+        self.assertEqual(candidates[0]["metadata"]["index"], 8)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+
+    def test_tokenless_release_keeps_the_legacy_ambiguous_shape(self) -> None:
+        # Simulate a pre-#138 cached row: the RELEASE keeps its plain
+        # `subject_decl` but loses `subject_decl_scoped`. The query must fall
+        # back to the inference + potential-release answer and stay ambiguous,
+        # never resolve by assumption.
+        self.build(SHADOW_RELEASE)
+        env = query_analysis(
+            self.root, "sparse_cfg", file_path="src/t.c",
+            database=self.database)
+        self.assertEqual(env["status"], "available")
+        events = copy.deepcopy(env["events"])
+        stripped = 0
+        for event in events:
+            annotations = event.get("annotations") or {}
+            if (event.get("event_type") == "RELEASE"
+                    and annotations.pop("subject_decl_scoped", None) is not None):
+                stripped += 1
+            event["annotations"] = annotations
+            event["metadata"] = dict(annotations)
+        self.assertGreaterEqual(stripped, 1)
+        edges = [
+            {
+                "edge_id": edge["analysis_edge_id"],
+                "src_event_id": edge["src_id"],
+                "dst_event_id": edge["dst_id"],
+                "relation": edge["kind"],
+                "flags": tuple((edge.get("payload") or {}).get("flags", ())),
+                "metadata": edge.get("payload") or {},
+            }
+            for edge in env["edges"]
+        ]
+        result = defect.run(defect.OUT_OF_BOUNDS_WRITE, events, edges)
+        self.assertEqual(len(result.candidates), 1)
+        self.assertEqual(result.candidates[0].resolution_status, defect.AMBIGUOUS)
+        self.assertIn(
+            "RELEASE_SCOPE",
+            [fact.get("fact") for fact in result.candidates[0].uncertain_facts])
 
 
     def test_joint_rebindings_on_all_arms_kill_the_allocation(self) -> None:
@@ -708,17 +799,6 @@ class OutOfBoundsWriteTests(unittest.TestCase):
         self.assertEqual(limited[0]["resolution_status"], "ambiguous")
         self.assertTrue(any("budget" in item
                             for item in limited[0]["missing_evidence"]))
-
-    def test_inner_shadow_release_is_scope_ambiguous(self) -> None:
-        self.build(INNER_SHADOW_RELEASE)
-        candidates = self.candidates()
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0]["resolution_status"], "ambiguous")
-        self.assertTrue(any(
-            "released declaration" in item
-            for item in candidates[0]["missing_evidence"]))
-        self.assertEqual(candidates[0]["uncertain_facts"][0]["fact"], "RELEASE_SCOPE")
-
 
     def test_mixed_arm_rebinding_does_not_keep_the_old_allocation(self) -> None:
         self.build(JOINT_MIXED_REBINDING)
