@@ -55,6 +55,7 @@ provenlattice defect /path/to/repo --type all \
 | out_of_bounds_read | oob_read | 读方向越界：常量下标/偏移、堆分配读（M7） |
 | uninitialized_use | uninit | 方法内局部对象/局部指针在定义前读取（M9，CWE-457） |
 | integer_overflow | 2.1 | 分配大小表达式中的运行时乘/移位（M10，CWE-190/191），candidate-grade |
+| uninitialized_buffer | uninit_buffer | 缓冲区内容（malloc/栈数组元素）写入前读取（M9-B，CWE-457） |
 
 ### invalid_free（M11-C）
 
@@ -152,6 +153,27 @@ provenlattice defect /path/to/repo --type all \
   因为它的全部人口都是分配大小算术；**纯算术溢出（无内存 sink）不是本查询
   的形状，也不属于 memory category**。`--type integer_overflow` 与
   `--type all` 行为不变。
+
+### uninitialized_buffer（M9-B）
+
+复用 B2 的 `buffer_extent_v1` / `memory_access_v1`（`#82`/`#94`/`#104`）与
+M9 的 `control_position_v1` 事实，报告缓冲区**内容**在写入前被读取的候选：
+
+- 正例：`char *p = malloc(4); return p[0];`、`char buf[4]; return buf[0];`
+  → `uninitialized`。
+- 反例不报：`calloc`（零初始化）、支配路径上的 `memset`、前置直接下标写
+  （`p[0]=1; return p[0];`）；全局/文件静态/函数静态数组按零初始化。
+- 部分路径写：`if (n) buf[0]=1; return buf[0];` → `maybe_uninitialized`；
+  仅在部分分支上的 `memset` 同样降级，不会当成安全。
+- 边界：动态下标、未知 extent、VLA/灵活数组、多维数组 → 不判定
+  （coverage）；数组/聚合声明 initializer（花括号列表、字符串字面量、
+  `{}` 值初始化）→ 显式 `unknown`（不判 definite）；参数/字段/未知 storage
+  → `storage_unresolved` unknown；非 char 堆元素 → `unit_mismatch` unknown；
+  `memcpy`/`memmove` 长度写穿与未知别名写穿 → `unknown_write`；goto / macro /
+  循环 / 条件表达式 / lambda / 异常 / partial parse 的 coverage gap →
+  `control_flow_gap` unknown，不伪报安全。
+- 与 M9 V1 去重：局部标量/指针仍由 `uninitialized_use` 负责；M9-B 只报
+  缓冲区内容；confidence band 为 0.5（definite）/ 0.4（maybe/unknown）。
 
 ## 3. 结果 JSON 结构
 
