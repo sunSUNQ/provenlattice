@@ -193,5 +193,52 @@ class ReviewRegressionTests(UninitializedBufferBase):
         self.assertEqual(cands[0]["metadata"]["state"], "unknown")
 
 
+class ResidualSafetyTests(UninitializedBufferBase):
+    """Regression for the second review round: storage / initializer / loop."""
+
+    def test_global_array_is_zero_initialized(self) -> None:
+        self.assertEqual(
+            self.candidates(
+                "char g[4];\nchar f(void) { return g[0]; }\n"), [])
+
+    def test_function_static_array_is_zero_initialized(self) -> None:
+        self.assertEqual(
+            self.candidates(
+                "char f(void) { static char b[4]; return b[0]; }\n"), [])
+
+    def test_loop_zero_execution_is_control_gap_unknown(self) -> None:
+        cands = self.candidates(
+            "char f(int n) { char b[4]; while (n) { b[0] = 1; } "
+            "return b[0]; }\n")
+        self.assertEqual(len(cands), 1, cands)
+        self.assertEqual(cands[0]["metadata"]["state"], "unknown")
+        self.assertIn(
+            "control_flow_gap", cands[0]["metadata"]["coverage_reasons"])
+
+    def test_string_initializer_is_not_definite(self) -> None:
+        cands = self.candidates(
+            'char f(void) { char b[4] = "abc"; return b[0]; }\n')
+        self.assertEqual(len(cands), 1, cands)
+        self.assertEqual(cands[0]["metadata"]["state"], "unknown")
+        self.assertIn(
+            "initializer_unmodelled",
+            cands[0]["metadata"]["coverage_reasons"])
+
+    def test_parameter_buffer_is_storage_unknown(self) -> None:
+        cands = self.candidates("char f(char *p) { return p[0]; }\n")
+        self.assertEqual(len(cands), 1, cands)
+        self.assertEqual(cands[0]["metadata"]["state"], "unknown")
+        self.assertIn(
+            "storage_unresolved", cands[0]["metadata"]["coverage_reasons"])
+
+    def test_brace_initializer_remains_unknown(self) -> None:
+        cands = self.candidates(
+            "char f(void) { char b[4] = {1, 2, 3, 4}; return b[0]; }\n")
+        self.assertEqual(len(cands), 1, cands)
+        self.assertEqual(cands[0]["metadata"]["state"], "unknown")
+        self.assertIn(
+            "brace_initializer", cands[0]["metadata"]["coverage_reasons"])
+
+
 if __name__ == "__main__":
     unittest.main()

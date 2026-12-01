@@ -9721,7 +9721,19 @@ def uninitialized_use(
 
 
 _UNINIT_BUFFER_WRITE_KINDS = frozenset({"subscript", "pointer_offset"})
-_UNINIT_BUFFER_JUMP_REASONS = frozenset({"goto", "partial_parse", "macro"})
+# A method-wide control-coverage gap makes CFG dominance unreliable. Loops and
+# conditional expressions are included: zero-iteration / branch shapes are not
+# modelled, so they fail closed exactly like goto/macro/partial parse (the M9
+# contract requires loop zero-execution to be explicit unknown, never a cover).
+_UNINIT_BUFFER_JUMP_REASONS = frozenset({
+    "goto", "partial_parse", "macro",
+    "unsupported_loop", "unsupported_conditional",
+    "unsupported_lambda", "unsupported_exception",
+})
+# C globals and file/function statics are zero-initialized before the method
+# runs; only automatic locals can be uninitialized. Parameters/fields and an
+# unresolved storage are caller- or type-provided and stay explicit unknown.
+_ZERO_INIT_STORAGES = frozenset({"global", "file_static", "function_static"})
 # `reallocarray` does NOT zero its allocation; only `calloc` is a zero-init
 # allocator. Keeping the two apart is what stops
 # `reallocarray(NULL, 4, 1); return p[0];` from being read as initialized.
@@ -9867,15 +9879,19 @@ def uninitialized_buffer(
     * ``maybe_uninitialized`` -- a cover reaches the read on some path, not all;
     * ``initialized`` -- a prior cover (a same-index direct write, calloc, or a
       memset that reaches the element) lies on every path, so no candidate;
-    * ``unknown`` -- a non-char element, a brace initializer, a dynamic index,
-      an incomplete control position (goto/macro), or a write-through signal
-      (memcpy / unknown alias) -- explicit coverage, never silent safety.
+    * ``unknown`` -- a non-char element, an array/aggregate declaration
+      initializer (brace list, string literal, value-init), a dynamic index,
+      a non-automatic storage object (parameter/field/unresolved), an
+      incomplete control position (goto/macro/loop/conditional/lambda/
+      exception/partial parse), or a write-through signal (memcpy/unknown
+      alias) -- explicit coverage, never silent safety.
 
     V1 non-goals (each an explicit reason, never silent safety): memcpy
     write-throughs are not per-element covers (unknown source content);
     non-constant indices and dynamic extents are not judged; VLA/flexible/
-    multidimensional arrays, array brace initializers, and cross-function
-    write-through are `unknown`.
+    multidimensional arrays, declaration initializers, and cross-function
+    write-through are `unknown`. Globals and file/function statics are
+    zero-initialized and never candidates.
     """
     wanted = _wanted(UNINITIALIZED_BUFFER_KEY, defect_keys)
     adjacency = _uninit_control_adjacency(edges)
@@ -9947,6 +9963,7 @@ def uninitialized_buffer(
         "objects": 0, "reads": 0, "reads_initialized": 0,
         "reads_uninitialized": 0, "reads_maybe": 0, "reads_unknown": 0,
         "dynamic_index": 0, "unit_mismatch": 0, "brace_initializer": 0,
+        "initializer_unsupported": 0, "storage_unsupported": 0,
         "calloc_zeroed": 0, "memset_initialized": 0, "written_before_read": 0,
         "partial_write": 0, "unknown_write": 0, "write_cover": 0,
     }
@@ -9967,6 +9984,21 @@ def uninitialized_buffer(
                 str(obj.get("member", "")),
                 _object_display_name(obj),
             }:
+                continue
+            storage = str(obj.get("storage") or "")
+            if storage in _ZERO_INIT_STORAGES:
+                # C globals / file / function statics are zero-initialized
+                # before the method runs; they are never uninitialized content.
+                counts["reads_initialized"] += 1
+                continue
+            if storage != "local":
+                # Parameters (caller-provided), fields, and unresolved storage
+                # are not automatic locals; claim explicit unknown, not definite.
+                counts["storage_unsupported"] += 1
+                if wanted:
+                    candidates.append(_uninit_buffer_candidate(
+                        read, _UNINIT_UNKNOWN, {"storage_unresolved"},
+                        names=names))
                 continue
             if read.get("status") != "constant":
                 counts["dynamic_index"] += 1
@@ -10021,12 +10053,24 @@ def uninitialized_buffer(
             # unknown rather than a definite uninitialized.
             decl_fact = declarations.get(scoped) if scoped else None
             if decl_fact is not None:
+                decl_kind = str(decl_fact.get("kind") or "")
                 init_expr = str(decl_fact.get("initializer_expression") or "").strip()
-                if init_expr.startswith("{"):
-                    counts["brace_initializer"] += 1
+                zero_initialized = decl_fact.get("zero_initialized") is True
+                if decl_kind != "pointer" and (init_expr or zero_initialized):
+                    # Any array/aggregate declaration initializer (brace list,
+                    # string literal, `{}` value-init) is an unmodelled content
+                    # cover. A pointer declaration (`char *p = malloc(4)`) has
+                    # kind=pointer and its expression is the pointer value, not
+                    # the buffer content, so it is excluded.
+                    if init_expr.startswith("{"):
+                        counts["brace_initializer"] += 1
+                        reason = "brace_initializer"
+                    else:
+                        counts["initializer_unsupported"] += 1
+                        reason = "initializer_unmodelled"
                     if wanted:
                         candidates.append(_uninit_buffer_candidate(
-                            read, _UNINIT_UNKNOWN, {"brace_initializer"}, names=names))
+                            read, _UNINIT_UNKNOWN, {reason}, names=names))
                     continue
 
             if control_gap:
