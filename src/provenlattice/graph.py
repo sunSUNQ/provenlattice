@@ -13,7 +13,9 @@ from .shard import DirectoryShardStrategy, ShardStrategy, assign_shard, build_sh
 from .storage import SQLiteStorage
 
 
-PARSER_FACTS_VERSION = 2
+# 3: E3-M1 — out-of-line C++ member definitions now scope owner() with their
+#    explicit_scope segments (parse-time fact change; triggers cache-upgrade).
+PARSER_FACTS_VERSION = 3
 
 
 def parsed_to_dict(parsed: ParsedFile) -> dict:

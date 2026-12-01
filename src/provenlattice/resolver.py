@@ -129,7 +129,17 @@ class ReferenceResolver:
                 if edge:
                     edges.append(edge)
             for index, reference in enumerate(parsed.references):
-                source = sources.get(reference.source_qualified_name, file_node)
+                # E3-M1-b: when the source lookup misses and we fall back to
+                # the File node, record diagnostics on the reference metadata
+                # only. This never participates in selection/reuse decisions.
+                source = sources.get(reference.source_qualified_name)
+                if source is None:
+                    source = file_node
+                    reference.metadata = {
+                        **reference.metadata,
+                        "owner_fallback": "file",
+                        "intended_source": reference.source_qualified_name,
+                    }
                 ordinal = index + len(parsed.imports)
                 cached = self._reuse_record(
                     repo_id=file_node.repo_id, file_node=file_node, source=source,
