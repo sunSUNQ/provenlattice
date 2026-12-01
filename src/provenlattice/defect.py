@@ -5527,7 +5527,30 @@ def _bounds_query(
 
     scope_events: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
     for event in events:
+        event_type = str(event.get("event_type", ""))
+        # A RELEASE attributes *itself* by its own token (#138), but it must
+        # not become the scope anchor for a later plain-token event: an
+        # out-parameter allocation (`posix_memalign`) publishes no scoped
+        # token, and inheriting the released declaration's byte would join a
+        # fresh inner allocation to the already-released outer one.
+        if event_type == "RELEASE":
+            continue
         owner = str(event.get("owner_symbol_id", ""))
+        if event_type == "DECLARATION":
+            # A declaration publishes its scoped token in
+            # `local_declaration_v1`, but `_event_plain_decl` reads access
+            # facts only. Anchoring the declaration itself is what lets a
+            # later out-parameter ALLOC infer its own scope (inner `p` gets
+            # the inner declaration, not the outer one).
+            declaration = _annotation_fact(event, _LOCAL_DECLARATION_KEY)
+            if declaration is not None:
+                scoped = declaration.get("declaration")
+                plain = _plain_from_scoped(scoped)
+                byte = _scope_byte(scoped)
+                if plain and byte is not None:
+                    scope_events[(owner, plain)].append(
+                        (int(event.get("start_byte") or 0), byte))
+            continue
         plain = _event_plain_decl(event)
         byte = _explicit_scope(event)
         if plain and byte is not None:
