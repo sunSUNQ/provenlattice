@@ -3,6 +3,11 @@
 所有已发布里程碑按时间倒序记录。tag 命名遵循 `provenlattice-*` 前缀约定；
 各阶段的"已完成 / 明确未包含"以对应发布文档为准（`docs/releases/`）。
 
+## Unreleased — A1：C/C++ 预处理断链恢复（issue-pilot#166）
+
+- `parsing/cpp.py`：M2 fallback——主解析含巨型 ERROR 节点（跨度 > `A1_FALLBACK_ERROR_THRESHOLD`=10 行）时，剥离 `#` 指令行（保留全部分支文本）重解析，按 (kind, qualified_name, signature) 三元组 additive 恢复被吞的函数符号（`a1_recovered` 标记 + `duplicate_sites` 分支去重），并恢复其体内 CALLS/imports 的 owner 归属；fallback 失败安全回退主解析结果。
+- `graph.py`：`PARSER_FACTS_VERSION` 3→4（parse-time 事实变化；增量走既有 cache-upgrade 自动全量重解析）。
+
 ## Unreleased — E3：C++ 类外成员定义 owner 对齐（issue-pilot#156）
 
 - `parsing/cpp.py`：类外成员定义（`void Foo::bar(){}`）体内调用点的

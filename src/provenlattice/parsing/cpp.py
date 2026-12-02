@@ -19,6 +19,83 @@ except ImportError:  # pragma: no cover - exercised only in incomplete environme
 
 CPP_EXTENSIONS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inc", ".c", ".cc", ".cpp", ".cxx", ".c++"})
 
+# A1 (issue-pilot #166): frozen giant-ERROR detection threshold for the M2
+# preprocessor-stripping fallback. Files whose primary parse contains an ERROR
+# node spanning more than this many lines are re-parsed with `#` directive
+# lines stripped (all conditional branches kept). Never scattered elsewhere.
+A1_FALLBACK_ERROR_THRESHOLD = 10
+
+
+def _a1_error_span(node: Any) -> int:
+    """Max ERROR-node line span in the tree (0 when none)."""
+    best = 0
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "ERROR":
+            span = current.end_point[0] - current.start_point[0]
+            if span > best:
+                best = span
+        for child in current.children:
+            stack.append(child)
+    return best
+
+
+def _a1_strip_directives(source: bytes) -> bytes:
+    """Strip every preprocessor directive line; keep all branch texts."""
+    return b"\n".join(
+        line for line in source.split(b"\n") if not line.lstrip().startswith(b"#")
+    )
+
+
+def _a1_merge_parsed(primary: ParsedFile, stripped: ParsedFile) -> ParsedFile:
+    """A1/M2 additive merge. Primary facts are never overwritten:
+    - recovered symbols = stripped Function/Method symbols whose
+      (kind, qualified_name, signature) triple is absent from primary;
+      branch variants sharing a triple deduplicate via duplicate_sites.
+    - recovered references/imports = stripped entries owned by a recovered
+      symbol's qualified_name, appended only when the (owner,type,target,
+      start_line) tuple is absent from primary.
+    """
+    primary_triples = {(s.kind, s.qualified_name, s.signature) for s in primary.symbols}
+    recovered: list[ParsedSymbol] = []
+    recovered_by_triple: dict[tuple[str, str, str], ParsedSymbol] = {}
+    for symbol in stripped.symbols:
+        if symbol.kind not in ("Function", "Method"):
+            continue
+        triple = (symbol.kind, symbol.qualified_name, symbol.signature)
+        if triple in primary_triples:
+            continue
+        existing = recovered_by_triple.get(triple)
+        if existing is None:
+            symbol.metadata["a1_recovered"] = True
+            recovered_by_triple[triple] = symbol
+            recovered.append(symbol)
+        else:
+            sites = existing.metadata.setdefault("duplicate_sites", [])
+            sites.append({"start_line": symbol.start_line, "end_line": symbol.end_line})
+    recovered_names = {s.qualified_name for s in recovered}
+    if not recovered_names:
+        return primary
+    primary_ref_keys = {(r.source_qualified_name, r.type, r.target, r.start_line) for r in primary.references}
+    extra_refs = [
+        r for r in stripped.references
+        if r.source_qualified_name in recovered_names
+        and (r.source_qualified_name, r.type, r.target, r.start_line) not in primary_ref_keys
+    ]
+    primary_import_keys = {(i.source_qualified_name, i.target) for i in primary.imports}
+    extra_imports = [
+        i for i in stripped.imports
+        if i.source_qualified_name in recovered_names
+        and (i.source_qualified_name, i.target) not in primary_import_keys
+    ]
+    return ParsedFile(
+        [*primary.symbols, *recovered],
+        [*primary.references, *extra_refs],
+        [*primary.imports, *extra_imports],
+        parser=primary.parser,
+    )
+
 
 def module_name(relative_path: str) -> str:
     return ".".join(PurePosixPath(relative_path).with_suffix("").parts)
@@ -394,11 +471,28 @@ class CppTreeSitterParser:
     def parse(self, path: Any, relative_path: str) -> ParsedFile:
         return self.parse_bytes(path.read_bytes(), relative_path).parsed
 
-    def parse_bytes(self, source: bytes, relative_path: str, old_tree: Any | None = None) -> ParseOutcome:
+    def parse_bytes(self, source: bytes, relative_path: str, old_tree: Any | None = None, *, _a1_fallback_allowed: bool = True) -> ParseOutcome:
         tree = self._parser.parse(source) if old_tree is None else self._parser.parse(source, old_tree)
         changed_ranges = []
         if old_tree is not None:
             changed_ranges = [{"start_byte": item.start_byte, "end_byte": item.end_byte,
                                "start_point": tuple(item.start_point), "end_point": tuple(item.end_point)}
                               for item in old_tree.changed_ranges(tree)]
-        return ParseOutcome(CppExtractor(source, relative_path, self.language).extract(tree.root_node), tree, changed_ranges)
+        outcome = ParseOutcome(CppExtractor(source, relative_path, self.language).extract(tree.root_node), tree, changed_ranges)
+        # A1/M2 fallback (issue-pilot #166): giant-ERROR preprocessor breakage
+        # recovery. Only for C/C++; fails safe (primary result preserved on any
+        # exception); the stripped re-parse is non-recursive.
+        if _a1_fallback_allowed and _a1_error_span(tree.root_node) > A1_FALLBACK_ERROR_THRESHOLD:
+            try:
+                stripped = _a1_strip_directives(source)
+                stripped_outcome = self.parse_bytes(
+                    stripped, relative_path, None, _a1_fallback_allowed=False
+                )
+                outcome = ParseOutcome(
+                    _a1_merge_parsed(outcome.parsed, stripped_outcome.parsed),
+                    tree,
+                    changed_ranges,
+                )
+            except Exception:
+                pass  # fail-safe: keep the primary parse untouched
+        return outcome
