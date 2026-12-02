@@ -154,8 +154,12 @@ def incremental_update(
                 )
             }
             changed |= stale_parser
-        old_nodes = storage.snapshot_ids("nodes")
-        old_edges = storage.snapshot_ids("edges")
+        # TI-05 (W1) O1: keep only id sets + boundary edges in memory; full rows
+        # are fetched on demand for the affected subsets below. Delta values
+        # must stay byte-equivalent to the previous full-row snapshots.
+        old_node_ids = storage.snapshot_id_sets("nodes")
+        old_edge_ids = storage.snapshot_id_sets("edges")
+        old_boundary_edges = storage.boundary_edges()
         old_references = storage.raw_reference_cache(repo_id)
 
         reparsed = added | modified | stale_parser
@@ -182,10 +186,11 @@ def incremental_update(
                 parsed_files[path] = parsed_from_dict(cached)
 
         changed_file_ids = {path_id(repo_id, "File", path) for path in changed}
+        # TI-05 O1: old symbol facts only need rows of changed files.
         old_symbol_facts = {
             node_id: (row["name"], row["qualified_name"])
-            for node_id, row in old_nodes.items()
-            if row["file_id"] in changed_file_ids
+            for row in storage.rows_by_file_ids("nodes", changed_file_ids)
+            if (node_id := row["id"])
             and row["kind"] in {"File", "Namespace", "Class", "Struct", "Interface", "Function", "Method", "Type"}
         }
         new_symbol_facts: dict[str, tuple[str, str]] = {}
@@ -219,12 +224,27 @@ def incremental_update(
             affected_reference_ids=affected_reference_ids,
             repository_id_override=repo_id,
         )
+        # TI-05 O3: unchanged files' parsed facts have no consumer after
+        # build_graph — release them before the write path.
+        for path in current_paths & old_paths - reparsed:
+            parsed_files.pop(path, None)
+        old_cache = None
         new_nodes = {node.id: node for node in nodes}
         new_edges = {edge.id: edge for edge in edges}
-        common_node_ids = set(old_nodes) & set(new_nodes)
+        common_node_ids = old_node_ids & set(new_nodes)
+        # TI-05 O1: _node_changed only meaningful for changed files (build is
+        # deterministic: unchanged-file nodes are byte-identical). Fetch old
+        # rows on demand for exactly that subset — delta equivalence is
+        # guarded by the parity/delta tests.
+        common_changed_file_nodes = {
+            node_id for node_id in common_node_ids
+            if new_nodes[node_id].file_id in changed_file_ids
+        }
+        changed_file_node_rows = storage.rows_by_ids("nodes", common_changed_file_nodes)
         updated_nodes = 0
-        for node_id in common_node_ids:
-            if _node_changed(old_nodes[node_id], new_nodes[node_id]):
+        for node_id in common_changed_file_nodes:
+            old_row = changed_file_node_rows.get(node_id)
+            if old_row is not None and _node_changed(old_row, new_nodes[node_id]):
                 updated_nodes += 1
         new_fingerprints = {shard.shard_id: shard.api_fingerprint for shard in shards}
         dirty = sorted(
@@ -232,19 +252,22 @@ def incremental_update(
             if shard.boundary_dirty
         )
         file_shards = {item["path"]: item["shard_id"] for item in files}
+        # TI-05 O1: the second updated_shards term only needs old File rows of
+        # changed files.
+        old_file_rows = [
+            row for row in storage.rows_by_file_ids("nodes", changed_file_ids)
+            if row["kind"] == "File" and row["shard_id"] is not None
+        ]
         updated_shards = sorted(
             {file_shards[path] for path in reparsed if path in file_shards}
-            | {
-                row["shard_id"] for row in old_nodes.values()
-                if row["kind"] == "File" and row["file_id"] in changed_file_ids
-                and row["shard_id"] is not None
-            }
+            | {row["shard_id"] for row in old_file_rows}
         )
-        old_edge_dicts = old_edges
+        # TI-05 O1: impact frontier only consumes boundary edges.
+        old_edge_dicts = old_boundary_edges
         new_edge_dicts = {edge.id: edge.to_dict() for edge in edges}
         impact = compute_impact_frontier(updated_shards, old_edge_dicts, new_edge_dicts)
         old_boundary_ids = {
-            edge_id for edge_id, edge in old_edges.items()
+            edge_id for edge_id, edge in old_boundary_edges.items()
             if '"scope": "boundary"' in edge.get("metadata", "")
             or '"scope":"boundary"' in edge.get("metadata", "")
         }
@@ -254,11 +277,11 @@ def incremental_update(
         }
         boundary_edges_reprocessed = len(old_boundary_ids ^ new_boundary_ids)
         delta = Delta(
-            nodes_added=len(set(new_nodes) - set(old_nodes)),
-            nodes_removed=len(set(old_nodes) - set(new_nodes)),
+            nodes_added=len(set(new_nodes) - old_node_ids),
+            nodes_removed=len(old_node_ids - set(new_nodes)),
             nodes_updated=updated_nodes,
-            edges_added=len(set(new_edges) - set(old_edges)),
-            edges_removed=len(set(old_edges) - set(new_edges)),
+            edges_added=len(set(new_edges) - old_edge_ids),
+            edges_removed=len(old_edge_ids - set(new_edges)),
             old_api_fingerprint=old_fingerprints,
             new_api_fingerprint=new_fingerprints,
             boundary_dirty=dirty,
@@ -270,6 +293,9 @@ def incremental_update(
             impact_frontier_size=impact["impact_frontier_size"],
             wide_impact=impact["wide_impact"],
         )
+        # TI-05 O2: delta/impact/boundary are computed — the dict copies have
+        # no further consumer (replace_snapshot uses the lists).
+        del new_nodes, new_edges
         status_counts = {status: 0 for status in ("resolved", "ambiguous", "unresolved")}
         for reference in resolution.references:
             status_counts[reference.status] += 1
