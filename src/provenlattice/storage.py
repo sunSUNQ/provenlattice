@@ -190,6 +190,55 @@ class SQLiteStorage:
             raise ValueError("unsupported snapshot table")
         return {row["id"]: dict(row) for row in self.connection.execute(f"SELECT * FROM {table}")}
 
+    # TI-05 (W1) — targeted read-only snapshots. `snapshot_id_sets` keeps only
+    # id sets in memory; `rows_by_ids` / `rows_by_file_ids` / `boundary_edges`
+    # fetch full rows on demand for the small affected subsets.
+    def snapshot_id_sets(self, table: str) -> set[str]:
+        if table not in {"nodes", "edges"}:
+            raise ValueError("unsupported snapshot table")
+        return {row["id"] for row in self.connection.execute(f"SELECT id FROM {table}")}
+
+    def rows_by_ids(self, table: str, ids: set[str], batch: int = 500) -> dict[str, dict]:
+        if table != "nodes":
+            raise ValueError("rows_by_ids supports nodes only")
+        if not ids:
+            return {}
+        result: dict[str, dict] = {}
+        ordered = sorted(ids)
+        for start in range(0, len(ordered), batch):
+            chunk = ordered[start:start + batch]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self.connection.execute(
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})", tuple(chunk)
+            ):
+                result[row["id"]] = dict(row)
+        return result
+
+    def rows_by_file_ids(self, table: str, file_ids: set[str], batch: int = 500) -> list[dict]:
+        if table != "nodes":
+            raise ValueError("rows_by_file_ids supports nodes only")
+        if not file_ids:
+            return []
+        result: list[dict] = []
+        ordered = sorted(file_ids)
+        for start in range(0, len(ordered), batch):
+            chunk = ordered[start:start + batch]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self.connection.execute(
+                f"SELECT * FROM nodes WHERE file_id IN ({placeholders})", tuple(chunk)
+            ):
+                result.append(dict(row))
+        return result
+
+    def boundary_edges(self) -> dict[str, dict]:
+        return {
+            row["id"]: dict(row)
+            for row in self.connection.execute(
+                "SELECT * FROM edges WHERE "
+                "json_extract(metadata, '$.scope') = 'boundary'"
+            )
+        }
+
     def shard_fingerprints(self) -> dict[str, str]:
         return {
             row["shard_id"]: row["api_fingerprint"]

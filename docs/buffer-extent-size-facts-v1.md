@@ -301,6 +301,20 @@ used for unknown pointers, array-adjusted parameters, unresolved member extents,
 and unsupported pointer shapes. A plain non-array scalar access has no
 `buffer_extent_v1` annotation.
 
+### 4.5 Memory-API source read facts (#160)
+
+For the bounded APIs `memcpy`/`memmove` (source arg 1), `memcmp` (args 0/1) and
+`memchr` (arg 0), the same CALL's `memory_access_v1` carries an additive
+`sources` list. Each entry has `access="READ"`, `kind="memory_length"`,
+`function`, `argument_index`, the length expression/status from arg 2, the
+source `object`, and -- when the source resolves to a fixed array -- an `extent`
+with the same structure as `buffer_extent_v1` (§4.1). Heap sources carry no
+extent on the call; the query joins them to their ALLOC by identity. A literal
+or otherwise unresolvable source has an empty object and a limitation, and is
+never assigned a guessed extent. `memset` has no source; destination writes
+remain B2's `access="CALL"` fact. `strlen`-family APIs are not modelled because
+their NUL-terminated length is not statically provable.
+
 ## 5. `memory_access_v1`
 
 Every access fact has `access`, `kind`, the common value fields, and `object`.

@@ -5379,6 +5379,22 @@ def _event_plain_decl(event: Mapping[str, Any]) -> str:
     return str((event.get("annotations") or {}).get("subject_decl", ""))
 
 
+def _inferred_scope(
+    scope_events: Mapping[tuple[str, str], tuple[tuple[int, int], ...]],
+    owner: str,
+    plain: str,
+    position: int,
+) -> int | None:
+    """The nearest preceding scoped event's declaration byte."""
+    best_start = -1
+    best_scope: int | None = None
+    for start, byte in scope_events.get((owner, plain), ()):
+        if start <= position and start > best_start:
+            best_start = start
+            best_scope = byte
+    return best_scope
+
+
 def _event_scope(
     event: Mapping[str, Any],
     plain: str,
@@ -5522,12 +5538,36 @@ def _bounds_query(
         "write_accesses": 0,
         "read_accesses": 0,
         "memory_length_calls": 0,
+        "memory_source_reads": 0,
     }
     exclusions: Counter = Counter()
 
     scope_events: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
     for event in events:
+        event_type = str(event.get("event_type", ""))
+        # A RELEASE attributes *itself* by its own token (#138), but it must
+        # not become the scope anchor for a later plain-token event: an
+        # out-parameter allocation (`posix_memalign`) publishes no scoped
+        # token, and inheriting the released declaration's byte would join a
+        # fresh inner allocation to the already-released outer one.
+        if event_type == "RELEASE":
+            continue
         owner = str(event.get("owner_symbol_id", ""))
+        if event_type == "DECLARATION":
+            # A declaration publishes its scoped token in
+            # `local_declaration_v1`, but `_event_plain_decl` reads access
+            # facts only. Anchoring the declaration itself is what lets a
+            # later out-parameter ALLOC infer its own scope (inner `p` gets
+            # the inner declaration, not the outer one).
+            declaration = _annotation_fact(event, _LOCAL_DECLARATION_KEY)
+            if declaration is not None:
+                scoped = declaration.get("declaration")
+                plain = _plain_from_scoped(scoped)
+                byte = _scope_byte(scoped)
+                if plain and byte is not None:
+                    scope_events[(owner, plain)].append(
+                        (int(event.get("start_byte") or 0), byte))
+            continue
         plain = _event_plain_decl(event)
         byte = _explicit_scope(event)
         if plain and byte is not None:
@@ -5645,10 +5685,107 @@ def _bounds_query(
         ]
 
         if kind == "memory_length":
+            if direction == "read":
+                source_facts = list(access.get("sources") or ())
+                if not source_facts and operation == "READ":
+                    source_facts = [access]
+                if not source_facts:
+                    # A destination-only API (`memset`) is B2's write; B3 does
+                    # not re-judge it, but the call is still counted.
+                    population["memory_length_calls"] += 1
+                    exclusions["write_direction"] += 1
+                    continue
+                population["memory_length_calls"] += 1
+                if not wanted:
+                    continue
+                for source_fact in source_facts:
+                    population["memory_source_reads"] += 1
+                    source_obj = source_fact.get("object") or {}
+                    src_decl = str(source_obj.get("decl", ""))
+                    src_member = str(source_obj.get("member", ""))
+                    src_name = _object_display_name(source_obj)
+                    if subject is not None and subject not in {
+                        src_decl, src_member, src_name,
+                    }:
+                        continue
+                    src_scope = (
+                        _scope_byte(source_obj.get("scoped_decl"))
+                        if source_obj.get("scoped_decl") else None
+                    )
+                    if src_scope is None:
+                        src_scope = _inferred_scope(
+                            scope_table, owner, src_decl, access_byte)
+                    src_identity = (owner, src_decl, src_scope)
+                    src_candidates = list(definitions.get(src_identity, ()))
+                    if src_scope is not None:
+                        src_candidates += definitions.get((owner, src_decl, None), ())
+                    src_relevant = [
+                        item for item in src_candidates
+                        if int(item["start"]) <= access_byte
+                    ]
+                    length = source_fact.get("constant")
+                    if source_fact.get("status") != "constant" or length is None:
+                        exclusions["unknown_extent"] += 1
+                        continue
+                    embedded = source_fact.get("extent") or {}
+                    byte_extent = embedded.get("bytes") or {}
+                    if (
+                        embedded.get("source") == "declared_array"
+                        and byte_extent.get("status") == "constant"
+                        and byte_extent.get("constant") is not None
+                    ):
+                        if int(length) <= int(byte_extent["constant"]):
+                            exclusions["within_extent"] += 1
+                            continue
+                        candidates.append(_oob_candidate(
+                            event=event, info=info, access=source_fact,
+                            extent=embedded, defect_key=defect_key, query=query,
+                            confidence=confidence, facets=facets_declared,
+                            index=int(length),
+                            extent_value=int(byte_extent["constant"]), unit="bytes",
+                            alloc=None, path=None, names=names,
+                            reachable=REACHABLE,
+                        ))
+                        continue
+                    if not src_decl:
+                        exclusions["unsupported"] += 1
+                        continue
+                    if not any(item["kind"] == "alloc" for item in src_relevant):
+                        exclusions["no_join"] += 1
+                        continue
+                    resolved = _resolve_heap(
+                        event, src_identity, src_relevant, points, adjacency,
+                        ordinal_table, max_hops=max_hops, max_paths=max_paths,
+                    )
+                    if resolved is None:
+                        exclusions[_read_fixup_reason(
+                            src_relevant, 0, access_byte)] += 1
+                        continue
+                    alloc, path, alloc_bytes, reach, budget, extras, release_uncertain = resolved
+                    if int(length) <= alloc_bytes:
+                        exclusions["within_extent"] += 1
+                        continue
+                    candidates.append(_oob_candidate(
+                        event=event, info=info,
+                        access=source_fact, extent=embedded,
+                        defect_key=defect_key, query=query,
+                        confidence=confidence, facets=facets_heap,
+                        index=int(length), extent_value=alloc_bytes,
+                        unit="bytes", alloc=alloc,
+                        alloc_extent=_annotation_fact(alloc, BUFFER_EXTENT_KEY) or {},
+                        path=path, names=names, reachable=reach,
+                        extra_allocations=extras, budget_truncated=budget,
+                        release_uncertain=release_uncertain,
+                    ))
+                continue
+            if operation != "CALL":
+                # A source-only API fact (memcmp/memchr) is a read, not B2's
+                # destination write.
+                population["read_accesses"] += 1
+                exclusions["read_direction"] += 1
+                continue
             population["memory_length_calls"] += 1
             if not include_memory_api:
-                # A memory API's length describes a write destination; its
-                # source extent is not published, so B3 does not judge it.
                 exclusions["write_direction"] += 1
                 continue
             if not wanted:
@@ -6215,7 +6352,8 @@ def _oob_candidate(
         anchor=event_id,
         discriminator=(
             f"{identity_key}|{owner_symbol_id}|{access.get('kind', '')}|"
-            f"{decl}|{member}|{index}|{extent_value}|{unit}"
+            f"{decl}|{member}|{access.get('argument_index', '')}|"
+            f"{index}|{extent_value}|{unit}"
         ),
         resolution_status=status,
         confidence=confidence[status],
@@ -6252,6 +6390,10 @@ def _oob_candidate(
             "unit": unit,
             "extent_source": str(extent.get("source", "")),
             "allocation_point": str(alloc.get("event_id", "")) if alloc else "",
+            "source_argument_index": (
+                int(access.get("argument_index", 0))
+                if str(access.get("access", "")) == "READ" else None
+            ),
             "allocation_points": [
                 item for item in (
                     str(alloc.get("event_id", "")) if alloc else "",

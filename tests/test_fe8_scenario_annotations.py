@@ -472,10 +472,9 @@ class ScenarioWalkerByteSpanTests(unittest.TestCase):
         # memory-API destination extents, 9->10 for #104 negative constant
         # index/offset facts, 10->11 for #134 local declaration/access fact
         # gaps, 11->12 for #141 signed negative literal boundary fixes,
-        # 12->13 for #139 unevaluated operand access facts, 13->14 for
-        # #138 scoped RELEASE identity, and 14->15 for #159 C++ new[]
-        # constant extents / nested constant pointer offsets. Each advance
-        # invalidates the sparse_cfg cache so the new facts are rematerialized.
+        # 12->13 for #139 unevaluated operand access facts, and 14->15 for
+        # #138 scoped RELEASE identity. Each advance invalidates the
+        # sparse_cfg cache so the new facts are rematerialized.
         self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 15)
 
     def test_sparse_cfg_version_bump_restalifies_cache(self) -> None:

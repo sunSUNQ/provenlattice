@@ -12,8 +12,9 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from provenlattice.graph import full_index
+from provenlattice.graph import PARSER_FACTS_VERSION, full_index
 from provenlattice.incremental import incremental_update
+from provenlattice.resolver import CALL_KIND_VERSION
 
 JUNIT_ASSERT = """\
 package org.junit;
@@ -168,8 +169,10 @@ class ParserCacheUpgradeTests(unittest.TestCase):
         ))
         write(root, "src/t/Other.java", "package t; public class Other {}\n")
 
-    def _tamper_old_parser_cache(self, database: Path) -> None:
-        """Simulate a V3 parser cache: no version + last-wins target_module."""
+    def _tamper_old_parser_cache(
+        self, database: Path, *, call_kind_only: bool = False,
+    ) -> None:
+        """Simulate an old cache: stale versions + last-wins resolved row."""
         with closing(sqlite3.connect(database)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
@@ -180,6 +183,10 @@ class ParserCacheUpgradeTests(unittest.TestCase):
                     continue
                 parsed = metadata.get("parsed") or {}
                 parsed.pop("parser_facts_version", None)
+                parsed.pop("call_kind_version", None)
+                if call_kind_only:
+                    parsed["parser_facts_version"] = PARSER_FACTS_VERSION
+                    parsed["call_kind_version"] = CALL_KIND_VERSION - 1
                 for reference in parsed.get("references", []):
                     if (
                         reference.get("reference_type") == "CALLS"
@@ -194,6 +201,19 @@ class ParserCacheUpgradeTests(unittest.TestCase):
                 connection.execute(
                     "UPDATE nodes SET metadata=? WHERE id=?",
                     (json.dumps(metadata, sort_keys=True), row["id"]),
+                )
+            junit = connection.execute(
+                "SELECT id FROM nodes "
+                "WHERE qualified_name='org.junit.Assert.assertEquals' LIMIT 1"
+            ).fetchone()
+            if junit is not None:
+                old_metadata = json.dumps({"call_kind_version": 3})
+                connection.execute(
+                    "UPDATE raw_references SET status='resolved', "
+                    "resolved_symbol_id=?, target_module='org.junit.Assert', "
+                    "candidate_symbols=?, metadata=? "
+                    "WHERE reference_type='CALLS' AND raw_name='assertEquals'",
+                    (junit["id"], json.dumps([junit["id"]]), old_metadata),
                 )
             connection.commit()
 
@@ -220,6 +240,7 @@ class ParserCacheUpgradeTests(unittest.TestCase):
         row, names = self._call_row(database)
         self.assertEqual(row["status"], "ambiguous")
         self.assertIsNone(row["resolved_symbol_id"])
+        self.assertIsNone(row["target_module"])
         self.assertEqual(
             names,
             {
@@ -249,6 +270,19 @@ class ParserCacheUpgradeTests(unittest.TestCase):
             self._tamper_old_parser_cache(database)
             write(root, "src/t/Other.java",
                   "package t; public class Other { int x; }\n")
+            result = incremental_update(root, database)
+            self.assertTrue(result["changed"])
+            self.assertGreaterEqual(result["metrics"]["files_reparsed"], 1)
+            self._assert_ambiguous_java_only(database)
+
+    def test_no_change_incremental_reparses_stale_call_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            self._write_fixture(root)
+            database = Path(temporary) / "graph.db"
+            full_index(root, database)
+            # Parser facts are current; only the resolver semantics are old.
+            self._tamper_old_parser_cache(database, call_kind_only=True)
             result = incremental_update(root, database)
             self.assertTrue(result["changed"])
             self.assertGreaterEqual(result["metrics"]["files_reparsed"], 1)
