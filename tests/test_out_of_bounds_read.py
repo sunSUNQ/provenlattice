@@ -275,6 +275,48 @@ static void f(void) {
 """
 
 
+NEW_ARRAY_READ = r"""
+void char_new(void) {
+    char *p = new char[4];
+    char v = p[4];
+    (void)v;
+}
+void char_new_valid(void) {
+    char *p = new char[4];
+    char v = p[3];
+    (void)v;
+}
+void char_new_dynamic(int n) {
+    char *p = new char[n];
+    char v = p[4];
+    (void)v;
+}
+void int_new(void) {
+    int *p = new int[4];
+    int v = p[5];
+    (void)v;
+}
+"""
+
+POINTER_OFFSET_FOLD = r"""
+#include <stdlib.h>
+void folded(void) {
+    char *p = malloc(4);
+    char v = *(p + 2 + 2);
+    (void)v;
+}
+void cast_base(void) {
+    char *p = malloc(4);
+    char v = *((char *)p + 4);
+    (void)v;
+}
+void dynamic_chain(int i) {
+    char *p = malloc(4);
+    char v = *(p + 2 + i);
+    (void)v;
+}
+"""
+
 class OutOfBoundsReadTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -547,6 +589,32 @@ class OutOfBoundsReadTests(unittest.TestCase):
         self.assertEqual(
             candidates[0]["metadata"]["anchor_span"]["relative_path"], "src/a.c")
         self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+
+    def test_cpp_new_array_read_is_a_candidate(self) -> None:
+        self.build(NEW_ARRAY_READ, name="src/t.cpp")
+        env = self.query()
+        candidates = [c for c in env["candidates"]
+                      if c["query"] == "out_of_bounds_read"]
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["metadata"]["index"], 4)
+        self.assertEqual(candidate["metadata"]["extent"], 4)
+        self.assertEqual(candidate["metadata"]["unit"], "bytes")
+        self.assertEqual(candidate["subject"]["name"], "p")
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(exclusions.get("unknown_extent", 0), 1)
+        self.assertGreaterEqual(exclusions.get("unit_mismatch", 0), 1)
+
+    def test_pointer_offset_constant_chain_is_a_candidate(self) -> None:
+        self.build(POINTER_OFFSET_FOLD)
+        env = self.query()
+        candidates = [c for c in env["candidates"]
+                      if c["query"] == "out_of_bounds_read"]
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual({c["metadata"]["index"] for c in candidates}, {4})
+        self.assertEqual({c["subject"]["name"] for c in candidates}, {"p"})
+        self.assertGreaterEqual(
+            env["coverage"]["exclusions"].get("dynamic_index", 0), 1)
 
     def test_registration_and_category(self) -> None:
         self.assertIn(defect.OUT_OF_BOUNDS_READ, defect.QUERY_NAMES)

@@ -212,10 +212,13 @@ Examples:
 }
 ```
 
-Other allocator families and C++ `new` produce `status="unknown"` with a
-limitation rather than guessing which argument is a size. `malloc(sizeof(p))`
-retains only that byte-size expression; it is not treated as the extent of the
-object pointed to by `p`.
+Other allocator families and unsized/non-character C++ `new` forms produce
+`status="unknown"` with a limitation rather than guessing which argument is a
+size. `new T[N]` with a character element type and constant `N` publishes a
+constant byte extent (element size one); dynamic `N` is an expression and
+non-character element types stay unknown because the target ABI element size is
+not available. `malloc(sizeof(p))` retains only that byte-size expression; it is
+not treated as the extent of the object pointed to by `p`.
 
 The allocation `object` is populated only when the allocator result itself has
 a direct value-flow path to a resolved **pointer** target of a plain `=`
@@ -404,10 +407,13 @@ that same base/offset orientation. If neither operand provides enough
 pointer/array evidence, the offset and object are unknown rather than blindly
 using the left operand as the base. C++ pointer arithmetic additionally
 requires builtin operand types so an overloaded `operator+`/`operator-` is not
-reinterpreted as pointer arithmetic. Arithmetic whose base/offset shape cannot
-be separated safely is `status="unknown"` with `complex pointer arithmetic` or
-`commuted pointer arithmetic` as its limitation. Plain `*p` has no offset
-annotation.
+reinterpreted as pointer arithmetic. Nested constant `+`/`-` chains over the
+same base are folded (`*(p + 2 + 2)`, `*(2 + p + 2)`), and a character-family
+pointer cast over a character base is accepted (`*((char *)p + 4)`); a dynamic
+offset keeps the base and a null constant. Non-character casts, C++ field
+offsets, and two-object bases remain `status="unknown"` with `complex pointer
+arithmetic` or `commuted pointer arithmetic` as their limitation. Plain `*p`
+has no offset annotation.
 
 ### 5.3 Memory-API length
 
@@ -455,11 +461,12 @@ The following are not proven ranges and must remain unknown/unsupported:
   out-of-line method member fallback;
 - array-adjusted parameters, pointers/references to arrays, typedef recovery,
   and points-to propagation;
-- cast/computed array bases, ambiguous commuted subscripts, and unindexed
-  range-for declaration identities;
+- non-character casts over array bases, ambiguous commuted subscripts, and
+  unindexed range-for declaration identities;
 - target-ABI byte sizes other than the character types listed above;
 - target-dependent signed/unsigned arithmetic, general expression evaluation,
-  complex pointer arithmetic, and `sizeof` evaluation;
+  non-constant/non-character-cast pointer arithmetic, and `sizeof` evaluation;
+- unsized/dynamic/non-character C++ `new[]` extents;
 - C++ conditional allocation value flow and non-pointer allocation casts;
 - cross-function size summaries, full C++ object/RAII modeling, and general
   range analysis.
@@ -476,8 +483,10 @@ The metadata structure change advances:
   recognition, **8 -> 9** (`cpp-sparse_cfg-v9`) for #94 memory-API destination
   extents, **9 -> 10** for #104 negative index/offset facts, **10 -> 11** for
   #134 local declaration/access fact gaps, **11 -> 12** for #141 signed
-  negative-literal boundary corrections, and **12 -> 13** for #139 unevaluated
-  operand access facts;
+  negative-literal boundary corrections, **12 -> 13** for #139 unevaluated
+  operand access facts, **13 -> 14** for #138 scoped RELEASE identity, and
+  **14 -> 15** for #159 C++ `new[]` constant extents / nested constant pointer
+  offsets;
 - `sparse_dfg:cpp`: **3 -> 4** (`cpp-sparse_dfg-v4`), unchanged by #94.
 
 `events:cpp` remained version 2 at the time of the original change because the

@@ -397,6 +397,37 @@ void touch(void) {
 """
 
 
+NEW_ARRAY_WRITE = r"""
+void char_new_write(void) {
+    char *p = new char[4];
+    p[4] = 0;
+}
+void char_new_valid(void) {
+    char *p = new char[4];
+    p[3] = 0;
+}
+void int_new_write(void) {
+    int *p = new int[4];
+    p[5] = 0;
+}
+"""
+
+POINTER_OFFSET_WRITE = r"""
+#include <stdlib.h>
+void folded(void) {
+    char *p = malloc(4);
+    *(p + 2 + 2) = 0;
+}
+void cast_base(void) {
+    char *p = malloc(4);
+    *((char *)p + 4) = 0;
+}
+void dynamic_chain(int i) {
+    char *p = malloc(4);
+    *(p + 2 + i) = 0;
+}
+"""
+
 class OutOfBoundsWriteTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -518,6 +549,32 @@ class OutOfBoundsWriteTests(unittest.TestCase):
         self.assertEqual(
             [c for c in env["candidates"] if c["query"] == "out_of_bounds_write"],
             [])
+
+    def test_cpp_new_array_write_is_a_candidate(self) -> None:
+        self.build(NEW_ARRAY_WRITE, name="src/t.cpp")
+        env = self.query()
+        candidates = [c for c in env["candidates"]
+                      if c["query"] == "out_of_bounds_write"]
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["metadata"]["index"], 4)
+        self.assertEqual(candidate["metadata"]["extent"], 4)
+        self.assertEqual(candidate["metadata"]["unit"], "bytes")
+        self.assertEqual(candidate["subject"]["name"], "p")
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(exclusions.get("valid", 0), 1)
+        self.assertGreaterEqual(exclusions.get("unit_mismatch", 0), 1)
+
+    def test_pointer_offset_constant_chain_is_a_candidate(self) -> None:
+        self.build(POINTER_OFFSET_WRITE)
+        env = self.query()
+        candidates = [c for c in env["candidates"]
+                      if c["query"] == "out_of_bounds_write"]
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual({c["metadata"]["index"] for c in candidates}, {4})
+        self.assertEqual({c["subject"]["name"] for c in candidates}, {"p"})
+        self.assertGreaterEqual(
+            env["coverage"]["exclusions"].get("dynamic_index", 0), 1)
 
     def test_memory_category_and_all_include_the_query(self) -> None:
         self.build(DECLARED)

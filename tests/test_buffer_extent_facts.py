@@ -1955,7 +1955,7 @@ class BufferExtentFactsTests(unittest.TestCase):
         self.assertEqual(self.fact(golden, "buffer_extent_v1")["constant"], 6)
 
     def test_scfg_version_and_dfg_dependency_freshness(self) -> None:
-        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 14)
+        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 15)
         self.assertEqual(ANALYZER_VERSIONS["sparse_dfg:cpp"], 4)
         self.assertEqual(ANALYZER_VERSIONS["events:cpp"], 3)
         self.materialize("sparse_dfg")
@@ -2013,6 +2013,132 @@ class BufferExtentFactsTests(unittest.TestCase):
                    for candidate in result["candidates"]),
             ["memory_length", "subscript"])
 
+
+
+
+
+NEW_ARRAY_FACTS = r"""
+void const_new(void) {
+    char *p = new char[4];
+    (void)p;
+}
+void signed_new(void) {
+    signed char *p = new signed char[4];
+    (void)p;
+}
+void dynamic_new(int n) {
+    char *p = new char[n];
+    (void)p;
+}
+void unsized_new(void) {
+    char *p = new char;
+    (void)p;
+}
+void int_new(void) {
+    int *p = new int[4];
+    (void)p;
+}
+"""
+
+POINTER_OFFSET_FACTS = r"""
+#include <stdlib.h>
+void folded(void) {
+    char *p = malloc(4);
+    char v = *(p + 2 + 2);
+    (void)v;
+}
+void cast_base(void) {
+    char *p = malloc(4);
+    char v = *((char *)p + 4);
+    (void)v;
+}
+void dynamic_chain(int i) {
+    char *p = malloc(4);
+    char v = *(p + 2 + i);
+    (void)v;
+}
+void int_cast(void) {
+    char *p = malloc(4);
+    char v = *((int *)p + 4);
+    (void)v;
+}
+"""
+
+
+def _followup_fact(event, key):
+    value = (event.get("annotations") or {}).get(key)
+    return json.loads(value) if isinstance(value, str) else value
+
+
+class B3FollowupExtentTests(unittest.TestCase):
+    """#159: constant new[] and nested constant pointer-offset extent facts."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "repo"
+        self.database = Path(self.temp.name) / "graph.db"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def materialize(self, files: dict[str, str]) -> None:
+        for relative, text in files.items():
+            write(self.root / relative, text)
+        full_index(self.root, self.database)
+        analyze_scope(self.root, "src", ("sparse_cfg",), database=self.database)
+
+    def events(self, relative: str) -> list[dict]:
+        env = query_analysis(
+            self.root, "sparse_cfg", file_path=relative, database=self.database
+        )
+        self.assertEqual(env["status"], "available", env.get("reason"))
+        return env["events"]
+
+    def test_cpp_new_array_extent_facts(self) -> None:
+        self.materialize({"src/new.cpp": NEW_ARRAY_FACTS})
+        facts = {}
+        for event in self.events("src/new.cpp"):
+            if event["event_type"] != "ALLOC":
+                continue
+            facts[event["owner_qualified_name"]] = _followup_fact(
+                event, "buffer_extent_v1")
+        constant = facts["const_new"]
+        self.assertEqual(constant["source"], "allocation")
+        self.assertEqual(constant["unit"], "bytes")
+        self.assertEqual(constant["status"], "constant")
+        self.assertEqual(constant["constant"], 4)
+        self.assertEqual(facts["signed_new"]["constant"], 4)
+        dynamic = facts["dynamic_new"]
+        self.assertEqual(dynamic["status"], "expression")
+        self.assertIsNone(dynamic["constant"])
+        self.assertIn("not a compile-time constant", dynamic["limitation"])
+        unsized = facts["unsized_new"]
+        self.assertEqual(unsized["status"], "unknown")
+        self.assertIn("unsized new", unsized["limitation"])
+        integer = facts["int_new"]
+        self.assertEqual(integer["status"], "unknown")
+        self.assertIn("target ABI element size", integer["limitation"])
+
+    def test_nested_pointer_offset_facts(self) -> None:
+        self.materialize({"src/offset.c": POINTER_OFFSET_FACTS})
+        facts = {}
+        for event in self.events("src/offset.c"):
+            access = _followup_fact(event, "memory_access_v1")
+            if access is None:
+                continue
+            facts[event["owner_qualified_name"]] = access
+        folded = facts["folded"]
+        self.assertEqual(folded["kind"], "pointer_offset")
+        self.assertEqual(folded["status"], "constant")
+        self.assertEqual(folded["constant"], 4)
+        self.assertEqual(facts["cast_base"]["constant"], 4)
+        dynamic = facts["dynamic_chain"]
+        self.assertEqual(dynamic["status"], "expression")
+        self.assertIsNone(dynamic["constant"])
+        self.assertEqual(dynamic["limitation"], "offset is not a compile-time constant")
+        cast = facts["int_cast"]
+        self.assertEqual(cast["status"], "unknown")
+        self.assertIn("pointer arithmetic", cast["limitation"])
 
 if __name__ == "__main__":
     unittest.main()
