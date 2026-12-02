@@ -396,6 +396,38 @@ void touch(void) {
 }
 """
 
+# `posix_memalign` is an out-parameter allocator: its ALLOC fact carries only
+# the plain token, so the query infers the scope from the declaration anchors.
+# A shadowed release of the outer `p` must not anchor the inner allocation to
+# the released outer declaration.
+SHADOW_RELEASE_OUT_PARAM = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p;
+    posix_memalign((void **)&p, 8, 4);
+    free(p);
+    {
+        char *p;
+        posix_memalign((void **)&p, 8, 8);
+        p[4] = 0;
+    }
+}
+"""
+
+SHADOW_RELEASE_OUT_PARAM_OOB = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p;
+    posix_memalign((void **)&p, 8, 4);
+    free(p);
+    {
+        char *p;
+        posix_memalign((void **)&p, 8, 8);
+        p[8] = 0;
+    }
+}
+"""
+
 
 class OutOfBoundsWriteTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -735,6 +767,28 @@ class OutOfBoundsWriteTests(unittest.TestCase):
         self.assertEqual(candidates[0]["metadata"]["access_kind"], "memory_length")
         self.assertEqual(candidates[0]["metadata"]["index"], 8)
         self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+
+    def test_out_param_allocation_does_not_inherit_the_released_scope(self) -> None:
+        # The inner 8-byte allocation is live and `p[4]` is in bounds. Before
+        # the declaration anchors were consumed, the inner ALLOC inherited the
+        # released outer declaration's scope and joined the outer malloc(4),
+        # producing a resolved false positive.
+        self.build(SHADOW_RELEASE_OUT_PARAM)
+        env = self.query(confidence_gate=None)
+        self.assertEqual(
+            [c for c in env["candidates"] if c["query"] == "out_of_bounds_write"],
+            [])
+        self.assertGreaterEqual(env["coverage"]["exclusions"].get("valid", 0), 1)
+
+    def test_out_param_allocation_keeps_the_inner_extent(self) -> None:
+        # The same scope bug hid a true OOB: `p[8]` on the inner 8-byte
+        # allocation must resolve against extent 8, not become no_join.
+        self.build(SHADOW_RELEASE_OUT_PARAM_OOB)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "resolved")
+        self.assertEqual(candidates[0]["metadata"]["index"], 8)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 8)
 
     def test_tokenless_release_keeps_the_legacy_ambiguous_shape(self) -> None:
         # Simulate a pre-#138 cached row: the RELEASE keeps its plain
