@@ -141,7 +141,10 @@ class E3MemberOwnerTests(unittest.TestCase):
             self.assertEqual(update["metrics"]["files_parsed"], 0)
 
     def test_parser_facts_version_bumped(self) -> None:
-        self.assertEqual(PARSER_FACTS_VERSION, 3)
+        # E3 introduced PARSER_FACTS_VERSION 3. Later parse-time fact changes
+        # legitimately bump further (e.g. A1 #166 -> 4); the pin only guards
+        # against the constant being reverted below E3's baseline.
+        self.assertGreaterEqual(PARSER_FACTS_VERSION, 3)
 
 
 if __name__ == "__main__":
