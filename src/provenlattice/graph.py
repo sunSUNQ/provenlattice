@@ -15,7 +15,9 @@ from .storage import SQLiteStorage
 
 # 3: E3-M1 — out-of-line C++ member definitions now scope owner() with their
 #    explicit_scope segments (parse-time fact change; triggers cache-upgrade).
-PARSER_FACTS_VERSION = 3
+# 4: A1-M2 — preprocessor-stripping fallback recovers function symbols
+#    swallowed by giant ERROR nodes (parse-time fact change).
+PARSER_FACTS_VERSION = 4
 
 
 def parsed_to_dict(parsed: ParsedFile) -> dict:
