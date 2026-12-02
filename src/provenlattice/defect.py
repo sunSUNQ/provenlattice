@@ -5424,6 +5424,48 @@ def _event_scope(
     return best_scope
 
 
+def _alloc_scope(
+    event: Mapping[str, Any],
+    plain: str,
+    declaration_scopes: Mapping[tuple[str, str], tuple[tuple[int, int], ...]],
+    access_scopes: Mapping[tuple[str, str], tuple[tuple[int, int], ...]],
+) -> int | None:
+    """Attribute a plain-token ALLOC to the declaration it is used as.
+
+    An out-parameter allocation (`posix_memalign`) publishes only the plain
+    token, so the query has to infer which declaration it belongs to. The
+    nearest preceding declaration is not proof: a sibling block's `p` is
+    already closed when the ALLOC runs. The next explicit access of the same
+    plain token is a better anchor *when no declaration sits between the ALLOC
+    and that access* -- the allocation is used as that declaration's object.
+
+    If the next access is separated by a declaration, fall back to the nearest
+    preceding declaration only when it is the first declaration of that plain
+    token in the function. A later candidate may be a closed sibling, so the
+    query fails closed to `None` instead of inheriting it.
+    """
+    explicit = _explicit_scope(event)
+    if explicit is not None:
+        return explicit
+    owner = str(event.get("owner_symbol_id", ""))
+    position = int(event.get("start_byte") or 0)
+    declarations = declaration_scopes.get((owner, plain), ())
+    for start, byte in access_scopes.get((owner, plain), ()):
+        if start <= position:
+            continue
+        if any(position < decl_start <= start for decl_start, _ in declarations):
+            break
+        return byte
+    preceding = [
+        (start, byte) for start, byte in declarations if start <= position
+    ]
+    if preceding:
+        decl_start, byte = max(preceding)
+        if not any(start < decl_start for start, _ in declarations):
+            return byte
+    return None
+
+
 def _blocked_path(
     adjacency: Adjacency,
     points: Points,
@@ -5543,8 +5585,12 @@ def _bounds_query(
     exclusions: Counter = Counter()
 
     scope_events: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+    declaration_scopes: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+    access_scopes: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
     for event in events:
         event_type = str(event.get("event_type", ""))
+        owner = str(event.get("owner_symbol_id", ""))
+        start = int(event.get("start_byte") or 0)
         # A RELEASE attributes *itself* by its own token (#138), but it must
         # not become the scope anchor for a later plain-token event: an
         # out-parameter allocation (`posix_memalign`) publishes no scoped
@@ -5552,29 +5598,39 @@ def _bounds_query(
         # fresh inner allocation to the already-released outer one.
         if event_type == "RELEASE":
             continue
-        owner = str(event.get("owner_symbol_id", ""))
         if event_type == "DECLARATION":
             # A declaration publishes its scoped token in
             # `local_declaration_v1`, but `_event_plain_decl` reads access
-            # facts only. Anchoring the declaration itself is what lets a
-            # later out-parameter ALLOC infer its own scope (inner `p` gets
-            # the inner declaration, not the outer one).
+            # facts only. Keep declarations in their own table: an ALLOC uses
+            # `_alloc_scope`, which checks whether the declaration is still
+            # the one the allocation is used as. Feeding them to the generic
+            # nearest-preceding inference would let a closed sibling anchor a
+            # later out-parameter allocation.
             declaration = _annotation_fact(event, _LOCAL_DECLARATION_KEY)
             if declaration is not None:
                 scoped = declaration.get("declaration")
                 plain = _plain_from_scoped(scoped)
                 byte = _scope_byte(scoped)
                 if plain and byte is not None:
-                    scope_events[(owner, plain)].append(
-                        (int(event.get("start_byte") or 0), byte))
+                    declaration_scopes[(owner, plain)].append((start, byte))
             continue
         plain = _event_plain_decl(event)
         byte = _explicit_scope(event)
         if plain and byte is not None:
-            scope_events[(owner, plain)].append(
-                (int(event.get("start_byte") or 0), byte))
+            scope_events[(owner, plain)].append((start, byte))
+            if (
+                event_type in {"READ", "WRITE", "DEREFERENCE"}
+                or _annotation_fact(event, MEMORY_ACCESS_KEY) is not None
+            ):
+                access_scopes[(owner, plain)].append((start, byte))
     scope_table = {
         key: tuple(sorted(value)) for key, value in scope_events.items()
+    }
+    declaration_table = {
+        key: tuple(sorted(value)) for key, value in declaration_scopes.items()
+    }
+    access_table = {
+        key: tuple(sorted(value)) for key, value in access_scopes.items()
     }
 
     definitions: dict[
@@ -5586,7 +5642,11 @@ def _bounds_query(
         if not plain:
             continue
         owner = str(event.get("owner_symbol_id", ""))
-        scope = _event_scope(event, plain, scope_table)
+        scope = (
+            _alloc_scope(event, plain, declaration_table, access_table)
+            if event_type == "ALLOC"
+            else _event_scope(event, plain, scope_table)
+        )
         start = int(event.get("start_byte") or 0)
         if event_type == "ALLOC":
             extent = _annotation_fact(event, BUFFER_EXTENT_KEY)

@@ -428,6 +428,40 @@ void touch(void) {
 }
 """
 
+# A sibling block's declaration is closed before the out-parameter ALLOC runs;
+# it must not anchor that ALLOC to the sibling's scope.
+CLOSED_SIBLING_OUT_PARAM = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p = malloc(4);
+    { char *p; }
+    posix_memalign((void **)&p, 8, 8);
+    p[4] = 0;
+}
+"""
+
+CLOSED_SIBLING_OUT_PARAM_OOB = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p;
+    { char *p; }
+    posix_memalign((void **)&p, 8, 4);
+    p[4] = 0;
+}
+"""
+
+# The outer allocation is followed by an inner shadow block that *uses* its
+# own `p`; the next access after the outer ALLOC therefore belongs to the
+# inner declaration, and the outer allocation must keep its own scope.
+OUTER_ALLOC_INNER_SHADOW = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p = malloc(4);
+    { char *p = malloc(8); p[0] = 1; }
+    p[4] = 0;
+}
+"""
+
 
 NEW_ARRAY_WRITE = r"""
 void char_new_write(void) {
@@ -846,6 +880,36 @@ class OutOfBoundsWriteTests(unittest.TestCase):
         self.assertEqual(candidates[0]["resolution_status"], "resolved")
         self.assertEqual(candidates[0]["metadata"]["index"], 8)
         self.assertEqual(candidates[0]["metadata"]["extent"], 8)
+
+    def test_closed_sibling_declaration_does_not_anchor_out_param(self) -> None:
+        # The `{ char *p; }` block is closed before posix_memalign; the inner
+        # declaration's scope must not be inherited by the new 8-byte ALLOC.
+        self.build(CLOSED_SIBLING_OUT_PARAM)
+        env = self.query(confidence_gate=None)
+        self.assertEqual(
+            [c for c in env["candidates"] if c["query"] == "out_of_bounds_write"],
+            [])
+        self.assertGreaterEqual(env["coverage"]["exclusions"].get("valid", 0), 1)
+
+    def test_closed_sibling_declaration_keeps_true_oob(self) -> None:
+        # Symmetric shape: the out-parameter allocation is 4 bytes; `p[4]` is
+        # a true OOB on the outer declaration, not a no_join.
+        self.build(CLOSED_SIBLING_OUT_PARAM_OOB)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "resolved")
+        self.assertEqual(candidates[0]["metadata"]["index"], 4)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+
+    def test_outer_allocation_keeps_its_scope_across_inner_shadow(self) -> None:
+        # The next access after the outer ALLOC belongs to the inner `p`; the
+        # outer 4-byte allocation must still resolve `p[4]` after the block.
+        self.build(OUTER_ALLOC_INNER_SHADOW)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "resolved")
+        self.assertEqual(candidates[0]["metadata"]["index"], 4)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 4)
 
     def test_tokenless_release_keeps_the_legacy_ambiguous_shape(self) -> None:
         # Simulate a pre-#138 cached row: the RELEASE keeps its plain
