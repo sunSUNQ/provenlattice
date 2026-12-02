@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
@@ -265,6 +266,221 @@ class SQLiteStorage:
         )
         return {row["id"] for row in rows}
 
+    # ------------------------------------------------------------------
+    # TI-04 (W2, issue-pilot #165) — targeted write primitives. Additive:
+    # no schema change, replace_snapshot untouched. All statements are
+    # delete-by-id / upsert-by-primary-key; there is no bulk DELETE FROM
+    # here (full-rebuild stays replace_snapshot's job).
+    #
+    # Frozen contract TI_W2_IMPLEMENTATION_CONTRACT.md §5:
+    #   delete order  shard_edges -> edges -> raw_references -> nodes
+    #                 -> shards -> file_state -> files
+    #   upsert order  files -> file_state -> nodes -> edges
+    #                 -> shard_edges -> raw_references -> shards
+    # Delete cascades (files -> nodes/edges/references) are pre-computed
+    # into the explicit id sets by _compute_local_write_set; the storage
+    # layer never re-derives graph semantics.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _delete_by_id(connection: sqlite3.Connection, table: str, column: str,
+                      ids: set[str], batch: int = 500) -> int:
+        if not ids:
+            return 0
+        removed = 0
+        ordered = sorted(ids)
+        for start in range(0, len(ordered), batch):
+            chunk = ordered[start:start + batch]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = connection.execute(
+                f"DELETE FROM {table} WHERE {column} IN ({placeholders})", tuple(chunk)
+            )
+            removed += cursor.rowcount
+        return removed
+
+    @staticmethod
+    def _upsert(connection: sqlite3.Connection, table: str, columns: tuple[str, ...],
+                primary_key: str, rows: list[tuple], batch: int = 500) -> int:
+        if not rows:
+            return 0
+        placeholders = ",".join("?" for _ in columns)
+        assignments = ",".join(f"{column}=excluded.{column}" for column in columns)
+        statement = (
+            f"INSERT INTO {table}({','.join(columns)}) VALUES({placeholders}) "
+            f"ON CONFLICT({primary_key}) DO UPDATE SET {assignments}"
+        )
+        written = 0
+        for start in range(0, len(rows), batch):
+            connection.executemany(statement, rows[start:start + batch])
+            written += len(rows[start:start + batch])
+        return written
+
+    # -- targeted deletes -------------------------------------------------
+
+    def delete_edges_by_id(self, connection: sqlite3.Connection, edge_ids: set[str]) -> int:
+        """Delete edges plus their shard_edges boundary rows."""
+        self._delete_by_id(connection, "shard_edges", "edge_id", edge_ids)
+        return self._delete_by_id(connection, "edges", "id", edge_ids)
+
+    def delete_nodes_by_id(self, connection: sqlite3.Connection, node_ids: set[str]) -> int:
+        return self._delete_by_id(connection, "nodes", "id", node_ids)
+
+    def delete_references_by_id(self, connection: sqlite3.Connection,
+                                reference_ids: set[str]) -> int:
+        return self._delete_by_id(connection, "raw_references", "id", reference_ids)
+
+    def delete_shards_by_id(self, connection: sqlite3.Connection, shard_ids: set[str]) -> int:
+        return self._delete_by_id(connection, "shards", "shard_id", shard_ids)
+
+    def delete_files_by_id(self, connection: sqlite3.Connection, file_ids: set[str]) -> int:
+        """Delete file_state + files rows. Node/edge/reference cascades for
+        these files arrive as explicit id sets (frozen contract §5)."""
+        self._delete_by_id(connection, "file_state", "file_id", file_ids)
+        return self._delete_by_id(connection, "files", "file_id", file_ids)
+
+    # -- targeted upserts (full-column ON CONFLICT row replace) ----------
+
+    def upsert_files(self, connection: sqlite3.Connection, files: list[dict]) -> int:
+        """`files` rows must carry file_id/repo_id/shard_id/path/language/
+        source_hash/generation (write-set builder enriches build_graph's
+        file records with repo_id + generation)."""
+        columns = ("file_id", "repo_id", "shard_id", "path", "language",
+                   "source_hash", "generation")
+        rows = [
+            (item["file_id"], item["repo_id"], item["shard_id"], item["path"],
+             item["language"], item["source_hash"], item["generation"])
+            for item in files
+        ]
+        return self._upsert(connection, "files", columns, "file_id", rows)
+
+    def upsert_file_states(self, connection: sqlite3.Connection, file_states: list[dict]) -> int:
+        columns = ("file_id", "path", "source_hash", "generation")
+        rows = [
+            (item["file_id"], item["path"], item["source_hash"], item["generation"])
+            for item in file_states
+        ]
+        return self._upsert(connection, "file_state", columns, "file_id", rows)
+
+    def upsert_nodes(self, connection: sqlite3.Connection, nodes: list[Node]) -> int:
+        columns = ("id", "kind", "repo_id", "shard_id", "file_id", "name",
+                   "qualified_name", "language", "start_line", "end_line",
+                   "signature", "source_hash", "generation", "metadata")
+        rows = [
+            (node.id, node.kind, node.repo_id, node.shard_id, node.file_id,
+             node.name, node.qualified_name, node.language, node.start_line,
+             node.end_line, node.signature, node.source_hash, node.generation,
+             json.dumps(node.metadata, sort_keys=True))
+            for node in nodes
+        ]
+        return self._upsert(connection, "nodes", columns, "id", rows)
+
+    def upsert_edges(self, connection: sqlite3.Connection, edges: list[Edge]) -> int:
+        columns = ("id", "src_id", "dst_id", "type", "provenance", "confidence",
+                   "generation", "metadata")
+        rows = [
+            (edge.id, edge.src_id, edge.dst_id, edge.type, edge.provenance,
+             edge.confidence, edge.generation, json.dumps(edge.metadata, sort_keys=True))
+            for edge in edges
+        ]
+        return self._upsert(connection, "edges", columns, "id", rows)
+
+    def upsert_shard_edges(self, connection: sqlite3.Connection, edges: list[Edge]) -> int:
+        """Boundary rows only, mirroring replace_snapshot's shard_edges insert."""
+        columns = ("edge_id", "src_shard_id", "dst_shard_id", "edge_type",
+                   "raw_reference_id")
+        rows = [
+            (edge.id, edge.metadata["src_shard_id"], edge.metadata["dst_shard_id"],
+             edge.type, edge.metadata.get("raw_reference_id"))
+            for edge in edges
+            if edge.metadata.get("scope") == "boundary"
+            and edge.metadata.get("src_shard_id")
+            and edge.metadata.get("dst_shard_id")
+        ]
+        return self._upsert(connection, "shard_edges", columns, "edge_id", rows)
+
+    def upsert_references(self, connection: sqlite3.Connection,
+                          references: list[RawReference]) -> int:
+        columns = ("id", "repo_id", "file_id", "owner_symbol_id", "raw_name",
+                   "reference_type", "target_module", "start_line", "end_line",
+                   "status", "candidate_symbols", "resolved_symbol_id",
+                   "resolution_strategy", "provenance", "confidence",
+                   "generation", "metadata")
+        rows = [
+            (reference.id, reference.repo_id, reference.file_id,
+             reference.owner_symbol_id, reference.raw_name,
+             reference.reference_type, reference.target_module,
+             reference.start_line, reference.end_line, reference.status,
+             json.dumps(reference.candidate_symbols), reference.resolved_symbol_id,
+             reference.resolution_strategy, reference.provenance,
+             reference.confidence, reference.generation,
+             json.dumps(reference.metadata, sort_keys=True))
+            for reference in references
+        ]
+        return self._upsert(connection, "raw_references", columns, "id", rows)
+
+    def upsert_shards(self, connection: sqlite3.Connection, shards: list[Shard]) -> int:
+        columns = ("shard_id", "repo_id", "path", "nodes_count", "edges_count",
+                   "public_symbols", "api_fingerprint", "generation", "boundary_dirty")
+        rows = [
+            (shard.shard_id, shard.repo_id, shard.path, shard.nodes_count,
+             shard.edges_count, json.dumps(shard.public_symbols),
+             shard.api_fingerprint, shard.generation, int(shard.boundary_dirty))
+            for shard in shards
+        ]
+        return self._upsert(connection, "shards", columns, "shard_id", rows)
+
+    # -- composite entry --------------------------------------------------
+
+    def apply_local_update(
+        self,
+        *,
+        repo_id: str,
+        root: Path,
+        generation: int,
+        mode: str,
+        write_set: "LocalWriteSet",
+        metrics: Metrics,
+    ) -> dict:
+        """One-transaction targeted write (TI-04/06, frozen contract §5/§6).
+
+        Graph Generation is the single visibility pointer: the
+        graph_generation row and repositories.current_generation are updated
+        in this same transaction. Row generation is last-write bookkeeping
+        only (upserted rows carry `generation`; untouched rows keep theirs).
+        Any exception rolls the whole transaction back — callers may then
+        fall back to replace_snapshot (TI-09 fail-closed).
+        """
+        with self.transaction() as connection:
+            # deletes, frozen order
+            self.delete_edges_by_id(connection, write_set.delete_edges)
+            self.delete_references_by_id(connection, write_set.delete_references)
+            self.delete_nodes_by_id(connection, write_set.delete_nodes)
+            self.delete_shards_by_id(connection, write_set.delete_shards)
+            self.delete_files_by_id(connection, write_set.delete_files)
+            # upserts, frozen order
+            upserted = 0
+            upserted += self.upsert_files(connection, write_set.upsert_files)
+            upserted += self.upsert_file_states(connection, write_set.upsert_file_states)
+            upserted += self.upsert_nodes(connection, write_set.upsert_nodes)
+            upserted += self.upsert_edges(connection, write_set.upsert_edges)
+            upserted += self.upsert_shard_edges(connection, write_set.upsert_edges)
+            upserted += self.upsert_references(connection, write_set.upsert_references)
+            upserted += self.upsert_shards(connection, write_set.upsert_shards)
+            connection.execute(
+                "INSERT INTO graph_generation VALUES(?, ?, datetime('now'), ?, ?)",
+                (repo_id, generation, mode, json.dumps(metrics.to_dict(), sort_keys=True)),
+            )
+            connection.execute(
+                "UPDATE repositories SET current_generation=? WHERE repo_id=?",
+                (generation, repo_id),
+            )
+        deleted = (
+            len(write_set.delete_edges) + len(write_set.delete_references)
+            + len(write_set.delete_nodes) + len(write_set.delete_shards)
+            + len(write_set.delete_files)
+        )
+        return {"deleted": deleted, "upserted": upserted}
+
     def replace_snapshot(
         self,
         *,
@@ -394,3 +610,35 @@ def decode_row(row: dict) -> dict:
         if key in result and isinstance(result[key], str):
             result[key] = json.loads(result[key])
     return result
+
+
+@dataclass
+class LocalWriteSet:
+    """TI-03/TI-04 (W2): explicit targeted-write diff set.
+
+    The caller (`_compute_local_write_set` in incremental.py) supplies every
+    delete/upsert id set; `apply_local_update` never re-derives graph
+    semantics (frozen contract TI_W2_IMPLEMENTATION_CONTRACT.md §5).
+    """
+
+    delete_files: set[str] = field(default_factory=set)        # file_id
+    delete_nodes: set[str] = field(default_factory=set)        # node id
+    delete_edges: set[str] = field(default_factory=set)        # edge id
+    delete_references: set[str] = field(default_factory=set)   # reference id
+    delete_shards: set[str] = field(default_factory=set)       # shard_id
+    upsert_files: list[dict] = field(default_factory=list)
+    upsert_file_states: list[dict] = field(default_factory=list)
+    upsert_nodes: list[Node] = field(default_factory=list)
+    upsert_edges: list[Edge] = field(default_factory=list)
+    upsert_references: list[RawReference] = field(default_factory=list)
+    upsert_shards: list[Shard] = field(default_factory=list)
+
+    def touched(self) -> int:
+        return (
+            len(self.delete_files) + len(self.delete_nodes)
+            + len(self.delete_edges) + len(self.delete_references)
+            + len(self.delete_shards)
+            + len(self.upsert_files) + len(self.upsert_file_states)
+            + len(self.upsert_nodes) + len(self.upsert_edges)
+            + len(self.upsert_references) + len(self.upsert_shards)
+        )
