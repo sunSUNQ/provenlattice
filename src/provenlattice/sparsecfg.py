@@ -1819,10 +1819,16 @@ class SparseCfgBuilder:
                 # facts for a call that never runs.
                 access = _memory_call_facts(node, event.matched_name, self.source)
                 if access is not None:
-                    object_fact = self._memory_call_object_fact(node)
+                    primary_index = int(access.get("argument_index", 0))
+                    object_fact = self._memory_call_object_fact(node, primary_index)
                     access["object"] = object_fact
+                    sources = self._memory_call_source_facts(
+                        node, str(access.get("function") or event.matched_name), access)
+                    if sources:
+                        access["sources"] = sources
                     annotations[MEMORY_ACCESS_KEY] = _facts_json(access)
-                    extent = self._memory_call_buffer_extent_fact(node, object_fact)
+                    extent = self._memory_call_buffer_extent_fact(
+                        node, object_fact, primary_index)
                     if extent is not None:
                         annotations[BUFFER_EXTENT_KEY] = _facts_json(extent)
         if not _in_unevaluated_operand(node, self.source, cpp=self.profile.name == "cpp"):
@@ -1890,9 +1896,14 @@ class SparseCfgBuilder:
             return None
         return access
 
-    def _memory_destination_argument(self, node: Any) -> tuple[Any, bool] | None:
-        """Normalize the first argument once for destination identity and extent."""
-        identity = _unwrap_parentheses(_first_call_argument(node))
+    def _memory_argument_identity(
+        self, node: Any, index: int,
+    ) -> tuple[Any, bool] | None:
+        """Normalize one call argument for identity and extent resolution."""
+        arguments = _call_argument_nodes(node)
+        if index >= len(arguments):
+            return None
+        identity = _unwrap_parentheses(arguments[index])
         while identity is not None and identity.type == "cast_expression":
             identity = _unwrap_parentheses(identity.child_by_field_name("value"))
         addressed = False
@@ -1905,9 +1916,15 @@ class SparseCfgBuilder:
             addressed = True
         return identity, addressed
 
-    def _memory_call_object_fact(self, node: Any) -> dict[str, str]:
-        """Resolve a memory API's destination argument, not its return target."""
-        destination = self._memory_destination_argument(node)
+    def _memory_destination_argument(self, node: Any) -> tuple[Any, bool] | None:
+        """Normalize the first argument once for destination identity and extent."""
+        return self._memory_argument_identity(node, 0)
+
+    def _memory_call_object_fact(
+        self, node: Any, index: int = 0,
+    ) -> dict[str, str]:
+        """Resolve a memory API argument's object, not the call's return."""
+        destination = self._memory_argument_identity(node, index)
         if destination is None:
             return _object_fact({})
         identity, addressed = destination
@@ -1937,10 +1954,10 @@ class SparseCfgBuilder:
         return _object_fact(facts)
 
     def _memory_call_buffer_extent_fact(
-        self, node: Any, object_fact: Mapping[str, str]
+        self, node: Any, object_fact: Mapping[str, str], index: int = 0,
     ) -> dict[str, Any] | None:
-        """Resolve the same normalized destination through the array extent map."""
-        destination = self._memory_destination_argument(node)
+        """Resolve the same normalized argument through the array extent map."""
+        destination = self._memory_argument_identity(node, index)
         if destination is None:
             return None
         identity, addressed = destination
@@ -1953,6 +1970,44 @@ class SparseCfgBuilder:
         return self._buffer_extent_facts(
             identity, object_fact=object_fact, direct_target=True
         )
+
+    def _memory_call_source_facts(
+        self, node: Any, function_text: str, length_fact: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Source read facts for the bounded memory APIs (#160).
+
+        Each fact reuses the `memory_access_v1` shape with `access="READ"` and
+        carries the source object identity, the length expression/status from
+        the API's length argument, and (for a declared array source) the same
+        `buffer_extent_v1` structure under `extent`. Heap sources have no
+        extent on the call; the query joins them to their ALLOC by identity.
+        """
+        callee = _callee_leaf(function_text)
+        indices = _MEMORY_SOURCE_ARG.get(callee, ())
+        if not indices:
+            return []
+        facts: list[dict[str, Any]] = []
+        for index in indices:
+            object_fact = self._memory_call_object_fact(node, index)
+            fact: dict[str, Any] = {
+                "access": "READ", "kind": "memory_length", "unit": "bytes",
+                "function": function_text, "argument_index": index,
+                "expression": length_fact.get("expression"),
+                "constant": length_fact.get("constant"),
+                "status": length_fact.get("status", "unknown"),
+                "limitation": length_fact.get("limitation", ""),
+                "object": object_fact,
+            }
+            extent = self._memory_call_buffer_extent_fact(node, object_fact, index)
+            if extent is not None:
+                fact["extent"] = extent
+            if not object_fact.get("decl"):
+                extra = "source is not a resolvable buffer object"
+                fact["limitation"] = (
+                    f"{fact['limitation']}; {extra}" if fact["limitation"] else extra
+                )
+            facts.append(fact)
+        return facts
 
     def _subject_node(self, event_type: str, matched_name: str, node: Any) -> Any:
         """The expression the subject name was recovered from.
@@ -4126,6 +4181,12 @@ _ALLOC_CALLOC_LIKE = {"calloc": (0, 1), "reallocarray": (1, 2)}
 # `memset(p, v, n)` -> 2. String-copy bounds are not byte extents in the
 # general case, so strncpy/strncat deliberately stay outside V1.
 _MEMORY_LENGTH_ARG = {"memcpy": 2, "memmove": 2, "memset": 2}
+# B3 (#160): bounded APIs whose *source* read can be proved against a published
+# extent. `memset` has no source (arg 1 is the fill value); `strlen`-family is
+# excluded because a NUL-terminated length is not statically provable.
+_MEMORY_SOURCE_ARG = {
+    "memcpy": (1,), "memmove": (1,), "memcmp": (0, 1), "memchr": (0,),
+}
 
 _INT_SUFFIX = re.compile(r"[uUlL]+\Z")
 _CPP_BUILTIN_SUBSCRIPT_TYPES = frozenset({
@@ -4973,7 +5034,13 @@ def _alloc_extent_facts(node: Any, matched_name: str, source: bytes) -> dict[str
 
 
 def _memory_call_facts(node: Any, matched_name: str, source: bytes) -> dict[str, Any] | None:
-    """memory_access_v1 for a memcpy/memmove/memset byte length, or None."""
+    """memory_access_v1 for a bounded memory API call.
+
+    Destination APIs (`memcpy`/`memmove`/`memset`) publish the byte length as
+    `access="CALL"`; the source-only APIs (`memcmp`/`memchr`) publish it as a
+    primary `access="READ"` source fact. Source argument facts for the read
+    direction are attached by `_memory_call_source_facts`.
+    """
     function = node.child_by_field_name("function")
     if function is None or function.type not in {"identifier", "qualified_identifier"}:
         return None
@@ -4983,21 +5050,29 @@ def _memory_call_facts(node: Any, matched_name: str, source: bytes) -> dict[str,
         # Same-named functions in user namespaces do not inherit the standard
         # memory API's semantics. Only the exact std::<leaf> spelling is V1.
         return None
-    if callee not in _MEMORY_LENGTH_ARG:
+    if callee not in _MEMORY_LENGTH_ARG and callee not in _MEMORY_SOURCE_ARG:
         return None
     args = _call_argument_nodes(node)
-    index = _MEMORY_LENGTH_ARG[callee]
+    if callee in _MEMORY_LENGTH_ARG:
+        access = "CALL"
+        index = _MEMORY_LENGTH_ARG[callee]
+        argument_index = 0
+    else:
+        access = "READ"
+        index = 2
+        argument_index = _MEMORY_SOURCE_ARG[callee][0]
     if len(args) <= index:
         return {
-            "access": "CALL", "kind": "memory_length", "unit": "bytes",
-            "function": callee_text, "expression": None, "constant": None,
+            "access": access, "kind": "memory_length", "unit": "bytes",
+            "function": callee_text, "argument_index": argument_index,
+            "expression": None, "constant": None,
             "status": "unknown", "limitation": "missing length argument",
         }
     length_node = args[index]
     value = _const_int(length_node, source)
     fact: dict[str, Any] = {
-        "access": "CALL", "kind": "memory_length", "unit": "bytes",
-        "function": callee_text,
+        "access": access, "kind": "memory_length", "unit": "bytes",
+        "function": callee_text, "argument_index": argument_index,
         "expression": _fact_expression_text(source, length_node), "constant": value,
     }
     if value is not None:
