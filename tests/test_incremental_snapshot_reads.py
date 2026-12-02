@@ -13,14 +13,18 @@ from provenlattice.storage import SQLiteStorage
 
 
 class SnapshotReadTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.root = Path(__file__).parent / "fixture_cpp"
-        self.tmp = tempfile.TemporaryDirectory()
-        self.db = Path(self.tmp.name) / "codegraph.db"
-        full_index(self.root, self.db)
+    @classmethod
+    def setUpClass(cls) -> None:
+        # One index build shared by the whole class: these tests are read-only
+        # against the DB, and Windows CI is near the job time budget.
+        cls.root = Path(__file__).parent / "fixture_cpp"
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db = Path(cls.tmp.name) / "codegraph.db"
+        full_index(cls.root, cls.db)
 
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
 
     def test_snapshot_id_sets_matches_full_snapshot_keys(self) -> None:
         with SQLiteStorage(self.db) as storage:
