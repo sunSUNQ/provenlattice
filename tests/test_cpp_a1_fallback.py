@@ -1,9 +1,15 @@
 # A1 (issue-pilot #166): M2 preprocessor-stripping fallback tests.
 from __future__ import annotations
 
+import shutil
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
+from provenlattice.graph import PARSER_FACTS_VERSION, full_index
+from provenlattice.incremental import incremental_update
 from provenlattice.parsing.cpp import (
     A1_FALLBACK_ERROR_THRESHOLD, CppExtractor, CppTreeSitterParser,
     _a1_merge_parsed, _a1_strip_directives, tree_sitter_c, tree_sitter_cpp,
@@ -13,6 +19,7 @@ from provenlattice.models import ParsedFile, ParsedReference, ParsedSymbol
 HAS_CPP_GRAMMARS = tree_sitter_c is not None and tree_sitter_cpp is not None
 
 FIXTURE = Path(__file__).parent / "fixture_cpp" / "a1" / "a1_swallowed.cpp"
+FIXTURE_DIR = Path(__file__).parent / "fixture_cpp" / "a1"
 
 
 @unittest.skipUnless(HAS_CPP_GRAMMARS, "tree-sitter-c and tree-sitter-cpp are required")
@@ -93,6 +100,48 @@ class A1FallbackTests(unittest.TestCase):
         self.assertIn(b"int a;", stripped)
         self.assertIn(b"int b;", stripped)
         self.assertIn(b"int c;", stripped)
+
+    def test_parser_facts_version_bumped_to_4(self) -> None:
+        # A1 principle 8: the fallback changes parse-time facts (recovered
+        # symbols), so PARSER_FACTS_VERSION must be 4 (E3 was 3).
+        self.assertEqual(PARSER_FACTS_VERSION, 4)
+
+    def test_stale_version3_cache_triggers_full_reparse_and_parity(self) -> None:
+        # A1 principle 9: the version bump reuses the existing cache-upgrade
+        # mechanism — a version-3 cache must not take the fast path and must
+        # converge to the fresh full index after reparse.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "fixture"
+            shutil.copytree(FIXTURE_DIR, root)
+            incremental_db = Path(temp) / "incremental.db"
+            full_db = Path(temp) / "full.db"
+            full_index(root, incremental_db)
+            # Simulate an old (version-3) cache: downgrade the File nodes'
+            # parser-facts version in place.
+            with closing(sqlite3.connect(incremental_db)) as connection:
+                connection.execute(
+                    "UPDATE nodes SET metadata = json_set(metadata, "
+                    "'$.parsed.parser_facts_version', 3) WHERE kind = 'File'"
+                )
+                connection.commit()
+            update = incremental_update(root, incremental_db)
+            self.assertEqual(update["metrics"]["files_parsed"], 2,
+                             "stale version-3 cache must trigger a full reparse")
+            full_index(root, full_db)
+
+            def snapshot(path: Path) -> dict[str, list[dict]]:
+                with closing(sqlite3.connect(path)) as connection:
+                    connection.row_factory = sqlite3.Row
+                    return {
+                        table: [
+                            {key: value for key, value in dict(row).items()
+                             if key not in {"generation", "boundary_dirty"}}
+                            for row in connection.execute(f"SELECT * FROM {table} ORDER BY 1")
+                        ]
+                        for table in ("nodes", "edges", "shards", "raw_references")
+                    }
+
+            self.assertEqual(snapshot(incremental_db), snapshot(full_db))
 
 
 if __name__ == "__main__":
