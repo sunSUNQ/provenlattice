@@ -25,6 +25,54 @@ def write(root: Path, relative: str, value: str) -> None:
     path.write_bytes(value.encode("utf-8"))
 
 
+MEMORY_SOURCE_MATRIX = r"""
+#include <stdlib.h>
+#include <string.h>
+void heap_source(void) {
+    char *src = malloc(4);
+    char *dst = malloc(8);
+    memcpy(dst, src, 8);
+}
+void declared_source(void) {
+    char src[4];
+    char dst[8];
+    memcpy(dst, src, 8);
+}
+void compare_source(void) {
+    char *p = malloc(4);
+    memcmp(p, "x", 8);
+}
+void chr_source(void) {
+    char *p = malloc(4);
+    memchr(p, 'x', 8);
+}
+void valid_source(void) {
+    char *src = malloc(4);
+    char *dst = malloc(8);
+    memcpy(dst, src, 4);
+}
+void dynamic_source(void) {
+    char *src = malloc(4);
+    char *dst = malloc(8);
+    int n = 8;
+    memcpy(dst, src, n);
+}
+void literal_source(void) {
+    char *dst = malloc(8);
+    memcpy(dst, "abc", 8);
+}
+"""
+
+STRLEN_NOT_MODELED = r"""
+#include <stdlib.h>
+#include <string.h>
+void touch(void) {
+    char *p = malloc(4);
+    unsigned long n = strlen(p);
+    (void)n;
+}
+"""
+
 DECLARED_READ = r"""
 void touch(void) {
     char buf[4];
@@ -576,6 +624,52 @@ class OutOfBoundsReadTests(unittest.TestCase):
         self.assertEqual(candidate["metadata"]["access"], "READ")
         self.assertEqual(candidate["metadata"]["index"], 4)
         self.assertEqual(len(candidate["paths"]), 1)
+
+
+    def test_memory_api_source_reads_are_candidates(self) -> None:
+        self.build(MEMORY_SOURCE_MATRIX)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 4)
+        pairs = {
+            (candidate["subject"]["name"],
+             candidate["metadata"]["source_argument_index"],
+             candidate["metadata"]["extent"])
+            for candidate in candidates
+        }
+        self.assertEqual(pairs, {("src", 1, 4), ("p", 0, 4)})
+        for candidate in candidates:
+            self.assertEqual(candidate["resolution_status"], "resolved")
+            self.assertEqual(candidate["metadata"]["index"], 8)
+            self.assertEqual(candidate["metadata"]["unit"], "bytes")
+
+    def test_memory_api_source_valid_dynamic_and_literal_are_not_candidates(self) -> None:
+        self.build(MEMORY_SOURCE_MATRIX)
+        env = self.query()
+        self.assertEqual(len(candidates := [
+            c for c in env["candidates"]
+            if c["query"] == "out_of_bounds_read"
+        ]), 4)
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(exclusions.get("within_extent", 0), 1)
+        self.assertGreaterEqual(exclusions.get("unknown_extent", 0), 1)
+        self.assertGreaterEqual(exclusions.get("unsupported", 0), 1)
+
+    def test_strlen_source_is_not_modeled(self) -> None:
+        self.build(STRLEN_NOT_MODELED)
+        self.assertEqual(self.candidates(), [])
+
+    def test_b2_destination_output_is_unchanged_by_source_facts(self) -> None:
+        self.build(MEMORY_SOURCE_MATRIX)
+        env = self.query("out_of_bounds_write")
+        self.assertEqual(
+            [c for c in env["candidates"] if c["query"] == "out_of_bounds_write"],
+            [])
+
+    def test_memory_api_source_reads_are_deterministic(self) -> None:
+        self.build(MEMORY_SOURCE_MATRIX)
+        first = self.candidates()
+        second = self.candidates()
+        self.assertEqual(first, second)
 
 
 if __name__ == "__main__":
