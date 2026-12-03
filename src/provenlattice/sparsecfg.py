@@ -2595,6 +2595,7 @@ class SparseCfgBuilder:
             commuted=self._commuted_subscript(node),
             pointer_commuted=self._commuted_pointer_addition(node),
             cpp=self.profile.name == "cpp",
+            pointer_base=self._pointer_base_kind,
         )
         access = self._filter_cpp_value_access(access, extent)
         if access is not None:
@@ -3013,6 +3014,32 @@ class SparseCfgBuilder:
             return False
         return None
 
+    def _pointer_base_kind(self, node: Any) -> str:
+        """The leaf's pointer base kind: "char", "other", or "" (not a base)."""
+        node = _unwrap_parentheses(node)
+        while node is not None and node.type == "cast_expression":
+            node = _unwrap_parentheses(node.child_by_field_name("value"))
+        if node is None:
+            return ""
+        if node.type == "field_expression":
+            return "other"
+        if node.type != "identifier":
+            return ""
+        declaration = self._resolve_extent_declaration(
+            node, _text_of(self.source, node)
+        )
+        if declaration is None:
+            return ""
+        is_array = (
+            (declaration.start_byte, declaration.name)
+            in self._array_declaration_keys
+        )
+        if not (declaration.is_pointer or is_array):
+            return ""
+        if declaration.type_token in _CHARACTER_ELEMENT_TYPES:
+            return "char"
+        return "other"
+
     def _buffer_extent_facts(
         self,
         expr: Any,
@@ -3055,11 +3082,25 @@ class SparseCfgBuilder:
         if commuted is None:
             inherited = _object_fact({})
             return unknown("commuted subscript target is not modeled in V1")
-        if pointer_commuted is None:
+        pointer_chain = None
+        if expr.type == "pointer_expression" and _operator_of(expr, self.source) == "*":
+            argument = _unwrap_parentheses(expr.child_by_field_name("argument"))
+            if argument is not None and argument.type == "binary_expression" and (
+                _operator_of(argument, self.source) in {"+", "-"}
+            ):
+                pointer_chain = _constant_pointer_offset(
+                    argument, self.source,
+                    is_base=self._pointer_base_kind,
+                    cpp=self.profile.name == "cpp",
+                )
+        if pointer_chain is None and pointer_commuted is None:
             inherited = _object_fact({})
             return unknown("commuted pointer arithmetic is not modeled in V1")
         base = _array_extent_base(
-            expr, self.source, commuted=commuted, pointer_commuted=pointer_commuted
+            expr, self.source, commuted=commuted,
+            pointer_commuted=pointer_commuted,
+            is_base=self._pointer_base_kind,
+            cpp=self.profile.name == "cpp",
         )
         if base is None:
             return unknown("pointer target extent is unavailable")
@@ -3439,6 +3480,7 @@ class SparseCfgBuilder:
             commuted=self._commuted_subscript(expr),
             pointer_commuted=self._commuted_pointer_addition(expr),
             cpp=self.profile.name == "cpp",
+            pointer_base=self._pointer_base_kind,
         )
         if access is not None:
             access = self._filter_cpp_value_access(access, extent)
@@ -4852,6 +4894,8 @@ def _array_extent_base(
     source: bytes,
     commuted: bool = False,
     pointer_commuted: bool = False,
+    is_base: Any = None,
+    cpp: bool = False,
 ) -> Any:
     """The expression naming the declared array, or None for an unsafe join."""
     if expr.type == "subscript_expression":
@@ -4865,9 +4909,10 @@ def _array_extent_base(
         if argument is not None and argument.type == "binary_expression" and (
             _operator_of(argument, source) in {"+", "-"}
         ):
-            if _operator_of(argument, source) == "+" and pointer_commuted:
-                return argument.child_by_field_name("right")
-            return argument.child_by_field_name("left")
+            chain = _constant_pointer_offset(
+                argument, source, is_base=is_base, cpp=cpp)
+            if chain is not None:
+                return chain[0]
     return None
 
 
@@ -4969,14 +5014,152 @@ def _call_argument_nodes(node: Any) -> list[Any]:
     return list(arguments.named_children) if arguments is not None else []
 
 
+_CHARACTER_ELEMENT_TYPES = frozenset({"char", "signed char", "unsigned char"})
+
+
+def _char_pointer_cast(type_node: Any, source: bytes) -> bool:
+    """Whether a cast type is a char-family pointer (element size one)."""
+    if type_node is None:
+        return False
+    text = "".join(_fact_expression_text(source, type_node).split())
+    if "*" not in text:
+        return False
+    element = text.replace("const", "").replace("volatile", "").replace("*", "")
+    return element in {"char", "signedchar", "unsignedchar"}
+
+
+def _constant_pointer_offset(
+    node: Any, source: bytes, is_base: Any = None, cpp: bool = False,
+) -> tuple[Any, int | None, str] | None:
+    """The base object and folded offset of a +/- chain, or None.
+
+    Only an identifier/field base, or a char-family pointer cast over one, is
+    accepted. A chain of constant offsets folds to one constant; a dynamic
+    offset keeps the base and returns None as the value. Two object bases are
+    ambiguous and return None.
+    """
+    node = _unwrap_parentheses(node)
+    if node is None:
+        return None
+    if node.type in {"identifier", "field_expression"}:
+        if is_base is not None and not is_base(node):
+            return None
+        return node, 0, "0"
+    if node.type == "cast_expression":
+        type_node = node.child_by_field_name("type")
+        value = _unwrap_parentheses(node.child_by_field_name("value"))
+        if (
+            value is not None
+            and value.type in {"identifier", "field_expression"}
+            and _char_pointer_cast(type_node, source)
+            and (is_base is None or is_base(value) == "char")
+        ):
+            return value, 0, "0"
+        return None
+    if node.type != "binary_expression":
+        return None
+    operator = _operator_of(node, source)
+    if operator not in {"+", "-"}:
+        return None
+    left = _unwrap_parentheses(node.child_by_field_name("left"))
+    right = _unwrap_parentheses(node.child_by_field_name("right"))
+    if left is None or right is None:
+        return None
+    left_base = _constant_pointer_offset(left, source, is_base, cpp)
+    right_base = _constant_pointer_offset(right, source, is_base, cpp)
+    if left_base is not None and right_base is not None:
+        return None
+    left_value = _const_int(left, source, allow_negative=True)
+    right_value = _const_int(right, source, allow_negative=True)
+    if left_base is not None:
+        if cpp and right.type == "field_expression":
+            return None
+        base, base_value, base_text = left_base
+        text = _fact_expression_text(source, right)
+        value = right_value
+        if operator == "-":
+            text = f"-({text})"
+            value = None if right_value is None else -right_value
+        if base_text != "0":
+            text = f"{base_text} {operator} {text}" if operator == "+" else f"{base_text} {text}"
+        if value is not None:
+            value += base_value
+        if value is not None and not (
+            -2_147_483_648 <= value <= 2_147_483_647
+        ):
+            value = None
+        return base, value, text
+    if operator == "+" and right_base is not None:
+        if cpp and left.type == "field_expression":
+            return None
+        base, base_value, base_text = right_base
+        text = _fact_expression_text(source, left)
+        value = None if left_value is None else left_value + base_value
+        if value is not None and not (
+            -2_147_483_648 <= value <= 2_147_483_647
+        ):
+            value = None
+        return base, value, text
+    return None
+
+
+def _new_extent_facts(node: Any, source: bytes) -> dict[str, Any]:
+    """buffer_extent_v1 for a C++ new-expression ALLOC point.
+
+    `new T[N]` is the array form; V1 models only a character element type,
+    whose element size is one, so a constant N is a constant byte extent.
+    Unsized forms and non-character element types stay explicitly unknown:
+    the target ABI element size is not available.
+    """
+    fact: dict[str, Any] = {
+        "source": "allocation", "unit": "bytes", "expression": None,
+        "constant": None, "status": "unknown", "limitation": "",
+    }
+    declarator = node.child_by_field_name("declarator")
+    length = None
+    if declarator is not None and declarator.type in {
+        "new_declarator", "array_declarator",
+    }:
+        length = declarator.child_by_field_name("length")
+    if length is None:
+        fact["limitation"] = "unsized new is not modeled in V1"
+        return fact
+    type_node = node.child_by_field_name("type")
+    type_text = (
+        " ".join(_fact_expression_text(source, type_node).split())
+        if type_node is not None else ""
+    )
+    expression = _fact_expression_text(source, length)
+    fact["expression"] = expression
+    if type_text not in _CHARACTER_ELEMENT_TYPES:
+        fact["limitation"] = "target ABI element size is not available"
+        return fact
+    value = _const_int(length, source)
+    if value is None:
+        fact.update(status="expression", limitation="size is not a compile-time constant")
+        return fact
+    if value > 2_147_483_647:
+        fact.update(
+            status="expression",
+            limitation="allocation size exceeds signed 32-bit range",
+        )
+        return fact
+    fact.update(status="constant", constant=value)
+    return fact
+
+
 def _alloc_extent_facts(node: Any, matched_name: str, source: bytes) -> dict[str, Any]:
     """buffer_extent_v1 for an ALLOC point (source="allocation").
 
     Constant sizes fold to `constant`; dynamic sizes keep their expression with
     status="expression" and an explicit null value. Allocators V1 does not
-    model, and C++ `new` (no argument list), report status="unknown" with a
-    limitation -- never a fabricated extent. Unit is bytes for this family.
+    model, unsized C++ `new`, and non-character `new[]` element types report
+    status="unknown" with a limitation -- never a fabricated extent. Character
+    `new T[N]` array forms are delegated to `_new_extent_facts`. Unit is bytes
+    for this family.
     """
+    if node.type == "new_expression":
+        return _new_extent_facts(node, source)
     callee = _callee_leaf(matched_name)
     args = _call_argument_nodes(node)
     fact: dict[str, Any] = {
@@ -5106,6 +5289,7 @@ def _access_facts(
     commuted: bool | None = False,
     pointer_commuted: bool | None = False,
     cpp: bool = False,
+    pointer_base: Any = None,
 ) -> dict[str, Any] | None:
     """memory_access_v1 for a subscript or supported pointer-offset shape.
 
@@ -5146,44 +5330,40 @@ def _access_facts(
             fact.update(status="expression", limitation="index is not a compile-time constant")
         return fact
     if expr.type == "pointer_expression" and _operator_of(expr, source) == "*":
-        if pointer_commuted is None:
-            return {
-                "access": access, "kind": "pointer_offset", "unit": "elements",
-                "expression": None, "constant": None, "status": "unknown",
-                "limitation": "commuted pointer arithmetic is not modeled in V1",
-            }
         argument = _unwrap_parentheses(expr.child_by_field_name("argument"))
-        if argument is not None and argument.type == "binary_expression" and (
-            _operator_of(argument, source) in {"+", "-"}
-        ):
-            operator = _operator_of(argument, source)
-            is_commuted = operator == "+" and pointer_commuted
-            base_node = (
-                argument.child_by_field_name("right" if is_commuted else "left")
-            )
-            base = _unwrap_parentheses(base_node)
-            offset_node = argument.child_by_field_name("left" if is_commuted else "right")
-            if base is None or base.type not in {"identifier", "field_expression"}:
-                return {
+        if argument is None:
+            return None
+        if argument.type == "binary_expression" and _operator_of(
+            argument, source
+        ) in {"+", "-"}:
+            chain = _constant_pointer_offset(
+                argument, source, is_base=pointer_base, cpp=cpp)
+            if chain is not None:
+                _base, value, text = chain
+                fact: dict[str, Any] = {
                     "access": access, "kind": "pointer_offset", "unit": "elements",
-                    "expression": _fact_expression_text(source, argument), "constant": None,
-                    "status": "unknown", "limitation": "complex pointer arithmetic",
-                }
-            if offset_node is not None:
-                value = _const_int(offset_node, source, allow_negative=True)
-                if operator == "-" and value is not None:
-                    value = -value if value > -2_147_483_648 else None
-                offset_text = _fact_expression_text(source, offset_node)
-                fact = {
-                    "access": access, "kind": "pointer_offset", "unit": "elements",
-                    "expression": offset_text if operator == "+" else f"-({offset_text})",
-                    "constant": value,
+                    "expression": text, "constant": value,
                 }
                 if value is not None:
                     fact.update(status="constant", limitation="")
                 else:
-                    fact.update(status="expression", limitation="offset is not a compile-time constant")
+                    fact.update(
+                        status="expression",
+                        limitation="offset is not a compile-time constant",
+                    )
                 return fact
+            if pointer_commuted is None:
+                return {
+                    "access": access, "kind": "pointer_offset", "unit": "elements",
+                    "expression": None, "constant": None, "status": "unknown",
+                    "limitation": "commuted pointer arithmetic is not modeled in V1",
+                }
+            return {
+                "access": access, "kind": "pointer_offset", "unit": "elements",
+                "expression": _fact_expression_text(source, argument),
+                "constant": None, "status": "unknown",
+                "limitation": "complex pointer arithmetic",
+            }
     return None
 
 
