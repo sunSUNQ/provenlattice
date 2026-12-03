@@ -42,3 +42,8 @@ evidence/java-phase2-p2e/results/p2e-*-full-detail.jsonl
 evidence/java-phase2-p2b/results/p2b-*-full-detail-*.jsonl
 evidence/java-phase2-p2e/results/unadjudicated-attribution.json
 evidence/java-phase2-p2e/results/merge-*sites.json
+
+# build artifacts (release)
+build/
+dist/
+*.whl

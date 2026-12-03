@@ -15,7 +15,7 @@ same shapes from real C buffer fixtures instead of asserting these exact ids.
 
 Generated on `origin/main @ 87030960f7e2124973ac00d322a5917c2e85dada` by
 building a real graph index and running the real `query_defect_candidates` /
-`analyze_*` entry points (Python 3.11, `provenlattice.__version__ == 1.7.0`).
+`analyze_*` entry points (Python 3.11, `provenlattice.__version__ == 1.8.0`).
 
 | File | Defect | Source | Contents |
 | ---- | ------ | ------ | -------- |
