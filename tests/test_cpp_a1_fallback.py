@@ -103,8 +103,9 @@ class A1FallbackTests(unittest.TestCase):
 
     def test_parser_facts_version_bumped_to_4(self) -> None:
         # A1 principle 8: the fallback changes parse-time facts (recovered
-        # symbols), so PARSER_FACTS_VERSION must be 4 (E3 was 3).
-        self.assertEqual(PARSER_FACTS_VERSION, 4)
+        # symbols), so PARSER_FACTS_VERSION must be >= 4 (E3 was 3). Later
+        # parse-time changes (e.g. R1 #167 -> 5) legitimately bump further.
+        self.assertGreaterEqual(PARSER_FACTS_VERSION, 4)
 
     def test_stale_version3_cache_triggers_full_reparse_and_parity(self) -> None:
         # A1 principle 9: the version bump reuses the existing cache-upgrade
