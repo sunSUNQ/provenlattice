@@ -19,7 +19,9 @@ from .storage import SQLiteStorage
 #    swallowed by giant ERROR nodes (parse-time fact change).
 # 5: R1 — variable/field declarations no longer emit Function/Method symbols
 #    and their initializer calls keep the enclosing scope (parse-time change).
-PARSER_FACTS_VERSION = 5
+# 6: A1 follow-up #171 — recovered symbols/references now carry original
+#    source coordinates (byte-preserving directive blanking).
+PARSER_FACTS_VERSION = 6
 
 
 def parsed_to_dict(parsed: ParsedFile) -> dict:
