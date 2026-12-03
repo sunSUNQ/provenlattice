@@ -322,6 +322,40 @@ static void f(void) {
 }
 """
 
+# `posix_memalign` is an out-parameter allocator: its ALLOC fact carries only
+# the plain token, so the scope is inferred from declaration anchors. A
+# shadowed release of the outer `p` must not anchor the inner allocation to
+# the released outer declaration (#157 shared-core fix).
+SHADOW_RELEASE_OUT_PARAM = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p;
+    posix_memalign((void **)&p, 8, 4);
+    free(p);
+    {
+        char *p;
+        posix_memalign((void **)&p, 8, 8);
+        char v = p[4];
+        (void)v;
+    }
+}
+"""
+
+SHADOW_RELEASE_OUT_PARAM_OOB = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p;
+    posix_memalign((void **)&p, 8, 4);
+    free(p);
+    {
+        char *p;
+        posix_memalign((void **)&p, 8, 8);
+        char v = p[8];
+        (void)v;
+    }
+}
+"""
+
 
 class OutOfBoundsReadTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -532,6 +566,28 @@ class OutOfBoundsReadTests(unittest.TestCase):
         self.assertEqual(candidates[0]["metadata"]["extent"], 4)
         self.assertGreaterEqual(
             env["coverage"]["exclusions"].get("valid", 0), 1)
+
+    def test_out_param_shadow_release_does_not_inherit_the_released_scope(self) -> None:
+        # #157 fixed the shared B2/B3 scope anchor: the inner 8-byte
+        # allocation no longer joins the released outer 4-byte one, so the
+        # in-bounds `p[4]` read must not produce a candidate.
+        self.build(SHADOW_RELEASE_OUT_PARAM)
+        env = self.query(confidence_gate=None)
+        self.assertEqual(
+            [c for c in env["candidates"]
+             if c["query"] == "out_of_bounds_read"], [])
+        self.assertGreaterEqual(
+            env["coverage"]["exclusions"].get("valid", 0), 1)
+
+    def test_out_param_shadow_release_keeps_the_inner_read_extent(self) -> None:
+        # The same scope bug reported the true inner OOB read against the
+        # outer extent 4; it must use the inner extent 8.
+        self.build(SHADOW_RELEASE_OUT_PARAM_OOB)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "resolved")
+        self.assertEqual(candidates[0]["metadata"]["index"], 8)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 8)
 
     def test_path_budget_downgrades_reachability(self) -> None:
         self.build(BUDGETED_PATH)
