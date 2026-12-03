@@ -221,6 +221,25 @@ class CppExtractor:
         if not name:
             return False
         explicit_scope, short_name = self._split_qualified(name)
+        # R1 (issue-pilot #167): variable/field declarations must not produce
+        # Function/Method symbols, must not push scope, and their initializer
+        # calls stay owned by the enclosing scope (this branch never pops).
+        # Function prototypes (declaration nodes with a function_declarator)
+        # keep the full symbol path below.
+        if node.type in {"declaration", "field_declaration"} and (
+            self._find_function_declarator(declarator) is None
+            or self._is_function_pointer_declarator(declarator)
+        ):
+            if self._is_function_pointer_declarator(declarator):
+                # A function-pointer variable declaration (`int (*fp)(int);`)
+                # declares a callable, not a function.
+                self.local_callables.add(short_name)
+            for child in node.named_children:
+                if child.type == "init_declarator":
+                    value = child.child_by_field_name("value")
+                    if value is not None:
+                        self._walk(value)
+            return True
         qualified = ".".join(part for part in (*(item[0] for item in self.scope), *explicit_scope, short_name) if part)
         kind = "Method" if any(item[1] in {"Class", "Struct"} for item in self.scope) or explicit_scope else "Function"
         signature = self._signature(declarator, short_name)
