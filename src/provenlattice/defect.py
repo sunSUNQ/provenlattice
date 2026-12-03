@@ -5852,7 +5852,10 @@ def _bounds_query(
                         continue
                     alloc, path, alloc_bytes, reach, budget, extras, release_uncertain, scope_uncertain = resolved
                     if int(length) <= alloc_bytes:
-                        exclusions["within_extent"] += 1
+                        if _has_unbounded_ambiguous_allocation(src_relevant):
+                            exclusions["ambiguous_allocation_scope"] += 1
+                        else:
+                            exclusions["within_extent"] += 1
                         continue
                     candidates.append(_oob_candidate(
                         event=event, info=info,
@@ -5920,7 +5923,10 @@ def _bounds_query(
                 continue
             alloc, path, alloc_bytes, reach, budget, extras, release_uncertain, scope_uncertain = resolved
             if int(length) <= alloc_bytes:
-                exclusions["within_extent"] += 1
+                if _has_unbounded_ambiguous_allocation(relevant):
+                    exclusions["ambiguous_allocation_scope"] += 1
+                else:
+                    exclusions["within_extent"] += 1
                 continue
             candidates.append(_oob_candidate(
                 event=event, info=info,
@@ -6014,7 +6020,10 @@ def _bounds_query(
             continue
         alloc, path, alloc_bytes, reach, budget, extras, release_uncertain, scope_uncertain = resolved
         if 0 <= index < alloc_bytes:
-            exclusions["valid"] += 1
+            if _has_unbounded_ambiguous_allocation(relevant):
+                exclusions["ambiguous_allocation_scope"] += 1
+            else:
+                exclusions["valid"] += 1
             continue
         candidates.append(_oob_candidate(
             event=event, info=info, access=access, extent=extent or {},
@@ -6379,6 +6388,31 @@ def _resolve_heap(
         chosen, path, size, REACHABLE, False, extras,
         release_uncertain, scope_uncertain,
     )
+
+
+def _has_unbounded_ambiguous_allocation(
+    relevant: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Whether an unprovable-scope allocation could size this access.
+
+    `_resolve_heap` only pools allocations with a constant byte extent, so an
+    ambiguous-scope allocation whose size is dynamic is absent from the pool
+    while the concrete allocation can still resolve the access in bounds. The
+    ambiguous allocation may nevertheless be the live object, so the in-bounds
+    verdict is unprovable; callers record `ambiguous_allocation_scope`
+    coverage instead of `valid` / `within_extent`.
+    """
+    for item in relevant:
+        if item["kind"] != "alloc" or not item.get("ambiguous_scope"):
+            continue
+        extent = item.get("extent") or {}
+        if not (
+            extent.get("status") == "constant"
+            and extent.get("unit") == "bytes"
+            and extent.get("constant") is not None
+        ):
+            return True
+    return False
 
 
 def _oob_candidate(

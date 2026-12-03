@@ -482,6 +482,51 @@ void touch(void) {
 }
 """
 
+# The out-parameter allocation's size is dynamic, so it cannot enter the
+# constant-extent pool. It may still be the live object, so the proven outer
+# allocation must not turn the access into `valid`.
+CLOSED_SIBLING_OUT_PARAM_DYNAMIC = r"""
+#include <stdlib.h>
+void touch(int n) {
+    char *p = malloc(8);
+    { char *p; }
+    posix_memalign((void **)&p, 8, n);
+    p[4] = 0;
+}
+"""
+
+INNER_OUT_PARAM_NO_USE_DYNAMIC = r"""
+#include <stdlib.h>
+void touch(int n) {
+    char *p = malloc(8);
+    { char *p; posix_memalign((void **)&p, 8, n); }
+    p[4] = 0;
+}
+"""
+
+# A constant-size ambiguous allocation larger than the access keeps the
+# proven in-bounds coverage: every reading contains index 4.
+CLOSED_SIBLING_OUT_PARAM_IN_BOUNDS = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p = malloc(8);
+    { char *p; }
+    posix_memalign((void **)&p, 8, 8);
+    p[4] = 0;
+}
+"""
+
+HEAP_MEMORY_API_DYNAMIC = r"""
+#include <stdlib.h>
+#include <string.h>
+void touch(int n) {
+    char *p = malloc(8);
+    { char *p; }
+    posix_memalign((void **)&p, 8, n);
+    memset(p, 0, 8);
+}
+"""
+
 
 NEW_ARRAY_WRITE = r"""
 void char_new_write(void) {
@@ -962,6 +1007,54 @@ class OutOfBoundsWriteTests(unittest.TestCase):
         self.assertIn(
             "ALLOCATION_SCOPE",
             [fact.get("fact") for fact in candidates[0]["uncertain_facts"]])
+
+    def _assert_not_silently_valid(self, env: dict) -> None:
+        self.assertEqual(
+            [c for c in env["candidates"]
+             if c["query"] == "out_of_bounds_write"], [])
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(
+            exclusions.get("ambiguous_allocation_scope", 0), 1)
+        self.assertEqual(exclusions.get("valid", 0), 0)
+        self.assertGreaterEqual(
+            env["coverage"]["population"]["ambiguous_allocation_scopes"], 1)
+
+    def test_closed_sibling_dynamic_allocation_is_not_silently_valid(self) -> None:
+        # The ambiguous ALLOC's size is dynamic, so it never joins the heap
+        # pool; the outer 8-byte allocation must not turn `p[4]` into `valid`.
+        self.build(CLOSED_SIBLING_OUT_PARAM_DYNAMIC)
+        self._assert_not_silently_valid(self.query(confidence_gate=None))
+
+    def test_inner_dynamic_allocation_without_use_is_not_silently_valid(
+        self,
+    ) -> None:
+        # The facts cannot distinguish this from the closed-sibling shape, so
+        # the in-bounds claim must fail closed the same way.
+        self.build(INNER_OUT_PARAM_NO_USE_DYNAMIC)
+        self._assert_not_silently_valid(self.query(confidence_gate=None))
+
+    def test_constant_ambiguous_allocation_keeps_in_bounds_coverage(self) -> None:
+        # All readings (8-byte outer allocation, 8-byte ambiguous ALLOC)
+        # contain index 4, so the proven in-bounds coverage is kept.
+        self.build(CLOSED_SIBLING_OUT_PARAM_IN_BOUNDS)
+        env = self.query(confidence_gate=None)
+        self.assertEqual(
+            [c for c in env["candidates"]
+             if c["query"] == "out_of_bounds_write"], [])
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(exclusions.get("valid", 0), 1)
+        self.assertEqual(exclusions.get("ambiguous_allocation_scope", 0), 0)
+
+    def test_memory_api_dynamic_allocation_is_not_within_extent(self) -> None:
+        self.build(HEAP_MEMORY_API_DYNAMIC)
+        env = self.query(confidence_gate=None)
+        self.assertEqual(
+            [c for c in env["candidates"]
+             if c["query"] == "out_of_bounds_write"], [])
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(
+            exclusions.get("ambiguous_allocation_scope", 0), 1)
+        self.assertEqual(exclusions.get("within_extent", 0), 0)
 
     def test_outer_allocation_keeps_its_scope_across_inner_shadow(self) -> None:
         # The next access after the outer ALLOC belongs to the inner `p`; the
