@@ -498,9 +498,9 @@ The metadata structure change advances:
   extents, **9 -> 10** for #104 negative index/offset facts, **10 -> 11** for
   #134 local declaration/access fact gaps, **11 -> 12** for #141 signed
   negative-literal boundary corrections, **12 -> 13** for #139 unevaluated
-  operand access facts, **13 -> 14** for #138 scoped RELEASE identity, and
-  **14 -> 15** for #159 C++ `new[]` constant extents / nested constant pointer
-  offsets;
+  operand access facts, **13 -> 14** for #138 scoped RELEASE identity,
+  **14 -> 15** for #160 memory-API source read facts, and **15 -> 16** for
+  #159 C++ `new[]` constant extents / nested constant pointer offsets;
 - `sparse_dfg:cpp`: **3 -> 4** (`cpp-sparse_dfg-v4`), unchanged by #94.
 
 `events:cpp` remained version 2 at the time of the original change because the
@@ -508,7 +508,7 @@ event vocabulary/identity producer was unchanged; it was later advanced to 3 by
 issue-pilot #90 (member-level lock designations), and remains 3 after #94. SCFG
 freshness rejects the old analyzer version/source hash. SDFG also records the
 SCFG dependency contract, so `dependency_staleness` rejects a cache built under
-`cpp-sparse_cfg-v12` even if its own source hash is unchanged.
+`cpp-sparse_cfg-v15` even if its own source hash is unchanged.
 
 No defect query or defect category consumes these annotations in V1. In
 particular, an extent of 4 plus an index of 4 is only a pair of facts; it does not

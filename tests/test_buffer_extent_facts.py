@@ -1986,7 +1986,7 @@ class BufferExtentFactsTests(unittest.TestCase):
         self.assertEqual(self.fact(golden, "buffer_extent_v1")["constant"], 6)
 
     def test_scfg_version_and_dfg_dependency_freshness(self) -> None:
-        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 15)
+        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 16)
         self.assertEqual(ANALYZER_VERSIONS["sparse_dfg:cpp"], 4)
         self.assertEqual(ANALYZER_VERSIONS["events:cpp"], 3)
         self.materialize("sparse_dfg")
@@ -2044,9 +2044,52 @@ class BufferExtentFactsTests(unittest.TestCase):
                    for candidate in result["candidates"]),
             ["memory_length", "subscript"])
 
+    def test_memory_api_source_facts_for_bounded_apis(self) -> None:
+        self.materialize()
+        relative = "src/memory_sources.c"
+        lines = SOURCES[relative].splitlines()
+        calls = {
+            (event["owner_qualified_name"], lines[event["start_line"] - 1].strip()): event
+            for event in self.events(relative)
+            if event["event_type"] == "CALL"
+        }
 
-<<<<<<< HEAD
+        copied = self.fact(
+            calls[("memcpy_source", "memcpy(dst, src, 8);")], "memory_access_v1")
+        source = copied["sources"][0]
+        self.assertEqual(source["access"], "READ")
+        self.assertEqual(source["kind"], "memory_length")
+        self.assertEqual(source["function"], "memcpy")
+        self.assertEqual(source["argument_index"], 1)
+        self.assertEqual(source["constant"], 8)
+        self.assertEqual(source["object"]["decl"], "local:src")
+        self.assertEqual(source["extent"]["source"], "unknown")
 
+        declared = self.fact(
+            calls[("declared_source", "memcpy(dst, src, 8);")], "memory_access_v1")
+        declared_source = declared["sources"][0]
+        self.assertEqual(declared_source["extent"]["bytes"]["constant"], 4)
+
+        compared = self.fact(
+            calls[("compare_sources", 'memcmp(p, "x", 8);')], "memory_access_v1")
+        self.assertEqual(len(compared["sources"]), 2)
+        self.assertEqual(compared["sources"][0]["object"]["decl"], "local:p")
+        self.assertEqual(compared["sources"][1]["object"]["decl"], "")
+        self.assertIn("not a resolvable buffer object",
+                      compared["sources"][1]["limitation"])
+
+        chr_fact = self.fact(
+            calls[("chr_source", "memchr(p, 'x', 8);")], "memory_access_v1")
+        self.assertEqual(len(chr_fact["sources"]), 1)
+        self.assertEqual(chr_fact["sources"][0]["argument_index"], 0)
+
+        dynamic = self.fact(
+            calls[("dynamic_source", "memcpy(dst, src, n);")], "memory_access_v1")
+        self.assertEqual(dynamic["sources"][0]["status"], "expression")
+        self.assertIsNone(dynamic["sources"][0]["constant"])
+
+        memset_event = calls[("memset_destination", "memset(dst, 0, 4);")]
+        self.assertNotIn("sources", self.fact(memset_event, "memory_access_v1"))
 
 
 NEW_ARRAY_FACTS = r"""
@@ -2172,55 +2215,5 @@ class B3FollowupExtentTests(unittest.TestCase):
         self.assertEqual(cast["status"], "unknown")
         self.assertIn("pointer arithmetic", cast["limitation"])
 
-=======
-    def test_memory_api_source_facts_for_bounded_apis(self) -> None:
-        self.materialize()
-        relative = "src/memory_sources.c"
-        lines = SOURCES[relative].splitlines()
-        calls = {
-            (event["owner_qualified_name"], lines[event["start_line"] - 1].strip()): event
-            for event in self.events(relative)
-            if event["event_type"] == "CALL"
-        }
-
-        copied = self.fact(
-            calls[("memcpy_source", "memcpy(dst, src, 8);")], "memory_access_v1")
-        source = copied["sources"][0]
-        self.assertEqual(source["access"], "READ")
-        self.assertEqual(source["kind"], "memory_length")
-        self.assertEqual(source["function"], "memcpy")
-        self.assertEqual(source["argument_index"], 1)
-        self.assertEqual(source["constant"], 8)
-        self.assertEqual(source["object"]["decl"], "local:src")
-        self.assertEqual(source["extent"]["source"], "unknown")
-
-        declared = self.fact(
-            calls[("declared_source", "memcpy(dst, src, 8);")], "memory_access_v1")
-        declared_source = declared["sources"][0]
-        self.assertEqual(declared_source["extent"]["bytes"]["constant"], 4)
-
-        compared = self.fact(
-            calls[("compare_sources", 'memcmp(p, "x", 8);')], "memory_access_v1")
-        self.assertEqual(len(compared["sources"]), 2)
-        self.assertEqual(compared["sources"][0]["object"]["decl"], "local:p")
-        self.assertEqual(compared["sources"][1]["object"]["decl"], "")
-        self.assertIn("not a resolvable buffer object",
-                      compared["sources"][1]["limitation"])
-
-        chr_fact = self.fact(
-            calls[("chr_source", "memchr(p, 'x', 8);")], "memory_access_v1")
-        self.assertEqual(len(chr_fact["sources"]), 1)
-        self.assertEqual(chr_fact["sources"][0]["argument_index"], 0)
-
-        dynamic = self.fact(
-            calls[("dynamic_source", "memcpy(dst, src, n);")], "memory_access_v1")
-        self.assertEqual(dynamic["sources"][0]["status"], "expression")
-        self.assertIsNone(dynamic["sources"][0]["constant"])
-
-        memset_event = calls[("memset_destination", "memset(dst, 0, 4);")]
-        self.assertNotIn("sources", self.fact(memset_event, "memory_access_v1"))
-
-
->>>>>>> origin/main
 if __name__ == "__main__":
     unittest.main()
