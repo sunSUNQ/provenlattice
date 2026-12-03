@@ -199,6 +199,17 @@ class SQLiteStorage:
             raise ValueError("unsupported snapshot table")
         return {row["id"] for row in self.connection.execute(f"SELECT id FROM {table}")}
 
+    def layer_id_set(self, table: str, layer: str) -> set[str]:
+        """Ids of one metadata layer (`code` by default when absent)."""
+        if table not in {"nodes", "edges"}:
+            raise ValueError("unsupported layer table")
+        rows = self.connection.execute(
+            f"SELECT id FROM {table} "
+            "WHERE COALESCE(json_extract(metadata, '$.layer'), 'code') = ?",
+            (layer,),
+        )
+        return {row["id"] for row in rows}
+
     def rows_by_ids(self, table: str, ids: set[str], batch: int = 500) -> dict[str, dict]:
         if table != "nodes":
             raise ValueError("rows_by_ids supports nodes only")
@@ -284,16 +295,25 @@ class SQLiteStorage:
 
     @staticmethod
     def _delete_by_id(connection: sqlite3.Connection, table: str, column: str,
-                      ids: set[str], batch: int = 500) -> int:
+                      ids: set[str], batch: int = 500,
+                      keep_knowledge: bool = False) -> int:
         if not ids:
             return 0
         removed = 0
         ordered = sorted(ids)
+        # `nodes` and `edges` carry the knowledge layer in the same tables.
+        # The local write path must never delete it: incremental updates only
+        # own the code layer (the full rebuild has the same guard).
+        guard = (
+            " AND COALESCE(json_extract(metadata, '$.layer'), 'code') != 'knowledge'"
+            if keep_knowledge else ""
+        )
         for start in range(0, len(ordered), batch):
             chunk = ordered[start:start + batch]
             placeholders = ",".join("?" for _ in chunk)
             cursor = connection.execute(
-                f"DELETE FROM {table} WHERE {column} IN ({placeholders})", tuple(chunk)
+                f"DELETE FROM {table} WHERE {column} IN ({placeholders}){guard}",
+                tuple(chunk),
             )
             removed += cursor.rowcount
         return removed
@@ -318,12 +338,18 @@ class SQLiteStorage:
     # -- targeted deletes -------------------------------------------------
 
     def delete_edges_by_id(self, connection: sqlite3.Connection, edge_ids: set[str]) -> int:
-        """Delete edges plus their shard_edges boundary rows."""
+        """Delete edges plus their shard_edges boundary rows.
+
+        Knowledge-layer edges are preserved; the code-layer update never owns
+        them (mirrors `replace_snapshot`).
+        """
         self._delete_by_id(connection, "shard_edges", "edge_id", edge_ids)
-        return self._delete_by_id(connection, "edges", "id", edge_ids)
+        return self._delete_by_id(connection, "edges", "id", edge_ids,
+                                  keep_knowledge=True)
 
     def delete_nodes_by_id(self, connection: sqlite3.Connection, node_ids: set[str]) -> int:
-        return self._delete_by_id(connection, "nodes", "id", node_ids)
+        return self._delete_by_id(connection, "nodes", "id", node_ids,
+                                  keep_knowledge=True)
 
     def delete_references_by_id(self, connection: sqlite3.Connection,
                                 reference_ids: set[str]) -> int:

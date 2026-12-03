@@ -22,6 +22,7 @@ from provenlattice.incremental import (
     _compute_local_write_set,
     incremental_update,
 )
+from provenlattice.knowledge import index_knowledge
 from provenlattice.query import GraphQuery
 from provenlattice.shard import StructuralShardStrategy
 from provenlattice.storage import SQLiteStorage
@@ -84,6 +85,26 @@ def assert_parity(test: unittest.TestCase, local_db: Path, fresh_db: Path) -> No
             )
 
 
+def knowledge_ids(database: Path) -> tuple[set[str], set[str]]:
+    connection = sqlite3.connect(database)
+    try:
+        nodes = {
+            row[0] for row in connection.execute(
+                "SELECT id FROM nodes "
+                "WHERE json_extract(metadata,'$.layer')='knowledge'"
+            )
+        }
+        edges = {
+            row[0] for row in connection.execute(
+                "SELECT id FROM edges "
+                "WHERE json_extract(metadata,'$.layer')='knowledge'"
+            )
+        }
+    finally:
+        connection.close()
+    return nodes, edges
+
+
 class LocalWriteParityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -111,6 +132,31 @@ class LocalWriteParityTests(unittest.TestCase):
         self.assertIn("peak_rss_mb", result)
         fresh_db = Path(self.temp.name) / "fresh.db"
         self._fresh_db(fresh_db)
+        assert_parity(self, self.database, fresh_db)
+
+    def test_local_write_preserves_knowledge_layer(self) -> None:
+        write(
+            self.root / "docs" / "spec.md",
+            "# Spec\n\n## REQ-TEST-001 f0 exists\n\nImplemented by [symbol:f0].\n",
+        )
+        index_knowledge(self.root, self.database)
+        before = knowledge_ids(self.database)
+        self.assertTrue(before[0], "the fixture must publish knowledge nodes")
+        self.assertTrue(before[1], "the fixture must publish knowledge edges")
+
+        write(
+            self.root / "pkg0" / "f0.py",
+            "def f0():\n    return 42\n\ndef f0_helper():\n    return f0()\n",
+        )
+        result = incremental_update(self.root, self.database)
+        self.assertEqual(result["write_mode"], "local")
+        self.assertEqual(knowledge_ids(self.database), before,
+                         "local write must not delete the knowledge layer")
+
+        fresh_db = Path(self.temp.name) / "fresh.db"
+        self._fresh_db(fresh_db)
+        index_knowledge(self.root, fresh_db)
+        self.assertEqual(knowledge_ids(fresh_db), before)
         assert_parity(self, self.database, fresh_db)
 
     def test_add_and_delete_files_match_fresh_full(self) -> None:

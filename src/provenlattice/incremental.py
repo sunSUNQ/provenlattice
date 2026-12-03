@@ -373,8 +373,14 @@ def incremental_update(
         # TI-05 (W1) O1: keep only id sets + boundary edges in memory; full rows
         # are fetched on demand for the affected subsets below. Delta values
         # must stay byte-equivalent to the previous full-row snapshots.
-        old_node_ids = storage.snapshot_id_sets("nodes")
-        old_edge_ids = storage.snapshot_id_sets("edges")
+        old_node_ids = (
+            storage.snapshot_id_sets("nodes")
+            - storage.layer_id_set("nodes", "knowledge")
+        )
+        old_edge_ids = (
+            storage.snapshot_id_sets("edges")
+            - storage.layer_id_set("edges", "knowledge")
+        )
         old_boundary_edges = storage.boundary_edges()
         old_references = storage.raw_reference_cache(repo_id)
 
