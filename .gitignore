@@ -47,3 +47,5 @@ evidence/java-phase2-p2e/results/merge-*sites.json
 build/
 dist/
 *.whl
+*.egg-info/
+.code-guard/
