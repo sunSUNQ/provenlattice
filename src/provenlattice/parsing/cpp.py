@@ -42,10 +42,30 @@ def _a1_error_span(node: Any) -> int:
 
 
 def _a1_strip_directives(source: bytes) -> bytes:
-    """Strip every preprocessor directive line; keep all branch texts."""
-    return b"\n".join(
-        line for line in source.split(b"\n") if not line.lstrip().startswith(b"#")
-    )
+    """Blank out preprocessor directive lines, preserving every byte position
+    (A1 follow-up #171). Directive content — including backslash-continuation
+    lines — becomes spaces of the same byte length, so the stripped text keeps
+    the original line numbers and byte coordinates (CRLF and multi-byte UTF-8
+    byte lengths preserved)."""
+    lines = source.split(b"\n")
+    result = bytearray()
+    continued = False
+    for index, line in enumerate(lines):
+        without_cr = line.rstrip(b"\r")
+        is_directive = without_cr.lstrip().startswith(b"#")
+        if is_directive or continued:
+            result.extend(b" " * len(without_cr))
+            if line.endswith(b"\r"):
+                result.append(0x0D)
+            # a continued directive ends at the first line without a trailing
+            # backslash (continuation chains terminate there)
+            continued = without_cr.endswith(b"\\")
+        else:
+            result.extend(line)
+            continued = False
+        if index < len(lines) - 1:
+            result.append(0x0A)
+    return bytes(result)
 
 
 def _a1_merge_parsed(primary: ParsedFile, stripped: ParsedFile) -> ParsedFile:

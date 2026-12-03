@@ -93,6 +93,55 @@ class A1FallbackTests(unittest.TestCase):
         refs = [(r.source_qualified_name, r.target, r.start_line) for r in merged.references]
         self.assertEqual(refs, [("keep", "t", 1), ("rec", "callee", 6)])
 
+    def test_recovered_symbol_lines_match_real_source(self) -> None:
+        # #171: recovered symbol coordinates must match the ORIGINAL source.
+        text = FIXTURE.read_text(encoding="utf-8").splitlines()
+        def_line = next(i + 1 for i, l in enumerate(text)
+                        if "void AbstractDiskWriter::openFile" in l)
+        parsed = CppTreeSitterParser("cpp").parse(FIXTURE, "a1_swallowed.cpp")
+        openfile = next(s for s in parsed.symbols
+                        if s.metadata.get("a1_recovered") and s.name == "openFile")
+        self.assertEqual(openfile.start_line, def_line)
+        self.assertGreater(openfile.end_line, def_line)
+
+    def test_recovered_call_lines_match_real_source(self) -> None:
+        text = FIXTURE.read_text(encoding="utf-8").splitlines()
+        call_line = next(i + 1 for i, l in enumerate(text)
+                         if "openExistingFile(totalLength);" in l)
+        parsed = CppTreeSitterParser("cpp").parse(FIXTURE, "a1_swallowed.cpp")
+        openfile = next(s for s in parsed.symbols
+                        if s.metadata.get("a1_recovered") and s.name == "openFile")
+        call = next(r for r in parsed.references
+                    if r.type == "CALLS" and r.target == "openExistingFile"
+                    and r.source_qualified_name == openfile.qualified_name)
+        self.assertEqual(call.start_line, call_line)
+
+    def test_strip_preserves_byte_offsets_and_crlf(self) -> None:
+        crlf = chr(13) + chr(10)
+        source = (
+            "#define A 1" + crlf
+            + "int x;" + crlf
+            + "#define LONG_MACRO " + chr(92) + crlf
+            + "  continued(1) " + chr(92) + crlf
+            + "  more(2)" + crlf
+            + "int y;" + crlf
+        ).encode("utf-8")
+        stripped = _a1_strip_directives(source)
+        self.assertEqual(len(stripped), len(source))
+        self.assertEqual(stripped.count(b"\n"), source.count(b"\n"))
+        self.assertNotIn(b"#", stripped)
+        self.assertIn(b"int x;", stripped)
+        self.assertIn(b"int y;", stripped)
+        # continuation lines blanked too
+        self.assertNotIn(b"continued", stripped)
+        self.assertNotIn(b"more(2)", stripped)
+
+    def test_strip_preserves_multibyte_utf8_bytes(self) -> None:
+        source = ("#注释 中文" + chr(10) + "int x;" + chr(10)).encode("utf-8")
+        stripped = _a1_strip_directives(source)
+        self.assertEqual(len(stripped), len(source))
+        self.assertIn(b"int x;", stripped)
+
     def test_strip_directives_keeps_branch_text(self) -> None:
         source = b"#ifdef X\nint a;\n#else\nint b;\n#endif\nint c;\n"
         stripped = _a1_strip_directives(source)
