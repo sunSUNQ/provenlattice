@@ -399,6 +399,19 @@ void dynamic_chain(int i) {
 }
 """
 
+DYNAMIC_AMBIGUOUS_SOURCE = r"""
+#include <stdlib.h>
+#include <string.h>
+void touch(int n) {
+    char *src = malloc(8);
+    { char *src; }
+    posix_memalign((void **)&src, 8, n);
+    char dst[16];
+    memcpy(dst, src, 8);
+}
+"""
+
+
 class OutOfBoundsReadTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -794,6 +807,22 @@ class OutOfBoundsReadTests(unittest.TestCase):
         first = self.candidates()
         second = self.candidates()
         self.assertEqual(first, second)
+
+    def test_dynamic_ambiguous_source_is_not_within_extent(self) -> None:
+        # The ambiguous source ALLOC's size is dynamic, so it never joins the
+        # heap pool; the concrete 8-byte source must not make the 8-byte read
+        # look proven in bounds.
+        self.build(DYNAMIC_AMBIGUOUS_SOURCE)
+        env = self.query()
+        self.assertEqual(
+            [c for c in env["candidates"]
+             if c["query"] == "out_of_bounds_read"], [])
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(
+            exclusions.get("ambiguous_allocation_scope", 0), 1)
+        self.assertEqual(exclusions.get("within_extent", 0), 0)
+        self.assertGreaterEqual(
+            env["coverage"]["population"]["ambiguous_allocation_scopes"], 1)
 
 
 if __name__ == "__main__":
