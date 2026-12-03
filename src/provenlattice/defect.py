@@ -537,6 +537,11 @@ _MISSING_OOB_RELEASE_SCOPE = (
     "cannot be attributed to one scope, so the candidate stays ambiguous "
     "rather than being resolved or silently dropped"
 )
+_MISSING_OOB_ALLOCATION_SCOPE = (
+    "the allocation's declaration: an out-parameter allocation in a shadowed "
+    "name context cannot be attributed to one lexical block from the published "
+    "facts, so the candidate stays ambiguous instead of guessing an extent"
+)
 _LOCAL_ACCESS_KEY = "local_access_v1"
 _LOCAL_DECLARATION_KEY = "local_declaration_v1"
 _CONTROL_POSITION_KEY = "control_position_v1"
@@ -5424,6 +5429,9 @@ def _event_scope(
     return best_scope
 
 
+_AMBIGUOUS_ALLOC_SCOPE = -1
+
+
 def _alloc_scope(
     event: Mapping[str, Any],
     plain: str,
@@ -5436,13 +5444,15 @@ def _alloc_scope(
     token, so the query has to infer which declaration it belongs to. The
     nearest preceding declaration is not proof: a sibling block's `p` is
     already closed when the ALLOC runs. The next explicit access of the same
-    plain token is a better anchor *when no declaration sits between the ALLOC
-    and that access* -- the allocation is used as that declaration's object.
+    plain token is a better anchor only when its scope agrees with that
+    declaration *and* no declaration sits between the ALLOC and the access;
+    otherwise the allocation may belong to a block that has already closed.
 
-    If the next access is separated by a declaration, fall back to the nearest
-    preceding declaration only when it is the first declaration of that plain
-    token in the function. A later candidate may be a closed sibling, so the
-    query fails closed to `None` instead of inheriting it.
+    A nearest preceding declaration can still be used when it is the first
+    declaration of that plain token in the function (no shadow exists before
+    the ALLOC). Every other mismatch returns `_AMBIGUOUS_ALLOC_SCOPE`: the
+    caller keeps the allocation visible but marks the candidate ambiguous
+    instead of guessing an extent.
     """
     explicit = _explicit_scope(event)
     if explicit is not None:
@@ -5450,19 +5460,32 @@ def _alloc_scope(
     owner = str(event.get("owner_symbol_id", ""))
     position = int(event.get("start_byte") or 0)
     declarations = declaration_scopes.get((owner, plain), ())
-    for start, byte in access_scopes.get((owner, plain), ()):
-        if start <= position:
-            continue
-        if any(position < decl_start <= start for decl_start, _ in declarations):
-            break
-        return byte
+    if not declarations:
+        return None
+    first_decl_start = min(start for start, _ in declarations)
     preceding = [
         (start, byte) for start, byte in declarations if start <= position
     ]
     if preceding:
-        decl_start, byte = max(preceding)
-        if not any(start < decl_start for start, _ in declarations):
-            return byte
+        nearest_start, nearest_scope = max(preceding)
+    else:
+        nearest_start, nearest_scope = None, None
+    for start, byte in access_scopes.get((owner, plain), ()):
+        if start <= position:
+            continue
+        separated = any(
+            position < decl_start <= start for decl_start, _ in declarations)
+        if not separated:
+            if nearest_scope is not None and byte == nearest_scope:
+                return byte
+            if nearest_start == first_decl_start:
+                return nearest_scope
+            return _AMBIGUOUS_ALLOC_SCOPE
+        break
+    if nearest_scope is not None:
+        if nearest_start == first_decl_start:
+            return nearest_scope
+        return _AMBIGUOUS_ALLOC_SCOPE
     return None
 
 
@@ -5581,6 +5604,7 @@ def _bounds_query(
         "read_accesses": 0,
         "memory_length_calls": 0,
         "memory_source_reads": 0,
+        "ambiguous_allocation_scopes": 0,
     }
     exclusions: Counter = Counter()
 
@@ -5652,9 +5676,14 @@ def _bounds_query(
             extent = _annotation_fact(event, BUFFER_EXTENT_KEY)
             if extent is None or extent.get("source") != "allocation":
                 continue
-            definitions[(owner, plain, scope)].append({
+            ambiguous_scope = scope == _AMBIGUOUS_ALLOC_SCOPE
+            if ambiguous_scope:
+                population["ambiguous_allocation_scopes"] += 1
+            definitions[
+                (owner, plain, None if ambiguous_scope else scope)
+            ].append({
                 "kind": "alloc", "event": event, "start": start,
-                "extent": extent,
+                "extent": extent, "ambiguous_scope": ambiguous_scope,
             })
         elif event_type == "RELEASE":
             # #138 puts the release's own scoped declaration token on the
@@ -5821,7 +5850,7 @@ def _bounds_query(
                         exclusions[_read_fixup_reason(
                             src_relevant, 0, access_byte)] += 1
                         continue
-                    alloc, path, alloc_bytes, reach, budget, extras, release_uncertain = resolved
+                    alloc, path, alloc_bytes, reach, budget, extras, release_uncertain, scope_uncertain = resolved
                     if int(length) <= alloc_bytes:
                         exclusions["within_extent"] += 1
                         continue
@@ -5836,6 +5865,7 @@ def _bounds_query(
                         path=path, names=names, reachable=reach,
                         extra_allocations=extras, budget_truncated=budget,
                         release_uncertain=release_uncertain,
+                        scope_uncertain=scope_uncertain,
                     ))
                 continue
             if operation != "CALL":
@@ -5888,7 +5918,7 @@ def _bounds_query(
                 # unknown extent, and the coverage must name it that way.
                 exclusions[_fixup_reason(relevant, 0, access_byte)] += 1
                 continue
-            alloc, path, alloc_bytes, reach, budget, extras, release_uncertain = resolved
+            alloc, path, alloc_bytes, reach, budget, extras, release_uncertain, scope_uncertain = resolved
             if int(length) <= alloc_bytes:
                 exclusions["within_extent"] += 1
                 continue
@@ -5902,6 +5932,7 @@ def _bounds_query(
                 path=path, names=names,
                 reachable=reach, extra_allocations=extras,
                 budget_truncated=budget, release_uncertain=release_uncertain,
+                scope_uncertain=scope_uncertain,
             ))
             continue
 
@@ -5981,7 +6012,7 @@ def _bounds_query(
             )
             exclusions[reason] += 1
             continue
-        alloc, path, alloc_bytes, reach, budget, extras, release_uncertain = resolved
+        alloc, path, alloc_bytes, reach, budget, extras, release_uncertain, scope_uncertain = resolved
         if 0 <= index < alloc_bytes:
             exclusions["valid"] += 1
             continue
@@ -5994,6 +6025,7 @@ def _bounds_query(
             path=path, names=names, reachable=reach,
             extra_allocations=extras, budget_truncated=budget,
             release_uncertain=release_uncertain,
+            scope_uncertain=scope_uncertain,
         ))
 
     candidates.sort(key=Candidate.rank_key)
@@ -6238,17 +6270,18 @@ def _resolve_heap(
     max_paths: int,
 ) -> tuple[
     Mapping[str, Any], dict[str, Any] | None, int, str, bool,
-    tuple[str, ...], bool,
+    tuple[str, ...], bool, bool,
 ] | None:
     """The reaching allocation that proves (or disproves) this access's bounds.
 
     Returns `(alloc, path, bytes, reach, budget, other_allocations,
-    release_uncertain)`, or None when no allocation can be joined. Rebindings
-    are blockaded as a set, so two arms that each rebind kill the old
-    allocation while one conditional rebinding leaves the other arm free.
-    Budget exhaustion and a potential (shadow-ambiguous) release are returned
-    as uncertainty flags; the caller downgrades the candidate instead of
-    dropping it.
+    release_uncertain, scope_uncertain)`, or None when no allocation can be
+    joined. Rebindings are blockaded as a set, so two arms that each rebind
+    kill the old allocation while one conditional rebinding leaves the other
+    arm free. Budget exhaustion, a potential (shadow-ambiguous) release and an
+    out-parameter allocation whose lexical declaration cannot be proven are
+    returned as uncertainty flags; the caller downgrades the candidate instead
+    of dropping it.
     """
     event_id = str(event.get("event_id", ""))
     access_byte = int(event.get("start_byte") or 0)
@@ -6256,6 +6289,8 @@ def _resolve_heap(
     allocs = [item for item in relevant if item["kind"] == "alloc"]
     if not allocs:
         return None
+    scope_uncertain = any(
+        bool(item.get("ambiguous_scope")) for item in allocs)
     writes = [item for item in relevant if item["kind"] == "write"]
     # The allocation's own binding write sits before the ALLOC call, so the
     # interval test below already excludes it. No write is exempted globally:
@@ -6291,6 +6326,12 @@ def _resolve_heap(
             for item in relevant
             if int(item["start"]) > alloc_start
             and str(item["kind"]) in {"alloc", "release"}
+            # An allocation whose own declaration cannot be attributed may
+            # belong to a sibling scope; it must not be treated as a definite
+            # rebinding that kills this allocation. The ambiguity flag already
+            # downgrades the eventual candidate.
+            and not (str(item["kind"]) == "alloc"
+                     and item.get("ambiguous_scope"))
         )
         status, path, was_truncated = _blocked_path(
             adjacency, points, alloc_id, event_id,
@@ -6330,8 +6371,14 @@ def _resolve_heap(
         if item[0] is not chosen
     )
     if from_budget:
-        return chosen, None, size, REACH_UNKNOWN, True, extras, release_uncertain
-    return chosen, path, size, REACHABLE, False, extras, release_uncertain
+        return (
+            chosen, None, size, REACH_UNKNOWN, True, extras,
+            release_uncertain, scope_uncertain,
+        )
+    return (
+        chosen, path, size, REACHABLE, False, extras,
+        release_uncertain, scope_uncertain,
+    )
 
 
 def _oob_candidate(
@@ -6352,6 +6399,7 @@ def _oob_candidate(
     extra_allocations: tuple[str, ...] = (),
     budget_truncated: bool = False,
     release_uncertain: bool = False,
+    scope_uncertain: bool = False,
     defect_key: str = OOB_WRITE_KEY,
     query: str = OUT_OF_BOUNDS_WRITE,
     confidence: Mapping[str, float] = OOB_WRITE_CONFIDENCE,
@@ -6367,7 +6415,7 @@ def _oob_candidate(
         identity_key = f"{obj.get('storage', '')}:{name}"
     status = RESOLVED if decl and reachable == REACHABLE else (
         UNRESOLVED if not decl else AMBIGUOUS)
-    if release_uncertain and status == RESOLVED:
+    if (release_uncertain or scope_uncertain) and status == RESOLVED:
         status = AMBIGUOUS
     missing = [_MISSING_OOB_UNITS]
     if alloc is not None:
@@ -6376,6 +6424,8 @@ def _oob_candidate(
         missing.append(_MISSING_OOB_BUDGET)
     if release_uncertain:
         missing.append(_MISSING_OOB_RELEASE_SCOPE)
+    if scope_uncertain:
+        missing.append(_MISSING_OOB_ALLOCATION_SCOPE)
     facts: list[dict[str, Any]] = [
         {"kind": "buffer_extent", **dict(extent)},
         {"kind": "memory_access", **dict(access)},
@@ -6422,6 +6472,7 @@ def _oob_candidate(
             _uncertain(
                 "REACHABILITY" if (reachable != REACHABLE or budget_truncated)
                 else "RELEASE_SCOPE" if release_uncertain
+                else "ALLOCATION_SCOPE" if scope_uncertain
                 else "OBJECT_IDENTITY",
                 decisive=True,
                 detail=(
@@ -6433,6 +6484,9 @@ def _oob_candidate(
                     else "the free that may kill this allocation cannot be "
                     "attributed to one declaration under a shadowed name"
                     if release_uncertain
+                    else "the out-parameter allocation cannot be attributed "
+                    "to one lexical declaration under a shadowed name"
+                    if scope_uncertain
                     else "the access object has no resolved declaration identity"
                 ),
                 point=event_id, source=_span(info) if info else "",

@@ -462,6 +462,26 @@ void touch(void) {
 }
 """
 
+# The inner block allocates its own `p` but never accesses it; the next access
+# is outside the block, so the inner ALLOC's declaration cannot be proven.
+NO_INNER_ACCESS_OUT_PARAM = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p = malloc(4);
+    { char *p; posix_memalign((void **)&p, 8, 8); }
+    p[4] = 0;
+}
+"""
+
+NO_INNER_ACCESS_OUT_PARAM_OOB8 = r"""
+#include <stdlib.h>
+void touch(void) {
+    char *p = malloc(4);
+    { char *p; posix_memalign((void **)&p, 8, 8); }
+    p[8] = 0;
+}
+"""
+
 
 NEW_ARRAY_WRITE = r"""
 void char_new_write(void) {
@@ -884,22 +904,64 @@ class OutOfBoundsWriteTests(unittest.TestCase):
     def test_closed_sibling_declaration_does_not_anchor_out_param(self) -> None:
         # The `{ char *p; }` block is closed before posix_memalign; the inner
         # declaration's scope must not be inherited by the new 8-byte ALLOC.
+        # The correct extent (8) is no longer provable, so the candidate is an
+        # explicit ambiguous one rather than silent valid/in-bounds.
         self.build(CLOSED_SIBLING_OUT_PARAM)
         env = self.query(confidence_gate=None)
-        self.assertEqual(
-            [c for c in env["candidates"] if c["query"] == "out_of_bounds_write"],
-            [])
-        self.assertGreaterEqual(env["coverage"]["exclusions"].get("valid", 0), 1)
+        candidates = [
+            c for c in env["candidates"]
+            if c["query"] == "out_of_bounds_write"
+        ]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "ambiguous")
+        self.assertEqual(candidates[0]["metadata"]["index"], 4)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+        self.assertIn(
+            "ALLOCATION_SCOPE",
+            [fact.get("fact") for fact in candidates[0]["uncertain_facts"]])
+        self.assertGreaterEqual(
+            env["coverage"]["population"]["ambiguous_allocation_scopes"], 1)
 
     def test_closed_sibling_declaration_keeps_true_oob(self) -> None:
         # Symmetric shape: the out-parameter allocation is 4 bytes; `p[4]` is
-        # a true OOB on the outer declaration, not a no_join.
+        # a true OOB on the outer declaration. The closed sibling prevents a
+        # resolved claim, so the OOB is reported ambiguously, not dropped.
         self.build(CLOSED_SIBLING_OUT_PARAM_OOB)
         candidates = self.candidates()
         self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0]["resolution_status"], "resolved")
+        self.assertEqual(candidates[0]["resolution_status"], "ambiguous")
         self.assertEqual(candidates[0]["metadata"]["index"], 4)
         self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+        self.assertIn(
+            "ALLOCATION_SCOPE",
+            [fact.get("fact") for fact in candidates[0]["uncertain_facts"]])
+
+    def test_no_inner_access_out_param_is_not_silently_valid(self) -> None:
+        # The inner ALLOC has no access before its block closes; the block-out
+        # access must not prove an in-bounds read on the inner allocation.
+        self.build(NO_INNER_ACCESS_OUT_PARAM)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "ambiguous")
+        self.assertEqual(candidates[0]["metadata"]["index"], 4)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+        self.assertIn(
+            "ALLOCATION_SCOPE",
+            [fact.get("fact") for fact in candidates[0]["uncertain_facts"]])
+
+    def test_no_inner_access_out_param_uses_outer_extent(self) -> None:
+        # The inner 8-byte ALLOC must not lend its extent to the outer access:
+        # the candidate keeps the outer 4-byte extent and is explicitly
+        # ambiguous.
+        self.build(NO_INNER_ACCESS_OUT_PARAM_OOB8)
+        candidates = self.candidates()
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["resolution_status"], "ambiguous")
+        self.assertEqual(candidates[0]["metadata"]["index"], 8)
+        self.assertEqual(candidates[0]["metadata"]["extent"], 4)
+        self.assertIn(
+            "ALLOCATION_SCOPE",
+            [fact.get("fact") for fact in candidates[0]["uncertain_facts"]])
 
     def test_outer_allocation_keeps_its_scope_across_inner_shadow(self) -> None:
         # The next access after the outer ALLOC belongs to the inner `p`; the
