@@ -4,9 +4,9 @@
 
 > **版本状态**
 >
-> - 当前 tagged 版本：**v1.7.0**（`main` = `9feae792`，`pyproject.toml` = 1.7.0）
+> - 当前 tagged 版本：**v1.7.0**（`main` = `9feae792`，`pyproject.toml` = 1.8.0）
 > - 上一版稳定发布：v1.6.0（Java Sparse CFG/DFG）
-> - GitHub Release 页面与 PyPI 发布由 owner 决定；当前 GitHub "Latest Release" 仍为 v1.6.0，v1.7.0 的 Release 页尚未创建。
+> - GitHub Release 页面与 PyPI 发布由 owner 决定；当前 GitHub "Latest Release" 仍为 v1.6.0，v1.7.0 / v1.8.0 的 Release 页尚未创建。
 
 ## 项目定位
 
