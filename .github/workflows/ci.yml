@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       tmp_on_d:
-        description: 'O2 A/B experiment: run test-windows with TEMP/TMP relocated to D:'
+        description: 'O2 adopted: keep TEMP/TMP on D: (default true); false disables for rollback'
         required: false
-        default: 'false'
+        default: 'true'
 
 permissions:
   contents: read
@@ -39,8 +39,8 @@ jobs:
           pip install tree-sitter==0.26.0 tree-sitter-c==0.24.2 tree-sitter-cpp==0.23.4 tree-sitter-python==0.25.0 tree-sitter-java==0.23.5
           pip install pytest
 
-      - name: "O2 experiment: relocate TEMP/TMP to D: (dispatch input only)"
-        if: github.event_name == 'workflow_dispatch' && inputs.tmp_on_d == 'true'
+      - name: "O2: relocate TEMP/TMP to D: (adopted, A/B +15x; dispatch false disables)"
+        if: github.event_name != 'workflow_dispatch' || inputs.tmp_on_d == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path D:\a\_ci_tmp | Out-Null
