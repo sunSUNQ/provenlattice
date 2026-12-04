@@ -37,7 +37,7 @@ jobs:
         run: |
           pip install -e .
           pip install tree-sitter==0.26.0 tree-sitter-c==0.24.2 tree-sitter-cpp==0.23.4 tree-sitter-python==0.25.0 tree-sitter-java==0.23.5
-          pip install pytest pytest-xdist
+          pip install pytest
 
       - name: "O2 experiment: relocate TEMP/TMP to D: (dispatch input only)"
         if: github.event_name == 'workflow_dispatch' && inputs.tmp_on_d == 'true'
@@ -101,10 +101,10 @@ jobs:
           provenlattice defect --help
           provenlattice java-semantic --help
 
-      - name: Run full test suite (pytest -n 2, O1)
+      - name: Run full test suite (pytest, single process; xdist reverted)
         env:
           PYTHONPATH: src
-        run: python -m pytest tests/ -q -n 2 --dist loadfile
+        run: python -m pytest tests/ -q
 
   linux-jdt-verify:
     # Issue Pilot #3: Linux JDT optional-analyzer compatibility (Stage-0
