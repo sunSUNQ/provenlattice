@@ -39,8 +39,8 @@ jobs:
           pip install tree-sitter==0.26.0 tree-sitter-c==0.24.2 tree-sitter-cpp==0.23.4 tree-sitter-python==0.25.0 tree-sitter-java==0.23.5
           pip install pytest pytest-xdist
 
-      - name: O2 experiment: relocate TEMP/TMP to D: (dispatch input only)
-        if: inputs.tmp_on_d == 'true'
+      - name: "O2 experiment: relocate TEMP/TMP to D: (dispatch input only)"
+        if: github.event_name == 'workflow_dispatch' && inputs.tmp_on_d == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path D:\a\_ci_tmp | Out-Null
