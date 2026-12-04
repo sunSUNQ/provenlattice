@@ -223,7 +223,7 @@ class GenericProjectionTests(GenericProjectionBase):
                 bundle = self.analyze(defect_type)
                 evidence = ir.factbundle_v2_1_to_ir(
                     bundle,
-                    run_context={"engine_version": "1.7.0",
+                    run_context={"engine_version": "1.8.0",
                                  "code_revision": "test",
                                  "db_snapshot_identity": "test"},
                 )

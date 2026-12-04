@@ -431,11 +431,11 @@ class IRRunMetadataTests(unittest.TestCase):
         self.assertEqual(result["run"]["db_snapshot_identity"], "NOT_RECORDED")
 
     def test_provided_run_metadata_is_used(self):
-        ctx = {"code_revision": "abc123", "engine_version": "1.7.0",
+        ctx = {"code_revision": "abc123", "engine_version": "1.8.0",
                "db_snapshot_identity": "snap-42"}
         result = ir.factbundle_v2_1_to_ir(race_bundle(), run_context=ctx)
         self.assertEqual(result["run"]["code_revision"], "abc123")
-        self.assertEqual(result["run"]["engine_version"], "1.7.0")
+        self.assertEqual(result["run"]["engine_version"], "1.8.0")
         self.assertEqual(result["run"]["db_snapshot_identity"], "snap-42")
 
     def test_empty_run_metadata_value_treated_as_not_recorded(self):
