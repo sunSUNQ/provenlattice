@@ -62,6 +62,7 @@ from .sparsecfg import (
     BRANCH_TRUE,
     BUFFER_EXTENT_KEY,
     MEMORY_ACCESS_KEY,
+    POINTER_OFFSET_KEY,
     SUBJECT_FROM_ASSIGNMENT,
     SUBJECT_FROM_RECEIVER,
     ControlPath,
@@ -5723,9 +5724,21 @@ def _bounds_query(
                 continue
             if not local and not annotations.get("subject_decl"):
                 continue
-            definitions[(owner, plain, scope)].append({
+            item: dict[str, Any] = {
                 "kind": "write", "event": event, "start": start,
-            })
+            }
+            # `pointer_offset_v1` (#169) separates a constant pointer shift
+            # from a rebinding. The fact stays on the definition item so the
+            # chain resolver can prove the base and the total offset; a
+            # dynamic or untrusted fact does not make the write safe.
+            offset = _annotation_fact(event, POINTER_OFFSET_KEY)
+            if offset is not None and _plain_from_scoped(
+                offset.get("target")) == plain and (
+                _scope_byte(offset.get("target")) in {None, scope}
+                or scope is None
+            ):
+                item["offset"] = offset
+            definitions[(owner, plain, scope)].append(item)
     for items in definitions.values():
         items.sort(key=lambda item: (item["start"], str(item["event"].get("event_id", ""))))
 
@@ -5960,6 +5973,23 @@ def _bounds_query(
             exclusions["unsupported"] += 1
             continue
 
+        # #169: follow a proven constant pointer-offset chain to its base
+        # object. The access's effective index is the access's own constant
+        # plus every proven offset. A chain that is dynamic, conditional,
+        # cyclic or type-mismatched returns None and the frozen B2/B3
+        # behaviour for that shape is kept unchanged.
+        chain = _constant_offset_chain(
+            identity, definitions, access_byte, str(obj.get("type", "")))
+        base_offset = 0
+        base_extent: dict[str, Any] | None = None
+        if chain is not None:
+            join_identity, base_offset, base_extent = chain
+            relevant = [
+                item for item in _definition_items(join_identity, definitions)
+                if int(item["start"]) <= access_byte
+                and not _constant_offset_write_accounted(item)
+            ]
+
         extent = _annotation_fact(event, BUFFER_EXTENT_KEY)
         source = (extent or {}).get("source", "")
         if source == "declared_array":
@@ -5991,6 +6021,40 @@ def _bounds_query(
             ))
             continue
 
+        if base_extent is not None:
+            # #169 alias to a declared array: the base extent is the
+            # declaration's, and the access index is shifted by the proven
+            # offset. A base extent V1 could not model (VLA, multidimension,
+            # partial parse) stays explicit instead of becoming a heap join.
+            if (
+                base_extent.get("status") != "constant"
+                or base_extent.get("unit") != "elements"
+                or base_extent.get("constant") is None
+            ):
+                exclusions["unknown_extent"] += 1
+                continue
+            if access.get("status") != "constant":
+                exclusions["dynamic_index"] += 1
+                if str(access.get("expression", "")).lstrip().startswith("-"):
+                    exclusions["negative_index_not_constant"] += 1
+                continue
+            if access.get("unit") != "elements":
+                exclusions["unit_mismatch"] += 1
+                continue
+            index = int(access["constant"]) + base_offset
+            extent_value = int(base_extent["constant"])
+            if 0 <= index < extent_value:
+                exclusions["valid"] += 1
+                continue
+            candidates.append(_oob_candidate(
+                event=event, info=info, access=access, extent=base_extent,
+                defect_key=defect_key, query=query, confidence=confidence,
+                facets=facets_declared, index=index, extent_value=extent_value,
+                unit="elements", alloc=None, path=None, names=names,
+                reachable=REACHABLE,
+            ))
+            continue
+
         if source not in {"unknown", "allocation"}:
             exclusions["unknown_extent"] += 1
             continue
@@ -6002,7 +6066,7 @@ def _bounds_query(
         if access.get("unit") != "elements" or obj.get("type") != "char":
             exclusions["unit_mismatch"] += 1
             continue
-        index = int(access["constant"])
+        index = int(access["constant"]) + base_offset
         if not any(item["kind"] == "alloc" for item in relevant):
             exclusions["no_join"] += 1
             continue
@@ -6058,6 +6122,144 @@ def _bounds_query(
         query=query, candidates=tuple(candidates[:max_candidates]),
         coverage=coverage, truncated=truncated,
     )
+
+
+# Method-wide sparse-CFG reasons that make any pointer-offset write in the
+# method unproven. `unknown_write_through` and unrelated unresolved
+# declarations do not change this write's own straight-line position and are
+# deliberately absent.
+_OFFSET_WRITE_BLOCKING_REASONS = frozenset({
+    "partial_parse", "macro", "goto", "unsupported_loop",
+    "unsupported_conditional", "unsupported_lambda",
+    "unsupported_exception", "unsupported_short_circuit",
+})
+
+
+def _constant_offset_write_proven(event: Mapping[str, Any]) -> bool:
+    """Whether a pointer-offset write executes on every path to later uses.
+
+    A write on a conditional or loop arm has flagged incoming edges; a method
+    whose control flow the sparse CFG does not model (goto, loops,
+    switch/ternary, short-circuit, exceptions, macros, partial parse) cannot
+    prove any write unconditional and fails closed as a whole. A write with
+    no predecessors must be the entry point to count.
+    """
+    control = _annotation_fact(event, _CONTROL_POSITION_KEY)
+    if not control:
+        return False
+    reasons = set(control.get("coverage_reasons") or ())
+    if reasons & _OFFSET_WRITE_BLOCKING_REASONS:
+        return False
+    predecessors = control.get("predecessors") or []
+    if not predecessors:
+        return bool(control.get("entry"))
+    for predecessor in predecessors:
+        if predecessor.get("flags"):
+            return False
+    return True
+
+
+def _constant_offset_write_accounted(item: Mapping[str, Any]) -> bool:
+    """Whether a definition item is a proven constant pointer shift.
+
+    Such a write does not bind the pointer to another allocation; the chain
+    resolver already added its offset to the access's effective index, so it
+    must not also blockade the allocation's path as a rebinding would.
+    """
+    fact = item.get("offset")
+    return bool(
+        fact
+        and fact.get("status") == "constant"
+        and fact.get("offset") is not None
+        and _constant_offset_write_proven(item["event"])
+    )
+
+
+def _definition_items(
+    identity: tuple[str, str, int | None],
+    definitions: Mapping[
+        tuple[str, str, int | None], Sequence[Mapping[str, Any]]
+    ],
+) -> list[Mapping[str, Any]]:
+    """Definition items for an identity, with the unscoped fallback."""
+    owner, plain, scope = identity
+    items = list(definitions.get(identity, ()))
+    if scope is not None:
+        items += definitions.get((owner, plain, None), ())
+    return items
+
+
+def _constant_offset_chain(
+    identity: tuple[str, str, int | None],
+    definitions: Mapping[
+        tuple[str, str, int | None], Sequence[Mapping[str, Any]]
+    ],
+    upto: int,
+    element_type: str,
+    *,
+    depth: int = 0,
+) -> tuple[
+    tuple[str, str, int | None], int, dict[str, Any] | None
+] | None:
+    """Resolve a local pointer to its base object and constant offset.
+
+    Only straight-line, constant, same-element-type `pointer_offset_v1`
+    writes are followed (`p += k`, `q = p + k`, `q = p`). The latest
+    definition at or before `upto` decides: an allocation is the base, a
+    non-offset write/release/unknown is not proven. A declared array base is
+    terminal and carries the declaration extent. Returns None whenever any
+    link is unproven, so the caller keeps the frozen rebinding/no-join
+    behaviour for dynamic, conditional, cyclic or cross-type chains. Each
+    step recurses strictly before the chosen definition, so the walk cannot
+    cycle; a depth cap keeps pathological self-copy chains fail-closed.
+    """
+    if depth > 32:
+        return None
+    items = [
+        item for item in _definition_items(identity, definitions)
+        if int(item["start"]) <= upto
+    ]
+    if not items:
+        return None
+    latest = max(
+        items,
+        key=lambda item: (
+            int(item["start"]), str(item["event"].get("event_id", "")),
+        ),
+    )
+    if latest["kind"] == "alloc":
+        return identity, 0, None
+    if latest["kind"] != "write":
+        return None
+    fact = latest.get("offset")
+    if (
+        not fact
+        or fact.get("status") != "constant"
+        or fact.get("offset") is None
+        or str(fact.get("base_type") or "") != element_type
+        or not _constant_offset_write_proven(latest["event"])
+    ):
+        return None
+    base_scoped = fact.get("base")
+    base_plain = _plain_from_scoped(base_scoped)
+    if not base_plain:
+        return None
+    base_byte = _scope_byte(base_scoped)
+    if base_byte is None:
+        base_byte = identity[2]
+    base_identity = (identity[0], base_plain, base_byte)
+    value = int(fact["offset"])
+    base_extent = fact.get("base_extent")
+    if base_extent is not None:
+        return base_identity, value, dict(base_extent)
+    previous = _constant_offset_chain(
+        base_identity, definitions, int(latest["start"]) - 1, element_type,
+        depth=depth + 1,
+    )
+    if previous is None:
+        return None
+    origin, origin_offset, origin_extent = previous
+    return origin, origin_offset + value, origin_extent
 
 
 def _read_fixup_reason(

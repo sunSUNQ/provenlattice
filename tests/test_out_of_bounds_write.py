@@ -559,6 +559,73 @@ void dynamic_chain(int i) {
 }
 """
 
+POINTER_OFFSET_CHAINS = r"""
+#include <stdlib.h>
+void self_offset(void) {
+    char *p = malloc(4);
+    p += 4;
+    p[0] = 0;
+}
+void self_offset_valid(void) {
+    char *p = malloc(4);
+    p += 2;
+    p[1] = 0;
+}
+void self_offset_negative(void) {
+    char *p = malloc(4);
+    p -= 1;
+    p[0] = 0;
+}
+void alias_offset(void) {
+    char *p = malloc(4);
+    char *q = p + 1;
+    q[3] = 0;
+}
+void alias_offset_valid(void) {
+    char *p = malloc(4);
+    char *q = p + 1;
+    q[2] = 0;
+}
+void alias_assignment(void) {
+    char *p = malloc(4);
+    char *q;
+    q = p + 3;
+    q[1] = 0;
+}
+void declared_alias(void) {
+    char a[4];
+    char *q = a + 1;
+    q[3] = 0;
+}
+void chain(void) {
+    char *p = malloc(4);
+    p += 2;
+    char *q = p + 1;
+    q[1] = 0;
+}
+void alias_then_base_shift(void) {
+    char *p = malloc(4);
+    char *q = p + 1;
+    p += 1;
+    q[3] = 0;
+}
+void dynamic_offset(int i) {
+    char *p = malloc(4);
+    p += i;
+    p[0] = 0;
+}
+void conditional_offset(int c) {
+    char *p = malloc(4);
+    if (c) { p += 4; }
+    p[0] = 0;
+}
+void cross_type_offset(void) {
+    char *p = malloc(4);
+    int *q = p;
+    q[0] = 0;
+}
+"""
+
 class OutOfBoundsWriteTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -706,6 +773,55 @@ class OutOfBoundsWriteTests(unittest.TestCase):
         self.assertEqual({c["subject"]["name"] for c in candidates}, {"p"})
         self.assertGreaterEqual(
             env["coverage"]["exclusions"].get("dynamic_index", 0), 1)
+
+    def test_constant_pointer_offset_chains_are_candidates(self) -> None:
+        self.build(POINTER_OFFSET_CHAINS)
+        env = self.query()
+        candidates = [c for c in env["candidates"]
+                      if c["query"] == "out_of_bounds_write"]
+        self.assertEqual(len(candidates), 7)
+        by_method = {c["subject"]["method"]: c for c in candidates}
+        self.assertEqual(
+            set(by_method),
+            {"self_offset", "self_offset_negative", "alias_offset",
+             "alias_assignment", "declared_alias", "chain",
+             "alias_then_base_shift"},
+        )
+        for method in ("self_offset", "alias_offset", "alias_assignment",
+                       "chain", "alias_then_base_shift"):
+            candidate = by_method[method]
+            self.assertEqual(candidate["metadata"]["index"], 4, method)
+            self.assertEqual(candidate["metadata"]["extent"], 4, method)
+            self.assertEqual(candidate["metadata"]["unit"], "bytes", method)
+            self.assertEqual(candidate["metadata"]["facets"], ["M8", "M6"])
+            self.assertTrue(candidate["metadata"]["allocation_point"])
+        negative = by_method["self_offset_negative"]
+        self.assertEqual(negative["metadata"]["index"], -1)
+        self.assertEqual(negative["metadata"]["extent"], 4)
+        declared = by_method["declared_alias"]
+        self.assertEqual(declared["metadata"]["index"], 4)
+        self.assertEqual(declared["metadata"]["extent"], 4)
+        self.assertEqual(declared["metadata"]["unit"], "elements")
+        self.assertEqual(declared["metadata"]["facets"], ["M8", "M5"])
+        self.assertEqual(
+            declared["metadata"]["extent_source"], "declared_array")
+        self.assertEqual(declared["metadata"]["allocation_point"], "")
+        self.assertEqual(declared["subject"]["name"], "q")
+        self.assertGreaterEqual(
+            env["coverage"]["exclusions"].get("valid", 0), 2)
+
+    def test_unproven_pointer_offsets_fail_closed(self) -> None:
+        self.build(POINTER_OFFSET_CHAINS)
+        env = self.query()
+        methods = {c["subject"]["method"] for c in env["candidates"]
+                   if c["query"] == "out_of_bounds_write"}
+        for method in ("dynamic_offset", "conditional_offset",
+                       "cross_type_offset"):
+            self.assertNotIn(method, methods)
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(exclusions.get("reassigned", 0), 1)
+        self.assertGreaterEqual(exclusions.get("unit_mismatch", 0), 1)
+        self.assertGreaterEqual(exclusions.get("valid", 0), 2)
 
     def test_memory_category_and_all_include_the_query(self) -> None:
         self.build(DECLARED)
