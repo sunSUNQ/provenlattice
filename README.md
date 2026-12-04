@@ -1,116 +1,147 @@
 ﻿# ProvenLattice
 
-**A Software Intelligence Graph for Code Generation, Repair, and Quality Inspection**
+一个面向代码与工程知识的溯源感知知识图谱（provenance-aware code & engineering-knowledge graph）研究核心。它从真实代码仓中提取确定性的版本化关系事实，并提供符号、定义、调用关系、证据链与缺陷查询能力，供人类开发者和 Agent 消费。
 
-> **版本状态**
->
-> - 当前 tagged 版本：**v1.7.0**（`main` = `9feae792`，`pyproject.toml` = 1.8.0）
-> - 上一版稳定发布：v1.6.0（Java Sparse CFG/DFG）
-> - GitHub Release 页面与 PyPI 发布由 owner 决定；当前 GitHub "Latest Release" 仍为 v1.6.0，v1.7.0 / v1.8.0 的 Release 页尚未创建。
+> 版本状态：当前 `main` 已声明 **1.8.0**（`pyproject.toml`）；tag 与 Release 由 Owner 决定。
+> 详细技术文档见 [docs/index.md](docs/index.md)。
 
-## 项目定位
+## 1. Project Overview
 
-ProvenLattice 是一个面向三类研发任务的软件智能图谱（Software Intelligence Graph）。它以轻量、确定性、可增量的代码知识图谱为底座，把代码仓库的结构、语义与缺陷信息组织成可查询、可追溯、可增量的分层证据结构，为 AI Agent 和开发者提供任务相关的最小必要上下文与按需深度分析：
+- **确定性事实生产**：同一输入产生字节稳定的图谱输出（CodeGraph 政策的核心红线）。
+- **三语言解析**：C / C++ / Java / Python 的语法级事实提取（tree-sitter）。
+- **可验证的质量**：resolved/ambiguous/unresolved 三分状态；无证据不猜测；未知显式 unresolved。
+- **增量维护**：无变更快返、定向局部写入、版本门自动缓存升级。
+- **证据消费接口**：E-CODE/E-DOC/E-CALL/E-DEP/E-XLINK/E-DEFECT 证据 ID 体系与查询接口。
 
-1. **代码生成（Code Generation）**：调用关系、影响分析、需求-代码关联、任务上下文，为生成式编码提供结构化事实。
-2. **代码修复（Code Repair）**：缺陷候选 + 证据链（`E-DEFECT-*`），让修复建议可溯源、可验证。
-3. **质量检测（Quality Inspection）**：Semantic Events、Sparse CFG/DFG、并发图谱事实、八类缺陷查询、Evidence Bundle。
+## 2. What's New in 1.8.0
 
-三条任务线共享同一底层事实（L1 Foundation Graph）、同一分析引擎与同一证据体系。长期规划见 [docs/roadmap.md](docs/roadmap.md) Gold Target V2 节。
+1.8.0 聚焦「图谱事实质量修复」与「增量写路径」，共五项已落地改进：
 
-## Motivation
+| 项 | 内容 |
+|---|---|
+| E3 | C++ 类外成员函数定义（`void Foo::bar(){}`）体内的调用点正确归属成员函数，不再回退为文件级 caller |
+| A1 | 预处理条件编译（`#ifdef` 等）导致的函数定义丢失自动恢复（剥离重解析 fallback，恢复事实坐标与原始源码对齐） |
+| R1 | 变量/字段声明不再产生伪函数符号；声明初始化器中的调用归属声明所在作用域 |
+| W1 | 增量更新内存生命周期优化（旧快照瘦身与早释放，changed 更新峰值内存下降约 29%） |
+| W2 | 增量定向局部存储写入（DELETE/UPSERT）与 Generation 事务提交，附带安全降级杆与可观测字段 |
 
-当前 Code Agent 主要通过文件读取、代码搜索和工具调用理解大型代码仓库。随着代码规模和工程复杂度增加，这种方式容易带来：
+> 注意：W2 局部化的是**写路径**；增量计算路径仍为全量 build_graph（全增量计算引擎未实现，见 Roadmap）。
 
-* 大量重复搜索与文件读取
-* 跨文件、跨模块关系定位成本较高
-* 代码与需求、设计、历史信息相互割裂
-* Agent 上下文快速膨胀
-* 缺陷检测依赖独立工具，证据不可追溯
+## 3. Core Capabilities
 
-ProvenLattice 探索一种新的工程上下文组织方式：
+- **图谱构建与索引**：`index` 冷建（分片、代管理）；`update` 增量维护。
+- **符号与定义**：`symbol` / `definition` 查询；声明/定义分离与重载区分。
+- **调用关系**：`callers` / `callees` / `references` / `raw-references`（有界查询）。
+- **分析能力**：`analyze` / `analysis` / `defect` / `concurrency-profile`（并发图谱 Profile）/ `java-semantic`（JDT 精确语义，opt-in）。
+- **证据与溯源**：`evidence` / `trace-evidence` / `explain-symbol` / `task-context`。
+- **知识层**：`knowledge`（独立知识层，与代码层分治）。
 
-> 将代码仓库的结构、语义和缺陷信息组织成可查询、可追溯的分层证据结构，为 AI Agent 提供任务相关的最小必要上下文和按需深度分析。
-
-## Architecture
+## 4. Architecture
 
 ```text
-L1 Foundation Graph（默认启用，零检测开销）
-│   index/update → Repository/File/Symbol/Call/Reference/Impact/Knowledge
-│   Python + C/C++ + Java 确定性解析，resolved/ambiguous/unresolved 三态引用
-│
-L2 Unified Optional Analysis（按 Capability × Scope 按需物化）
-│   ├─ Agent Analysis：AST/CFG · 调用语义 · 短路
-│   └─ Inspection Analysis：Semantic Events · Sparse CFG/DFG · 并发 Profile
-│                          · 8 类 Typed Defect Query
-│
-L3 Task Services（Agent task-context · Defect query · Concurrency profile）
-│
-L5 Exposure（CLI baseline · MCP passthrough）
-
-L4 Evidence & Trust Governance（横向治理面，贯穿 L2–L5）
-   证据契约 · Candidate ≠ Verified · 三态可达性 · confidence gate · freshness
+扫描(scanner) → 解析(parsing: tree-sitter 前端)
+             → 图构建(graph: 符号/边/引用解析 resolver)
+             → 存储(storage: SQLite, 分片)
+             → 查询(query: 关系/证据/上下文接口)
+             → 增量(incremental: 快返/缓存复用/定向写)
 ```
 
-> Full CFG 和 Sparse CFG 当前为两种独立实现；Canonical Control-Flow Model 属于长期演进目标。
+详见 [docs/architecture.md](docs/architecture.md)。
 
-## Capability × Scope
+## 5. Graph Data Model
 
-按需物化的能力统一以 **Capability × Scope** 控制：请求某个能力时只对指定 scope 物化，上游变化经 `dependency_staleness()` 自动失效下游缓存。
+节点（nodes）：Repository / Directory / File / Namespace / Class / Struct / Function / Method / Type / Symbol。边（edges）：CONTAINS / DEFINES / CALLS / REFS / DEPENDS / boundary 跨分片边。引用（raw_references）：resolved / ambiguous / unresolved 三分 + 候选集。分片（shards）：按目录策略划分。详见 [docs/graph-data-model.md](docs/graph-data-model.md)。
 
-| 能力 | scope 粒度 | 语言 | 来源 |
-|---|---|---|---|
-| AST | file/symbol | Python / C / C++ / Java | L2 Agent |
-| CFG | function | Python / C | L2 Agent |
-| Semantic Events | function | C / C++ | L2 Inspection |
-| Sparse CFG | function | C / C++ / Java | L2 Inspection |
-| Sparse DFG | function | C / C++ / Java | L2 Inspection |
-| Concurrency Profile | repo/scope | C / C++ | v1.7 |
+## 6. Incremental Update
 
-**不同缺陷所需的证据组合**（示例）：
+- **快返**：无变更时零图加载（解析缓存按源哈希复用）。
+- **版本门**：`PARSER_FACTS_VERSION`（当前 6）与 `CALL_KIND_VERSION`（当前 4）双版本聚合比对；不一致自动全量重解析升级缓存，无需人工重建。
+- **写路径**：changed 更新走定向 DELETE/UPSERT（`apply_local_update`）；差异集超过阈值（0.5）或异常时安全降级到全量写入。
+- **正确性**：增量结果与独立全量构建逐表一致（parity 为强制验收）。
 
-| 缺陷 | 依赖的图谱能力 |
-|---|---|
-| double_free / use_after_free | Semantic Events + resource lifetime + `DEREF_RESOLVES_TO` |
-| resource_lifetime | Events + `THREAD_SPAWN`/`THREAD_JOIN` + `is_alive_at_access` |
-| lock_order | per-access `held_locks` + 锁身份关系 |
-| race_condition | `access_kind` + `held_locks` + `competing_access[]` |
-| null_flow | DEREF 事件 + Sparse CFG |
+详见 [docs/incremental-update.md](docs/incremental-update.md)。
 
-## Quick Start
+## 7. Installation
 
 ```bash
-pip install -e .
-
-# 1. 构建基础图谱（L1，默认轻量）
-provenlattice index /path/to/repo --json
-
-# 2. 基础查询
-provenlattice symbol <name> --database /path/to/repo/.provenlattice/codegraph.db --json
-provenlattice callers <symbol> --database /path/to/repo/.provenlattice/codegraph.db --json
-
-# 3. Agent 分析（AST/CFG）
-provenlattice analyze /path/to/repo --scope src --features ast,cfg --json
-provenlattice analysis /path/to/repo --feature cfg --file-path src/foo.c --json
-
-# 4. 任务上下文
-provenlattice task-context <symbol> --database /path/to/repo/.provenlattice/codegraph.db --json
-
-# 5. Code Inspection（按需，触发上游链 + 缺陷查询）
-provenlattice analyze /path/to/repo --scope src --features defect --json
-provenlattice defect /path/to/repo --type race_condition --json
-provenlattice defect /path/to/repo --type lock_order --json
-provenlattice defect /path/to/repo --type all --json
-
-# 6. 并发图谱 Profile（v1.7，按 scope 物化并发语义事实）
-provenlattice concurrency-profile /path/to/repo \
-  --profile concurrency-v1 \
-  --scope src \
-  --json
-
-# 7. MCP（透明桥接，需 MCP 客户端配置后使用；见 Limitations）
-#    mcp__provenlattice__query 为 MCP 协议内工具名，不是 CLI 子命令。
+pip install provenlattice
 ```
+
+要求 Python ≥ 3.11；依赖 tree-sitter（C/C++/Java/Python 语法）。开发安装：`pip install -e .`。
+
+## 8. Quick Start
+
+```bash
+# 1. 构建基础图谱
+provenlattice index /path/to/repo
+
+# 2. 增量更新（代码变更后）
+provenlattice update /path/to/repo
+
+# 3. 符号与定义
+provenlattice symbol "Foo::bar"
+provenlattice definition "Foo::bar"
+
+# 4. 调用关系
+provenlattice callers "Foo::bar"
+provenlattice callees "Foo::bar"
+
+# 5. 缺陷查询
+provenlattice defect /path/to/repo --query race_condition
+
+# 6. 并发图谱 Profile（按 scope 物化并发语义事实）
+provenlattice concurrency-profile /path/to/repo --scope ...
+```
+
+完整命令列表以 `provenlattice --help` 为准（35 个命令）。
+
+## 9. Query Interface
+
+主要接口（`provenlattice.query.GraphQuery`）：`find_symbol`、`get_definition`、`get_callers`、`get_callees`、`get_references`、`get_raw_references`（有界）、`get_call_semantics`、`explain_symbol`、`task_context`、`trace_evidence` 等 26 个方法。详见 [docs/query-api.md](docs/query-api.md)。
+
+## 10. Configuration
+
+- 数据库路径：默认 `<repo>/.provenlattice/codegraph.db`（可显式指定）。
+- 分片策略：目录分片（`ShardStrategy` 参数）。
+- 分析选项：`analyze`/`defect`/`concurrency-profile` 的目标与 scope 参数（以各命令 `--help` 为准）。
+- 版本常量：`PARSER_FACTS_VERSION` / `CALL_KIND_VERSION` 为代码内冻结常量，不提供运行时配置。
+
+详见 [docs/configuration.md](docs/configuration.md)。
+
+## 11. Performance & Reliability
+
+- 快返：无变更 update 三仓复测 251–578ms / 1–2 MiB 峰值（较全量 -81%～-96% 时间、-99% 内存）。
+- changed 更新：定向写后 aria2 实测 2.1s（该数据为单仓单机单次实验，非普遍性能保证）。
+- 内存：changed 更新峰值（tracemalloc 口径）约 -29%。
+- 可靠性：单事务代提交、写路径异常回滚重试、阈值降级、parity 强制验收。
+
+所有数据均注明仓、条件与口径，详见 [docs/performance.md](docs/performance.md)。
+
+## 12. Compatibility & Migration
+
+- 旧索引可读；升级在首次 `update` 时自动完成（缓存版本门）。
+- `PARSER_FACTS_VERSION` 历史：2→3（E3）→4（A1）→5（R1）→6（A1 位置修复）。
+- 回滚：revert 代码 + 版本号回退 + 全量重建；写路径可经降级杆（阈值置 0）恒走全量。
+
+详见 [docs/migration-1.8.0.md](docs/migration-1.8.0.md)。
+
+## 13. Known Limitations
+
+- 文件级调用（全局初始化器 / 宏注册 / Python 模块级）保持 File 归属（语义正确，带诊断标记）。
+- 增量计算路径仍为全量 build_graph；局部化仅限写路径。
+- 预处理恢复采用多分支并集语义（同名分支定义按 duplicate_sites 去重、首现保留）。
+- 候选证据持久化、Delta Query、全增量计算引擎、Lambda 匿名节点均未实现。
+
+## 14. Roadmap
+
+- **冻结**：TI-10 全增量计算引擎（FROZEN）。
+- **暂缓**：TI-07 Delta Query、E1–E7 其余项、Lambda（M3）、宏调用口径（B/C）。
+- **设计态**：OPT-S1 候选证据持久化（DESIGN_ONLY）。
+- 未来版本的能力以 Owner 决策为准；本文件不承诺时间表。
+
+## 历史版本能力说明（v1.6 / v1.7，保留原文）
+
+> 以下章节为历史版本能力说明，自 1.7.0 README 原文一字不改保留。
 
 ## 三语言统一能力基线（v1.6）
 
@@ -272,3 +303,7 @@ CI / Plugin / SDK / REST                                            future candi
 **ProvenLattice**
 
 *A Software Intelligence Graph for Code Generation, Repair, and Quality Inspection*
+
+## 15. License & Contribution
+
+许可证以仓库 LICENSE 文件为准；贡献流程遵循 Issue-Pilot 治理（Issue → 独立实现 → 独立 Review → Owner merge）。
