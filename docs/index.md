@@ -1,0 +1,14 @@
+# ProvenLattice 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [../README.md](../README.md) | 主入口（15 节） |
+| [architecture.md](architecture.md) | 分层架构与 1.8.0 变更面 |
+| [graph-data-model.md](graph-data-model.md) | 数据模型与三态引用 |
+| [incremental-update.md](incremental-update.md) | 增量流程 / Generation / 降级 / 可观测 |
+| [query-api.md](query-api.md) | CLI 与 GraphQuery 接口 |
+| [configuration.md](configuration.md) | 配置面与冻结常量 |
+| [migration-1.8.0.md](migration-1.8.0.md) | 版本门历史与迁移 |
+| [performance.md](performance.md) | 性能数据（含条件口径） |
+| [capability-source-map-1.8.0.md](capability-source-map-1.8.0.md) | 1.8.0 功能↔源码位置 + 已验证/待核实清单 |
+| 既有文档 | capability-matrix.md / defect-query-guide.md 等（1.8.0 前能力文档，保留复用） |
