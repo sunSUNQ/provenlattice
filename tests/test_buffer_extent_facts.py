@@ -1986,7 +1986,7 @@ class BufferExtentFactsTests(unittest.TestCase):
         self.assertEqual(self.fact(golden, "buffer_extent_v1")["constant"], 6)
 
     def test_scfg_version_and_dfg_dependency_freshness(self) -> None:
-        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 16)
+        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 17)
         self.assertEqual(ANALYZER_VERSIONS["sparse_dfg:cpp"], 4)
         self.assertEqual(ANALYZER_VERSIONS["events:cpp"], 3)
         self.materialize("sparse_dfg")
@@ -2139,6 +2139,45 @@ void int_cast(void) {
 }
 """
 
+POINTER_OFFSET_CHAIN_FACTS = r"""
+#include <stdlib.h>
+void self_shift(void) {
+    char *p = malloc(4);
+    p += 4;
+    (void)p;
+}
+void alias_shift(void) {
+    char *p = malloc(4);
+    char *q = p + 1;
+    (void)q;
+}
+void alias_copy(void) {
+    char *p = malloc(4);
+    char *q = p;
+    (void)q;
+}
+void dynamic_shift(int i) {
+    char *p = malloc(4);
+    p += i;
+    (void)p;
+}
+void declared_base(void) {
+    char a[4];
+    char *q = a + 1;
+    (void)q;
+}
+void int_declared_base(void) {
+    int a[4];
+    int *q = a + 1;
+    (void)q;
+}
+void ill_typed_base(void) {
+    int a[4];
+    char *q = a + 1;
+    (void)q;
+}
+"""
+
 
 def _followup_fact(event, key):
     value = (event.get("annotations") or {}).get(key)
@@ -2214,6 +2253,43 @@ class B3FollowupExtentTests(unittest.TestCase):
         cast = facts["int_cast"]
         self.assertEqual(cast["status"], "unknown")
         self.assertIn("pointer arithmetic", cast["limitation"])
+
+    def test_pointer_offset_write_chain_facts(self) -> None:
+        self.materialize({"src/chain_facts.c": POINTER_OFFSET_CHAIN_FACTS})
+        facts = {}
+        for event in self.events("src/chain_facts.c"):
+            fact = _followup_fact(event, "pointer_offset_v1")
+            if fact is not None:
+                facts[event["owner_qualified_name"]] = fact
+        self.assertEqual(
+            set(facts),
+            {"self_shift", "alias_shift", "alias_copy", "dynamic_shift",
+             "declared_base", "int_declared_base", "ill_typed_base"},
+        )
+        shifted = facts["self_shift"]
+        self.assertEqual(shifted["offset"], 4)
+        self.assertEqual(shifted["status"], "constant")
+        self.assertEqual(shifted["unit"], "elements")
+        self.assertEqual(shifted["base_type"], "char")
+        self.assertEqual(shifted["base"], shifted["target"])
+        self.assertNotIn("base_extent", shifted)
+        alias = facts["alias_shift"]
+        self.assertEqual(alias["offset"], 1)
+        self.assertNotEqual(alias["base"], alias["target"])
+        self.assertEqual(alias["base_type"], "char")
+        self.assertEqual(facts["alias_copy"]["offset"], 0)
+        dynamic = facts["dynamic_shift"]
+        self.assertEqual(dynamic["status"], "expression")
+        self.assertIsNone(dynamic["offset"])
+        declared = facts["declared_base"]
+        self.assertEqual(declared["base_extent"]["source"], "declared_array")
+        self.assertEqual(declared["base_extent"]["status"], "constant")
+        self.assertEqual(declared["base_extent"]["constant"], 4)
+        self.assertEqual(declared["base_extent"]["unit"], "elements")
+        integer = facts["int_declared_base"]
+        self.assertEqual(integer["base_type"], "int")
+        self.assertEqual(integer["base_extent"]["constant"], 4)
+        self.assertEqual(facts["ill_typed_base"]["base_type"], "int")
 
 if __name__ == "__main__":
     unittest.main()

@@ -399,6 +399,85 @@ void dynamic_chain(int i) {
 }
 """
 
+POINTER_OFFSET_READ_CHAINS = r"""
+#include <stdlib.h>
+void self_offset(void) {
+    char *p = malloc(4);
+    p += 4;
+    char v = p[0];
+    (void)v;
+}
+void self_offset_valid(void) {
+    char *p = malloc(4);
+    p += 2;
+    char v = p[1];
+    (void)v;
+}
+void self_offset_negative(void) {
+    char *p = malloc(4);
+    p -= 1;
+    char v = p[0];
+    (void)v;
+}
+void alias_offset(void) {
+    char *p = malloc(4);
+    char *q = p + 1;
+    char v = q[3];
+    (void)v;
+}
+void alias_offset_valid(void) {
+    char *p = malloc(4);
+    char *q = p + 1;
+    char v = q[2];
+    (void)v;
+}
+void alias_assignment(void) {
+    char *p = malloc(4);
+    char *q;
+    q = p + 3;
+    char v = q[1];
+    (void)v;
+}
+void declared_alias(void) {
+    char a[4];
+    char *q = a + 1;
+    char v = q[3];
+    (void)v;
+}
+void chain(void) {
+    char *p = malloc(4);
+    p += 2;
+    char *q = p + 1;
+    char v = q[1];
+    (void)v;
+}
+void alias_then_base_shift(void) {
+    char *p = malloc(4);
+    char *q = p + 1;
+    p += 1;
+    char v = q[3];
+    (void)v;
+}
+void dynamic_offset(int i) {
+    char *p = malloc(4);
+    p += i;
+    char v = p[0];
+    (void)v;
+}
+void conditional_offset(int c) {
+    char *p = malloc(4);
+    if (c) { p += 4; }
+    char v = p[0];
+    (void)v;
+}
+void cross_type_offset(void) {
+    char *p = malloc(4);
+    int *q = p;
+    int v = q[0];
+    (void)v;
+}
+"""
+
 DYNAMIC_AMBIGUOUS_SOURCE = r"""
 #include <stdlib.h>
 #include <string.h>
@@ -732,6 +811,57 @@ class OutOfBoundsReadTests(unittest.TestCase):
         self.assertEqual({c["subject"]["name"] for c in candidates}, {"p"})
         self.assertGreaterEqual(
             env["coverage"]["exclusions"].get("dynamic_index", 0), 1)
+
+    def test_constant_pointer_offset_read_chains_are_candidates(self) -> None:
+        self.build(POINTER_OFFSET_READ_CHAINS)
+        env = self.query()
+        candidates = [c for c in env["candidates"]
+                      if c["query"] == "out_of_bounds_read"]
+        self.assertEqual(len(candidates), 7)
+        by_method = {c["subject"]["method"]: c for c in candidates}
+        self.assertEqual(
+            set(by_method),
+            {"self_offset", "self_offset_negative", "alias_offset",
+             "alias_assignment", "declared_alias", "chain",
+             "alias_then_base_shift"},
+        )
+        for method in ("self_offset", "alias_offset", "alias_assignment",
+                       "chain", "alias_then_base_shift"):
+            candidate = by_method[method]
+            self.assertEqual(candidate["defect_key"], "oob_read", method)
+            self.assertEqual(candidate["metadata"]["index"], 4, method)
+            self.assertEqual(candidate["metadata"]["extent"], 4, method)
+            self.assertEqual(candidate["metadata"]["unit"], "bytes", method)
+            self.assertEqual(candidate["metadata"]["facets"], ["M7"])
+            self.assertEqual(candidate["metadata"]["access"], "READ")
+            self.assertTrue(candidate["metadata"]["allocation_point"])
+        negative = by_method["self_offset_negative"]
+        self.assertEqual(negative["metadata"]["index"], -1)
+        self.assertEqual(negative["metadata"]["extent"], 4)
+        declared = by_method["declared_alias"]
+        self.assertEqual(declared["metadata"]["index"], 4)
+        self.assertEqual(declared["metadata"]["extent"], 4)
+        self.assertEqual(declared["metadata"]["unit"], "elements")
+        self.assertEqual(declared["metadata"]["facets"], ["M7"])
+        self.assertEqual(
+            declared["metadata"]["extent_source"], "declared_array")
+        self.assertEqual(declared["metadata"]["allocation_point"], "")
+        self.assertEqual(declared["subject"]["name"], "q")
+        self.assertGreaterEqual(
+            env["coverage"]["exclusions"].get("valid", 0), 2)
+
+    def test_unproven_pointer_offsets_fail_closed_reads(self) -> None:
+        self.build(POINTER_OFFSET_READ_CHAINS)
+        env = self.query()
+        methods = {c["subject"]["method"] for c in env["candidates"]
+                   if c["query"] == "out_of_bounds_read"}
+        for method in ("dynamic_offset", "conditional_offset",
+                       "cross_type_offset"):
+            self.assertNotIn(method, methods)
+        exclusions = env["coverage"]["exclusions"]
+        self.assertGreaterEqual(exclusions.get("reassigned", 0), 1)
+        self.assertGreaterEqual(exclusions.get("unit_mismatch", 0), 1)
+        self.assertGreaterEqual(exclusions.get("valid", 0), 2)
 
     def test_registration_and_category(self) -> None:
         self.assertIn(defect.OUT_OF_BOUNDS_READ, defect.QUERY_NAMES)
