@@ -478,7 +478,7 @@ class ScenarioWalkerByteSpanTests(unittest.TestCase):
         # pointer-offset extents, and 16->17 for #169 local pointer-value
         # constant offset chains. Each advance invalidates the sparse_cfg
         # cache so the new facts are rematerialized.
-        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 17)
+        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 18)
 
     def test_sparse_cfg_version_bump_restalifies_cache(self) -> None:
         # Owner Decision V1 (sparse_cfg:cpp 1->2): the version genuinely

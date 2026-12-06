@@ -1986,7 +1986,7 @@ class BufferExtentFactsTests(unittest.TestCase):
         self.assertEqual(self.fact(golden, "buffer_extent_v1")["constant"], 6)
 
     def test_scfg_version_and_dfg_dependency_freshness(self) -> None:
-        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 17)
+        self.assertEqual(ANALYZER_VERSIONS["sparse_cfg:cpp"], 18)
         self.assertEqual(ANALYZER_VERSIONS["sparse_dfg:cpp"], 4)
         self.assertEqual(ANALYZER_VERSIONS["events:cpp"], 3)
         self.materialize("sparse_dfg")
@@ -2179,6 +2179,22 @@ void ill_typed_base(void) {
 """
 
 
+DYNAMIC_BASE_OFFSET_FACTS = r"""
+#include <stdlib.h>
+void read_dynamic_base(int i) {
+    char *p = malloc(4);
+    char v = *(p + i + 2);
+    (void)v;
+}
+void write_dynamic_base(int i) {
+    char *p = malloc(4);
+    char *q = (p + i) + 1;
+    q[0] = 0;
+    (void)q;
+}
+"""
+
+
 def _followup_fact(event, key):
     value = (event.get("annotations") or {}).get(key)
     return json.loads(value) if isinstance(value, str) else value
@@ -2290,6 +2306,25 @@ class B3FollowupExtentTests(unittest.TestCase):
         self.assertEqual(integer["base_type"], "int")
         self.assertEqual(integer["base_extent"]["constant"], 4)
         self.assertEqual(facts["ill_typed_base"]["base_type"], "int")
+
+    def test_dynamic_base_plus_constant_offset_fails_closed(self) -> None:
+        # Regression for #175: `(p + i) + 2` has a dynamic base offset, so
+        # the constant tail must not be added to `None` during analysis.
+        # The whole chain stays expression/unknown instead of crashing.
+        self.materialize({"src/dynamic_base.c": DYNAMIC_BASE_OFFSET_FACTS})
+        facts = {}
+        for event in self.events("src/dynamic_base.c"):
+            for key in ("memory_access_v1", "pointer_offset_v1"):
+                fact = _followup_fact(event, key)
+                if fact is not None:
+                    facts[(event["owner_qualified_name"], key)] = fact
+        read = facts[("read_dynamic_base", "memory_access_v1")]
+        self.assertEqual(read["kind"], "pointer_offset")
+        self.assertIsNone(read["constant"])
+        self.assertIn(read["status"], ("expression", "unknown"))
+        write = facts[("write_dynamic_base", "pointer_offset_v1")]
+        self.assertIsNone(write["offset"])
+        self.assertIn(write["status"], ("expression", "unknown"))
 
 if __name__ == "__main__":
     unittest.main()

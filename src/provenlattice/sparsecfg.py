@@ -5202,7 +5202,10 @@ def _constant_pointer_offset(
         if base_text != "0":
             text = f"{base_text} {operator} {text}" if operator == "+" else f"{base_text} {text}"
         if value is not None:
-            value += base_value
+            # A dynamic base offset (`(p + n) + 1`) has no proven constant
+            # base; the whole chain stays unknown instead of raising
+            # `int += None` during analysis.
+            value = None if base_value is None else value + base_value
         if value is not None and not (
             -2_147_483_648 <= value <= 2_147_483_647
         ):
@@ -5213,7 +5216,11 @@ def _constant_pointer_offset(
             return None
         base, base_value, base_text = right_base
         text = _fact_expression_text(source, left)
-        value = None if left_value is None else left_value + base_value
+        value = (
+            None
+            if left_value is None or base_value is None
+            else left_value + base_value
+        )
         if value is not None and not (
             -2_147_483_648 <= value <= 2_147_483_647
         ):
