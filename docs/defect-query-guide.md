@@ -243,9 +243,14 @@ M9 的 `control_position_v1` 事实，报告缓冲区**内容**在写入前被�
 | 状态 | 含义 | 处理 |
 |---|---|---|
 | `available` | 查询成功,返回候选(可能为 0) | 正常消费 |
+| `partial` | 仅 `files_not_covered` 的 stale，且显式使用 `--allow-partial`；返回已覆盖文件的候选 | 查看 `coverage.partial_stale`；未覆盖文件不得当作“无缺陷” |
 | `stale` | 上游分析过期(源码变更或依赖版本变化) | 重新运行 `analyze --features defect` |
 | `not_built` | 上游分析未物化 | 运行 `analyze --features defect` |
 | `failed` | 查询错误(未知类型、基础图缺失等) | 检查 `error.code` 和 `error.detail` |
+
+> `--allow-partial` 是显式 opt-in：只有当 stale 原因全部是 `files_not_covered` 时才返回
+> 已覆盖文件的候选，并在 `coverage.partial_stale` 列出未覆盖文件；源码变更、
+> 依赖过期、上游缺失等仍 fail-closed。默认不加该参数时行为不变。
 
 ## 6. 已知误报和限制
 
@@ -269,7 +274,7 @@ M9 的 `control_position_v1` 事实，报告缓冲区**内容**在写入前被�
 | 问题 | 原因 | 解决 |
 |---|---|---|
 | `stale` + `upstream_analysis_stale` | 源码变更后未重新分析 | 运行 `analyze --features defect` |
-| `stale` + `files_not_covered` | 新文件未物化上游 | 同上 |
+| `stale` + `files_not_covered` | 新文件未物化上游（如 sparse_dfg payload 超限） | 先重新运行 `analyze --features defect`；若确认只是未覆盖文件，可显式使用 `--allow-partial` 并检查 `coverage.partial_stale` |
 | `stale` + `dependency_changed` | 上游 analyzer 版本升级 | 同上(自动重建) |
 | `not_built` | 从未运行过 `analyze --features defect` | 同上 |
 | `failed` + `base_graph_required` | 未运行 `index` | 运行 `provenlattice index` |

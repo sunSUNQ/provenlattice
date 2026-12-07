@@ -435,6 +435,7 @@ def query_defect_candidates(
     database: str | Path | None = None,
     confidence_gate: float | None = defect.DEFAULT_CONFIDENCE_THRESHOLD,
     suppress_below: bool = True,
+    allow_partial: bool = False,
 ) -> dict:
     """Run the ported defect queries over the cached derived graph.
 
@@ -457,6 +458,15 @@ def query_defect_candidates(
     post-filter over the already top-K'd output of ``defect.run`` -- pass
     ``confidence_gate=None`` (or ``suppress_below=False``) to see the
     unfiltered set.
+
+    ``allow_partial`` is an explicit opt-in for repositories where one or
+    more files could not be covered by an upstream analyzer (currently the
+    ``files_not_covered`` reason, e.g. a ``sparse_dfg`` payload above the
+    size cap). The default stays fail-closed: no candidate is produced over a
+    partial graph. With the opt-in, candidates from covered files are
+    returned with ``status="partial"`` and the uncovered files under
+    ``coverage.partial_stale``; stale hashes, stale dependencies and missing
+    features still fail closed.
     """
     if category and defect_type not in ("all", ""):
         raise AnalysisRequestError(
@@ -467,6 +477,7 @@ def query_defect_candidates(
     root = Path(repo).resolve()
     database = Path(database).resolve() if database else root / ".provenlattice" / "codegraph.db"
     started_payload: dict = {}
+    partial_stale: list[dict] = []
     with SQLiteStorage(database) as storage:
         repository = storage.repository()
         if not repository:
@@ -486,13 +497,22 @@ def query_defect_candidates(
                 "candidates": [],
             }
         if upstream["stale"]:
-            return {
-                "query": defect_type,
-                "status": "stale",
-                "reason": "upstream_analysis_stale",
-                "stale": upstream["stale"][:20],
-                "candidates": [],
-            }
+            blocking = [
+                entry for entry in upstream["stale"]
+                if entry.get("reason") != "files_not_covered"
+            ]
+            partial_stale = [
+                entry for entry in upstream["stale"]
+                if entry.get("reason") == "files_not_covered"
+            ]
+            if blocking or not allow_partial:
+                return {
+                    "query": defect_type,
+                    "status": "stale",
+                    "reason": "upstream_analysis_stale",
+                    "stale": upstream["stale"][:20],
+                    "candidates": [],
+                }
 
         events: list[dict] = []
         control_edges: list[dict] = []
@@ -752,11 +772,13 @@ def query_defect_candidates(
         evidence_pairs.append((candidate_dict, bundle.to_dict()))
 
     patterns = {p.key: p for p in load_defect_patterns()}
+    if partial_stale:
+        coverage = {**coverage, "partial_stale": partial_stale[:20]}
     return {
         "query": query,
         "defect_type": defect_type,
         "category": category,
-        "status": "available",
+        "status": "partial" if partial_stale else "available",
         "candidates": [pair[0] for pair in evidence_pairs],
         "evidence_bundles": [pair[1] for pair in evidence_pairs],
         "mechanism_facts": mechanism_facts,
