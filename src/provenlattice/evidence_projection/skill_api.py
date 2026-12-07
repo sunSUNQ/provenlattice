@@ -149,11 +149,7 @@ _FACT_SLICE_REGISTRY_MAX = 256
 _FACT_SLICE_ORIGINS: dict[str, dict[str, Any]] = {}
 _FACT_SLICE_LOCK = _threading.RLock()
 _FACT_SLICE_DIGEST_PREFIX = b"provenlattice/fact-slice-content/v1\x00"
-_FACT_SLICE_CONTENT_KEYS = (
-    "slice_id", "run", "selector", "facts", "relations", "locations",
-    "provenance", "coverage", "limitations", "truncation",
-    "candidate_coverage",
-)
+_FACT_SLICE_TOP_LEVEL_EXCLUDED = frozenset({"slice_token"})
 _FACT_SLICE_TIMING_KEYS = frozenset({"build_ms", "serialization_ms"})
 
 
@@ -647,22 +643,20 @@ def _fact_slice_canonical_json(value: Any, path: str = "$") -> str:
 def _fact_slice_content_payload(slice_value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(slice_value, Mapping):
         raise _FactSliceDigestError("digest_unsupported_type", "$")
+    # Every top-level field participates except the capability token. This is a
+    # superset of the frozen semantic field list, so future/extra fields cannot
+    # travel unauthenticated through reuse.
     payload = {
-        key: slice_value[key]
-        for key in _FACT_SLICE_CONTENT_KEYS
-        if key in slice_value
+        key: value for key, value in slice_value.items()
+        if key not in _FACT_SLICE_TOP_LEVEL_EXCLUDED
     }
-    if "budget_usage" in slice_value:
-        budget = slice_value["budget_usage"]
+    if "budget_usage" in payload:
+        budget = payload["budget_usage"]
         if isinstance(budget, Mapping):
             payload["budget_usage"] = {
                 key: value for key, value in budget.items()
                 if key not in _FACT_SLICE_TIMING_KEYS
             }
-        else:
-            payload["budget_usage"] = budget
-    if "_internal" in slice_value:
-        payload["_internal"] = slice_value["_internal"]
     return payload
 
 
@@ -675,13 +669,18 @@ def _fact_slice_content_digest(slice_value: Mapping[str, Any]) -> str:
 
 def _fact_slice_canonical_path(value: Any) -> str:
     if value is None:
-        raise _FactSliceAPIError("invalid_request", "path_required")
+        raise _FactSliceAPIError("path_required")
     try:
-        text = _os.path.abspath(_os.path.expanduser(_os.fspath(value)))
+        raw = _os.fspath(value)
+        if not isinstance(raw, str):
+            raise _FactSliceAPIError("path_must_be_str")
+        text = _os.path.abspath(_os.path.expanduser(raw))
         text = _os.path.realpath(text)
         text = _os.path.normpath(text)
+    except _FactSliceAPIError:
+        raise
     except (TypeError, ValueError, OSError) as exc:
-        raise _FactSliceAPIError("invalid_request", f"invalid_path: {exc}") from exc
+        raise _FactSliceAPIError("invalid_path", str(exc)) from exc
     if _os.name == "nt":
         text = _os.path.normcase(text)
     return text
@@ -742,11 +741,11 @@ def _fact_slice_budget(value: Any) -> Any:
     if isinstance(value, FactSliceBudget):
         return value
     if not isinstance(value, Mapping):
-        raise _FactSliceAPIError("invalid_request", "invalid_budget")
+        raise _FactSliceAPIError("invalid_budget", "budget must be a mapping")
     unknown = set(value) - set(FACT_SLICE_BUDGET_FIELDS)
     if unknown:
         raise _FactSliceAPIError(
-            "invalid_request", f"invalid_budget: unknown fields {sorted(map(str, unknown))}")
+            "invalid_budget", f"unknown fields {sorted(map(str, unknown))}")
     try:
         return FactSliceBudget(**{
             field: value[field]
@@ -754,7 +753,7 @@ def _fact_slice_budget(value: Any) -> Any:
             if field in value
         })
     except (TypeError, ValueError) as exc:
-        raise _FactSliceAPIError("invalid_request", f"invalid_budget: {exc}") from exc
+        raise _FactSliceAPIError("invalid_budget", str(exc)) from exc
 
 
 def _fact_slice_envelope(
@@ -775,7 +774,7 @@ def _fact_slice_envelope(
         "ir_version": ir_version,
         "ir": ir_value,
         "error": error,
-        "reason": reason,
+        "reason": reason if reason is not None else error,
     }
 
 
@@ -832,9 +831,20 @@ def _fact_slice_with_ir(
             "failed", slice_value=slice_value, slice_token=slice_token,
             ir_version=ir_version, error="failed",
             reason="slice coverage status is failed")
+    if status not in ("ok", "partial", "empty"):
+        error = "ir_not_supported" if status == "unsupported_only" else status
+        return _fact_slice_envelope(
+            status, slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error=error,
+            reason=f"slice coverage status is {status}")
     ir_value, error, reason = _fact_slice_map_ir(slice_value, ir_version, run_context)
     if error is not None:
-        mapped_status = "unsupported_only" if error == "ir_not_supported" else "failed"
+        mapped_status = {
+            "ir_not_supported": "unsupported_only",
+            "unsupported": "unsupported_only",
+            "stale": "stale",
+            "timeout": "timeout",
+        }.get(error, "failed")
         return _fact_slice_envelope(
             mapped_status, slice_value=slice_value, slice_token=slice_token,
             ir_version=ir_version, error=error, reason=reason)
@@ -867,6 +877,10 @@ def _resolve_built_fact_slice(
 ) -> dict[str, Any]:
     from ..fact_slice import FactSliceError, FactSliceRequest, build_fact_slice
 
+    try:
+        _fact_slice_paths(case_workdir, database)
+    except _FactSliceAPIError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
     try:
         budget_value = _fact_slice_budget(budget)
     except _FactSliceAPIError as exc:

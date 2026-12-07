@@ -16,7 +16,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -28,7 +28,12 @@ from provenlattice.evidence_projection.skill_api import (
     resolve_evidence,
     resolve_fact_slice,
 )
-from provenlattice.fact_slice import FactSliceError
+from provenlattice.fact_slice import (
+    FACT_KINDS,
+    SELECTOR_KINDS,
+    FactSliceBudget,
+    FactSliceError,
+)
 from provenlattice.graph import full_index
 
 
@@ -94,7 +99,10 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def fake_slice(self, internal: dict, selector: dict | None = None) -> dict:
+    def fake_slice(
+        self, internal: dict, selector: dict | None = None, *,
+        coverage_status: str = "ok",
+    ) -> dict:
         repo_id, generation = self.identity()
         return {
             "slice_id": "fs:fake",
@@ -113,7 +121,7 @@ class SkillAPIFactSliceTests(unittest.TestCase):
             "relations": [],
             "locations": [],
             "provenance": [],
-            "coverage": {"status": "ok"},
+            "coverage": {"status": coverage_status},
             "limitations": [],
             "truncation": {"truncated": False, "critical_path_truncated": False},
             "budget_usage": {"facts": 0, "build_ms": 0.0, "serialization_ms": 0.0},
@@ -144,6 +152,20 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         self.assertEqual(file_slice["status"], "ok")
         self.assertTrue(file_slice["slice"]["facts"])
         self.assertTrue(file_slice["slice_token"])
+
+    def test_f01_default_database_path_is_derived_from_case(self) -> None:
+        default_repo = Path(self.temp.name) / "default-repo"
+        write(default_repo / "pkg" / "a.py", SOURCE)
+        default_database = default_repo / ".provenlattice" / "codegraph.db"
+        full_index(default_repo, default_database)
+        built = resolve_fact_slice(
+            default_repo, None,
+            selector={"kind": "symbol", "symbol": "foo"})
+        self.assertEqual(built["status"], "ok")
+        reused = resolve_fact_slice(
+            default_repo, None,
+            slice=built["slice"], slice_token=built["slice_token"])
+        self.assertEqual(reused["status"], "ok")
 
     def test_f02_ir_v1_explicit_conversion(self) -> None:
         fixture = (ROOT / "src" / "provenlattice" / "evidence_projection"
@@ -210,12 +232,24 @@ class SkillAPIFactSliceTests(unittest.TestCase):
                 side_effect=AssertionError("builder must not run")) as builder, \
                 mock.patch(
                     "provenlattice.fact_slice.query_defect_candidates",
-                    side_effect=AssertionError("fact query must not run")) as query:
+                    side_effect=AssertionError("defect query must not run")) as query, \
+                mock.patch(
+                    "provenlattice.fact_slice.query_analysis",
+                    side_effect=AssertionError("analysis query must not run")) as analysis, \
+                mock.patch(
+                    "provenlattice.fact_slice.GraphQuery",
+                    side_effect=AssertionError("graph query must not run")) as graph, \
+                mock.patch(
+                    "provenlattice.fact_slice.ir_v2_source.assemble_ir_v2_input",
+                    side_effect=AssertionError("IR V2 source must not run")) as v2_source:
             reused = resolve_fact_slice(
                 self.root, self.database,
                 slice=built["slice"], slice_token=built["slice_token"])
         self.assertFalse(builder.called)
         self.assertFalse(query.called)
+        self.assertFalse(analysis.called)
+        self.assertFalse(graph.called)
+        self.assertFalse(v2_source.called)
         self.assertEqual(reused["status"], built["slice"]["coverage"]["status"])
         self.assertEqual(reused["slice"], built["slice"])
         self.assertEqual(reused["slice_token"], built["slice_token"])
@@ -295,6 +329,12 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         def mutate_internal(value):
             value["_internal"]["tampered"] = True
 
+        def mutate_budget_usage(value):
+            value["budget_usage"]["facts"] = 999
+
+        def mutate_unknown_top_level(value):
+            value["diagnostics"] = {"tampered": True}
+
         mutations = {
             "facts": mutate_facts,
             "relations": mutate_relations,
@@ -307,6 +347,8 @@ class SkillAPIFactSliceTests(unittest.TestCase):
             "run": mutate_run,
             "selector": mutate_selector,
             "_internal": mutate_internal,
+            "budget_usage": mutate_budget_usage,
+            "unknown_top_level": mutate_unknown_top_level,
         }
         for name, mutate in mutations.items():
             with self.subTest(field=name):
@@ -483,6 +525,15 @@ class SkillAPIFactSliceTests(unittest.TestCase):
                         case_value, database_value,
                         slice=built["slice"], slice_token=built["slice_token"])
                     self.assertEqual(result["status"], "ok")
+        for result in (
+            resolve_fact_slice(
+                b"repo", self.database,
+                slice=built["slice"], slice_token=built["slice_token"]),
+            resolve_fact_slice(
+                b"repo", self.database,
+                selector={"kind": "symbol", "symbol": "foo"}),
+        ):
+            self.assert_envelope(result, "invalid_request", "path_must_be_str")
 
     def test_f18_concurrent_build_and_reuse_do_not_cross_talk(self) -> None:
         def worker(index: int):
@@ -513,6 +564,15 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         self.assertEqual(result["reason"], "generation_changed")
         self.assertIsNotNone(result["slice"])
         self.assertIsNone(result["ir"])
+        repo_id, generation = self.identity()
+        with mock.patch.object(
+                skill_api, "_fact_slice_repo_state",
+                return_value=(repo_id, generation + 1)):
+            built = self.build()
+        self.assertEqual(built["status"], "stale")
+        self.assertEqual(built["error"], "generation_changed")
+        self.assertIsNotNone(built["slice"])
+        self.assertIsNone(built["ir"])
 
     def test_f20_generation_change_during_ir_conversion_is_stale(self) -> None:
         built = self.build()
@@ -587,6 +647,41 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         self.assertIsNotNone(built_with_ir["slice"])
         self.assertIsNone(built_with_ir["ir"])
 
+    def test_f22_unsupported_coverage_with_valid_ir_withholds_ir(self) -> None:
+        fixture = (ROOT / "src" / "provenlattice" / "evidence_projection"
+                   / "fixtures" / "race_factbundle_v2_1.json")
+        bundle = json.loads(fixture.read_text(encoding="utf-8"))
+        slice_value = self.fake_slice(
+            {"factbundle": bundle}, coverage_status="unsupported_only")
+        with mock.patch(
+                "provenlattice.fact_slice.build_fact_slice",
+                return_value=slice_value):
+            result = resolve_fact_slice(
+                self.root, self.database,
+                selector={"kind": "defect_candidate", "candidate_ids": ["C1"],
+                          "defect_type": "race_condition"},
+                ir_version="1")
+        self.assertEqual(result["status"], "unsupported_only")
+        self.assertEqual(result["error"], "ir_not_supported")
+        self.assertIsNotNone(result["slice"])
+        self.assertIsNone(result["ir"])
+
+    def test_f22_ir_transformer_status_codes_are_preserved(self) -> None:
+        built = self.build()
+        for code, status in (("stale", "stale"), ("timeout", "timeout"),
+                             ("unsupported", "unsupported_only")):
+            with self.subTest(code=code), mock.patch(
+                    "provenlattice.fact_slice.slice_to_ir_v1",
+                    side_effect=FactSliceError(code, code)):
+                result = resolve_fact_slice(
+                    self.root, self.database,
+                    slice=built["slice"], slice_token=built["slice_token"],
+                    ir_version="1")
+            self.assertEqual(result["status"], status)
+            self.assertEqual(result["error"], code)
+            self.assertIsNotNone(result["slice"])
+            self.assertIsNone(result["ir"])
+
     def test_f23_conversion_and_validation_failures_keep_slice(self) -> None:
         built = self.build()
         with mock.patch(
@@ -634,6 +729,11 @@ class SkillAPIFactSliceTests(unittest.TestCase):
             "max_facts": 20, "max_relations": 12, "max_locations": 20,
             "max_payload_bytes": 16384, "max_candidates": 50, "max_files": 20,
         })
+        self.assertEqual(
+            fact_slice["budget_defaults"], asdict(FactSliceBudget()))
+        self.assertEqual(
+            set(fact_slice["selectors"]), set(SELECTOR_KINDS))
+        self.assertEqual(set(fact_slice["kinds"]), set(FACT_KINDS))
         self.assertTrue(fact_slice["reuse"]["requires_slice_token"])
         self.assertEqual(
             fact_slice["reuse"]["validates"],
@@ -744,11 +844,28 @@ class SkillAPIFactSliceTests(unittest.TestCase):
                 self.root, self.database, slice=built["slice"],
                 slice_token=built["slice_token"], ir_version="1"),
             "unsupported_only", "ir_not_supported", True))
+        origin_tampered = copy.deepcopy(built["slice"])
+        origin_tampered["slice_id"] = "fs:other"
+        cases.append((
+            resolve_fact_slice(
+                self.root, self.database, slice=origin_tampered,
+                slice_token=built["slice_token"]),
+            "invalid_request", "slice_origin_mismatch", False))
         for result, status, error, keeps_slice in cases:
             with self.subTest(error=error):
                 self.assert_envelope(
                     result, status, error, keeps_slice=keeps_slice)
                 self.assertTrue(result["reason"])
+        with mock.patch(
+                "provenlattice.fact_slice.build_fact_slice",
+                side_effect=FactSliceError("invalid_selector", "")):
+            empty_detail = resolve_fact_slice(
+                self.root, self.database,
+                selector={"kind": "symbol", "symbol": "foo"})
+        self.assertEqual(empty_detail["status"], "invalid_request")
+        self.assertEqual(empty_detail["error"], "invalid_selector")
+        self.assertEqual(empty_detail["reason"], "invalid_selector")
+        self.assertIsNone(empty_detail["slice"])
         stale = self.build()
         self.bump_generation()
         stale_result = resolve_fact_slice(

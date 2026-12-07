@@ -149,9 +149,12 @@ sha256 -> "sha256:" + hex(
 )
 ```
 
-The payload includes the semantic slice fields: `slice_id`, `run`, `selector`,
-`facts`, `relations`, `locations`, `provenance`, `coverage`, `limitations`,
-`truncation`, `candidate_coverage`, `budget_usage` and `_internal`.
+The payload includes **every top-level slice field** except `slice_token`. The
+frozen semantic fields (`slice_id`, `run`, `selector`, `facts`, `relations`,
+`locations`, `provenance`, `coverage`, `limitations`, `truncation`,
+`candidate_coverage`, `budget_usage`, `_internal`) are the required minimum;
+unknown or future top-level fields also participate, so they cannot travel
+unauthenticated through reuse.
 
 Excluded from the digest:
 
@@ -163,7 +166,10 @@ Canonicalization rules:
 
 - `None` is `null`; `bool` is checked before `int` (`true` is not `1`);
 - integers use decimal text; floats must be finite, use `.17g`, and `-0.0`
-  normalizes to `0`; `NaN`/`Infinity` are rejected;
+  normalizes to `0`; `NaN`/`Infinity` are rejected. Per the frozen DEV-09
+  `.17g` rule, integral floats and integers with the same numeric value
+  serialize to the same text (for example `1` and `1.0`); `bool` is still
+  strictly distinct from `int`;
 - strings are normalized to NFC and encoded as UTF-8; unpaired surrogates are
   rejected;
 - dict keys are normalized to NFC, must be unique after normalization, and are
@@ -207,7 +213,9 @@ the next reuse as `stale`.
 | Slice content changed | `invalid_request` | `slice_content_mismatch` | `None` | `None` |
 | Case/database/repository mismatch | `invalid_request` | `case_mismatch` / `database_mismatch` / `repo_mismatch` | `None` | `None` |
 | Parameter conflict | `invalid_request` | `slice_parameter_conflict` | `None` | `None` |
-| Unsupported Python value in digest | `invalid_request` | `digest_unsupported_type` | `None` | `None` |
+| Slice id/origin mismatch | `invalid_request` | `slice_origin_mismatch` | `None` | `None` |
+| Unsupported Python value in digest | `invalid_request` | `digest_unsupported_type` / `digest_duplicate_key` / `digest_non_finite_number` / `digest_invalid_string` | `None` | `None` |
+| Invalid path/budget/version/kind | `invalid_request` | `path_must_be_str` / `invalid_path` / `invalid_budget` / `unknown_slice_version` / `unknown_ir_version` / `invalid_kind` | `None` | `None` |
 | Generation changed | `stale` | `generation_changed` | preserved | `None` |
 | Generation unreadable | `not_built` / `failed` | `repo_id_unavailable` / `generation_unavailable` | preserved | `None` |
 | IR unsupported | `unsupported_only` | `ir_not_supported` | preserved | `None` |
