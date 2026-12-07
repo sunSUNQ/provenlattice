@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      tmp_on_d:
+        description: 'O2 adopted: keep TEMP/TMP on D: (default true); false disables for rollback'
+        required: false
+        default: 'true'
 
 permissions:
   contents: read
@@ -17,7 +22,9 @@ concurrency:
 jobs:
   test-windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    # P0 stop-loss (issue-pilot #174, revised GATE-0 contract): 45 min
+    # headroom for the serial unittest suite.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +37,34 @@ jobs:
         run: |
           pip install -e .
           pip install tree-sitter==0.26.0 tree-sitter-c==0.24.2 tree-sitter-cpp==0.23.4 tree-sitter-python==0.25.0 tree-sitter-java==0.23.5
+
+      - name: "O2: relocate TEMP/TMP/TMPDIR to D: (adopted, A/B +11x; dispatch false disables)"
+        if: github.event_name != 'workflow_dispatch' || inputs.tmp_on_d == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path D:\a\_ci_tmp | Out-Null
+          "TMP=D:\a\_ci_tmp" >> $env:GITHUB_ENV
+          "TEMP=D:\a\_ci_tmp" >> $env:GITHUB_ENV
+          "TMPDIR=D:\a\_ci_tmp" >> $env:GITHUB_ENV
+
+      - name: "Verify O2 temp relocation (fail-closed)"
+        if: github.event_name != 'workflow_dispatch' || inputs.tmp_on_d == 'true'
+        shell: python
+        run: |
+          import os, pathlib, tempfile
+          expected = pathlib.Path(r"D:\a\_ci_tmp")
+          actual = pathlib.Path(tempfile.gettempdir())
+          print("TMPDIR=", os.environ.get("TMPDIR"))
+          print("TEMP=", os.environ.get("TEMP"))
+          print("TMP=", os.environ.get("TMP"))
+          print("tempfile.gettempdir()=", actual)
+          assert expected.is_dir(), f"O2 temp dir missing: {expected}"
+          assert actual.resolve() == expected.resolve(), f"O2 relocation not effective: {actual} != {expected}"
+          probe = expected / "o2_probe.txt"
+          probe.write_text("ok", encoding="utf-8")
+          assert probe.read_text(encoding="utf-8") == "ok"
+          probe.unlink()
+          print("O2 temp relocation effective and writable")
 
       - name: Verify version
         run: |
@@ -84,11 +119,6 @@ jobs:
           provenlattice --help
           provenlattice defect --help
           provenlattice java-semantic --help
-
-      - name: CLI help smoke
-        run: |
-          provenlattice --help
-          provenlattice defect --help
 
       - name: Run full test suite
         env:
@@ -211,11 +241,6 @@ jobs:
           provenlattice --help
           provenlattice defect --help
           provenlattice java-semantic --help
-
-      - name: CLI help smoke
-        run: |
-          provenlattice --help
-          provenlattice defect --help
 
       - name: Run full test suite
         env:
