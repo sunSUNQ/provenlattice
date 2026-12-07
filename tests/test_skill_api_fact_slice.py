@@ -323,6 +323,14 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         payload = json.loads(json.dumps(built["slice"]))
         digests = [skill_api._fact_slice_content_digest(payload) for _ in range(3)]
         self.assertEqual(len(set(digests)), 1)
+        timing_variant = copy.deepcopy(payload)
+        timing_variant["budget_usage"]["build_ms"] = 123.456
+        timing_variant["budget_usage"]["serialization_ms"] = 789.0
+        self.assertEqual(
+            skill_api._fact_slice_content_digest(timing_variant), digests[0])
+        timing_variant["budget_usage"]["facts"] = 999
+        self.assertNotEqual(
+            skill_api._fact_slice_content_digest(timing_variant), digests[0])
         script = (
             "import json,sys;"
             "from provenlattice.evidence_projection.skill_api "

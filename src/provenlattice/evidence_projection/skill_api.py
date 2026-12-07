@@ -899,9 +899,7 @@ def _resolve_built_fact_slice(
     try:
         content_digest = _fact_slice_content_digest(slice_value)
     except _FactSliceDigestError as exc:
-        return _fact_slice_envelope(
-            "invalid_request", slice_value=slice_value, error=exc.code,
-            reason=exc.detail or None)
+        return _fact_slice_invalid(exc.code, exc.detail)
     except Exception as exc:  # noqa: BLE001
         return _fact_slice_envelope(
             "failed", slice_value=slice_value, error="digest_computation_failed",
@@ -910,9 +908,7 @@ def _resolve_built_fact_slice(
     try:
         case_path, database_path = _fact_slice_paths(case_workdir, database)
     except _FactSliceAPIError as exc:
-        return _fact_slice_envelope(
-            "invalid_request", slice_value=slice_value, error=exc.code,
-            reason=exc.detail or None)
+        return _fact_slice_invalid(exc.code, exc.detail)
     repo_id, generation = _fact_slice_repo_state(database_path)
     if repo_id is None or generation is None:
         return _fact_slice_envelope(
