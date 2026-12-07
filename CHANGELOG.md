@@ -5,6 +5,12 @@
 
 ## ProvenLattice 1.8.0 — 图谱质量修复与增量写路径（建议发布日期：待定）
 
+### B3：pointer-offset 动态 base 崩溃修复（issue-pilot#175）
+
+- `sparsecfg.py`：`_constant_pointer_offset` 在动态 base（如 `p + n`）与常量 offset 组合时对 `base_value` 空值 fail-closed，不再抛 `TypeError: int += None`；纯常量链行为不变。
+- `analysis.py`：`sparse_cfg:cpp` 17→18，旧分析缓存自动失效并重算。
+- 用户可感知：`analyze --features defect` 在包含 `(p + n) + 1` 等动态指针链的真实仓库（如 zlib）不再崩溃；无法证明完整常量链时返回 unknown/limitation，不发布确定常量。
+
 ### — A1 位置修复：恢复事实坐标与原始源码对齐（issue-pilot#171）
 
 - `parsing/cpp.py`：M2 fallback 的预处理剥离改为**字节保留置空**（指令行与续行内容替换为等长空格，保留 CRLF/UTF-8 字节坐标与换行结构）——恢复符号与调用点引用现在携带原始源码的行号与字节区间。
