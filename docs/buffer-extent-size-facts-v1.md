@@ -429,6 +429,48 @@ offsets, and two-object bases remain `status="unknown"` with `complex pointer
 arithmetic` or `commuted pointer arithmetic` as their limitation. Plain `*p`
 has no offset annotation.
 
+### 5.2.1 Local pointer-offset chains (`pointer_offset_v1`)
+
+A same-function write to a resolved local pointer may additionally publish
+`pointer_offset_v1` on its WRITE event. This is a pointer-*value* fact, not an
+access fact: it lets B2/B3 follow `p += k`, `p -= k`, `q = p + k`, `q = p - k`,
+and the zero-offset `q = p` to the base object.
+
+```json
+{
+  "target": "local:src/a.c:f:q:44",
+  "base": "local:src/a.c:f:p:31",
+  "offset": 1,
+  "unit": "elements",
+  "status": "constant",
+  "limitation": "",
+  "base_type": "char",
+  "base_extent": {
+    "source": "declared_array", "unit": "elements", "status": "constant",
+    "constant": 4, "expression": "4", "limitation": ""
+  }
+}
+```
+
+`target`/`base` are the scoped declaration tokens used by `local_access_v1`.
+`offset` is signed and constant only when the RHS folds under the §3 rules; a
+dynamic offset keeps `status="expression"` with a null value. `base_type` gates
+the query join: the access element type must equal it, so a type-changing chain
+cannot mix units. `base_extent` is present only when the base is a declared
+array; that base is terminal for the chain and carries the declaration's
+extent (including its explicit unknown status for VLA/multidimensional shapes).
+
+The query follows only a proven chain: each link must be constant, same
+element type, and on a straight-line position whose coverage has no
+`goto`/`macro`/loop/conditional/short-circuit/lambda/exception/partial-parse
+reason. A conditional arm, dynamic or unresolved base, cycle, cross-type link,
+or a chain longer than the depth cap publishes no effective offset, so the
+frozen `reassigned` / `no_join` / `dynamic_index` behavior remains. The effective
+index is the access's own constant plus the chain's total offset; the base
+allocation / declared extent then reuses the existing B2/B3 rules. A proven
+offset write is not treated as a rebinding (it does not kill the base
+allocation's path). No schema, relation, or Evidence structure is added.
+
 ### 5.3 Memory-API length
 
 Direct unqualified `memcpy`, `memmove`, and `memset` CALL nodes, plus their exact
@@ -499,8 +541,9 @@ The metadata structure change advances:
   #134 local declaration/access fact gaps, **11 -> 12** for #141 signed
   negative-literal boundary corrections, **12 -> 13** for #139 unevaluated
   operand access facts, **13 -> 14** for #138 scoped RELEASE identity,
-  **14 -> 15** for #160 memory-API source read facts, and **15 -> 16** for
-  #159 C++ `new[]` constant extents / nested constant pointer offsets;
+  **14 -> 15** for #160 memory-API source read facts, **15 -> 16** for
+  #159 C++ `new[]` constant extents / nested constant pointer offsets, and
+  **16 -> 17** for #169 local pointer-value constant offset chains;
 - `sparse_dfg:cpp`: **3 -> 4** (`cpp-sparse_dfg-v4`), unchanged by #94.
 
 `events:cpp` remained version 2 at the time of the original change because the
@@ -508,11 +551,13 @@ event vocabulary/identity producer was unchanged; it was later advanced to 3 by
 issue-pilot #90 (member-level lock designations), and remains 3 after #94. SCFG
 freshness rejects the old analyzer version/source hash. SDFG also records the
 SCFG dependency contract, so `dependency_staleness` rejects a cache built under
-`cpp-sparse_cfg-v15` even if its own source hash is unchanged.
+`cpp-sparse_cfg-v16` even if its own source hash is unchanged.
 
-No defect query or defect category consumes these annotations in V1. In
-particular, an extent of 4 plus an index of 4 is only a pair of facts; it does not
-create a candidate. The targeted Golden suite covers constants, dynamic values,
+B2/B3 consume `buffer_extent_v1`, `memory_access_v1`, and (since #169)
+`pointer_offset_v1` as candidate-grade facts. An extent of 4 plus an index of 4
+is only a pair of facts; the query's join, reachability, rebinding and coverage
+rules must prove the allocation before it becomes a candidate. The facts alone
+never create a verdict. The targeted Golden suite covers constants, dynamic values,
 unknown/unsupported shapes, C/C++ identity, nested and statement-local scope,
 range-for/structured-binding/init-capture shadowing, parenthesized declarators,
 explicit this-member resolution, reference-cast access direction,

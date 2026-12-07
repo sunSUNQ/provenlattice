@@ -44,6 +44,7 @@ CONTROL_REACHES = "CONTROL_REACHES"
 DECLARATION = "DECLARATION"
 LOCAL_DECLARATION_KEY = "local_declaration_v1"
 LOCAL_ACCESS_KEY = "local_access_v1"
+POINTER_OFFSET_KEY = "pointer_offset_v1"
 # G2b (issue-pilot#97): additive candidate objects for a pointer bound by a
 # conditional address expression (`p = cond ? &a : &b`). Never a must-alias.
 SUBJECT_CANDIDATES_KEY = "subject_candidates_v1"
@@ -3330,6 +3331,112 @@ class SparseCfgBuilder:
             for declarator in ancestor.children_by_field_name("declarator")
         )
 
+    def _pointer_offset_base_info(self, declaration: Any) -> dict[str, Any]:
+        """The base's element type, and its declared extent for arrays.
+
+        The query may only add this offset to an access whose element type is
+        the same as the base's (`base_type`), so a type-changing chain can
+        never mix units. An array base is terminal for offset chains -- an
+        array is not rebindable -- and carries the extent the declaration
+        analysis already computed, including its explicit unknown status for
+        VLA/multidimensional declarations.
+        """
+        base_object = self._object_for_declaration(declaration)
+        info: dict[str, Any] = {"base_type": str(base_object.get("type", ""))}
+        if (
+            declaration.start_byte, declaration.name
+        ) in self._array_declaration_keys:
+            extent = self._array_extents.get(
+                (declaration.start_byte, declaration.name))
+            if extent is not None:
+                info["base_extent"] = dict(extent)
+        return info
+
+    def _pointer_offset_write_fact(
+        self, target_scoped: str, target_declaration: Any,
+        target_expr: Any, origin: Any,
+    ) -> dict[str, Any] | None:
+        """pointer_offset_v1 for a local pointer-value write.
+
+        `p += k` / `p -= k` names the target as its own base; `q = p + k`,
+        `q = p - k` and `q = p` name a base object and a constant element
+        offset. Dynamic offsets keep status="expression" with a null value;
+        unmodelled bases/operators publish no fact. The target must already be
+        a resolved local pointer; the caller checks storage and direction.
+        `base_type`/`base_extent` describe the base's element type and, for a
+        declared array, the extent that makes the base terminal.
+        """
+        if (
+            origin is None
+            or origin.type not in {
+                "assignment_expression", "compound_assignment_expression",
+                "init_declarator",
+            }
+            or target_expr is None
+            or target_expr.type != "identifier"
+            or not target_scoped
+        ):
+            return None
+        if origin.type == "init_declarator":
+            operator = "="
+            right = _unwrap_parentheses(origin.child_by_field_name("value"))
+        else:
+            operator_node = origin.child_by_field_name("operator")
+            operator = self._text(operator_node) if operator_node is not None else "="
+            right = _unwrap_parentheses(origin.child_by_field_name("right"))
+        if right is None:
+            return None
+        if operator in {"+=", "-="}:
+            value = _const_int(right, self.source, allow_negative=True)
+            if value is not None and operator == "-=":
+                value = -value if value > -2_147_483_648 else None
+            fact = {
+                "target": target_scoped, "base": target_scoped,
+                "offset": value, "unit": "elements",
+                "status": "constant" if value is not None else "expression",
+                "limitation": (
+                    "" if value is not None
+                    else "offset is not a compile-time constant"
+                ),
+            }
+            if target_declaration is not None:
+                fact.update(self._pointer_offset_base_info(target_declaration))
+            return fact
+        if operator != "=":
+            return None
+        chain = _constant_pointer_offset(
+            right, self.source,
+            is_base=self._pointer_base_kind,
+            cpp=self.profile.name == "cpp",
+        )
+        if chain is None:
+            return None
+        base_node, value, _offset_text = chain
+        base_name = self._root_identifier(base_node)
+        if not base_name:
+            return None
+        declaration, base_scoped = self._local_declaration_identity(
+            base_node, base_name)
+        if declaration is None or not base_scoped:
+            return None
+        is_array = (
+            (declaration.start_byte, declaration.name)
+            in self._array_declaration_keys
+        )
+        if not (declaration.is_pointer or is_array):
+            return None
+        fact = {
+            "target": target_scoped, "base": base_scoped,
+            "offset": value, "unit": "elements",
+            "status": "constant" if value is not None else "expression",
+            "limitation": (
+                "" if value is not None
+                else "offset is not a compile-time constant"
+            ),
+        }
+        fact.update(self._pointer_offset_base_info(declaration))
+        return fact
+
     def _access_point(
         self, expr: Any, event_type: str, origin: Any = None, indirect_callee: bool = False
     ) -> _Point | None:
@@ -3472,6 +3579,18 @@ class SparseCfgBuilder:
                 "status": "supported" if supported else "unsupported",
                 "limitation": "" if supported else "only direct resolved scalar/pointer objects are supported",
             })
+        if (
+            v1_storage
+            and event_type == "WRITE"
+            and origin is not None
+            and direct
+            and declaration is not None
+            and declaration.is_pointer
+        ):
+            offset_fact = self._pointer_offset_write_fact(
+                scoped, declaration, expr, origin)
+            if offset_fact is not None:
+                annotations[POINTER_OFFSET_KEY] = _facts_json(offset_fact)
         extent = None if ordinary_local else self._buffer_extent_facts(expr, annotations)
         if extent is not None:
             annotations[BUFFER_EXTENT_KEY] = _facts_json(extent)
