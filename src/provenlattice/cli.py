@@ -101,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
     defect_query_cmd.add_argument(
         "--max-candidates", type=int, default=20,
         help="budget cap: truncation is reported, never hidden as an empty result")
+    defect_query_cmd.add_argument(
+        "--allow-partial", action="store_true",
+        help="return candidates from covered files when the only stale reason is "
+             "files_not_covered; uncovered files are reported in coverage.partial_stale. "
+             "Default stays fail-closed")
     concurrency_profile_cmd = command("concurrency-profile")
     concurrency_profile_cmd.add_argument("repo")
     concurrency_profile_cmd.add_argument(
@@ -253,6 +258,7 @@ def run(args: argparse.Namespace) -> dict:
                 subject=args.subject,
                 max_hops=args.max_hops, max_paths=args.max_paths,
                 max_candidates=args.max_candidates, database=database,
+                allow_partial=args.allow_partial,
             )
         except AnalysisRequestError as error:
             return {

@@ -13,6 +13,7 @@ Two layers are exercised:
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from provenlattice.analysis_query import AnalysisRequestError
 from provenlattice.defect_query import (
@@ -171,6 +172,47 @@ class CategorySelectionTests(unittest.TestCase):
             query_defect_candidates(
                 self.root, defect_type="double_free", category="memory")
         self.assertEqual(ctx.exception.code, "invalid_request")
+
+    def test_allow_partial_only_for_uncovered_files(self) -> None:
+        self.build(self.BOTH_LEAKS)
+        fake = {
+            "missing_features": [],
+            "stale": [{
+                "feature": "sparse_dfg:cpp",
+                "reason": "files_not_covered",
+                "files": ["src/big.c"],
+                "count": 1,
+            }],
+        }
+        with patch(
+            "provenlattice.defect_query._upstream_state", return_value=fake
+        ):
+            default = self.query(category="memory")
+            partial = self.query(category="memory", allow_partial=True)
+        self.assertEqual(default["status"], "stale")
+        self.assertEqual(default["candidates"], [])
+        self.assertEqual(partial["status"], "partial")
+        self.assertTrue(partial["candidates"])
+        self.assertEqual(
+            partial["coverage"]["partial_stale"][0]["reason"],
+            "files_not_covered",
+        )
+
+    def test_allow_partial_still_fails_closed_on_blocking_stale(self) -> None:
+        self.build(self.BOTH_LEAKS)
+        fake = {
+            "missing_features": [],
+            "stale": [{
+                "feature": "sparse_cfg:cpp",
+                "reason": "source_hash_changed",
+            }],
+        }
+        with patch(
+            "provenlattice.defect_query._upstream_state", return_value=fake
+        ):
+            env = self.query(category="memory", allow_partial=True)
+        self.assertEqual(env["status"], "stale")
+        self.assertEqual(env["candidates"], [])
 
     # A size expression `count * elem` feeds `malloc`: the integer-overflow
     # query's whole population is allocation-size arithmetic, so a memory run
