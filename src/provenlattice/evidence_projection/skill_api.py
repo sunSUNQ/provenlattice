@@ -839,6 +839,11 @@ def _fact_slice_with_ir(
             mapped_status, slice_value=slice_value, slice_token=slice_token,
             ir_version=ir_version, error=error, reason=reason)
     repo_id_after, generation_after = _fact_slice_repo_state(database)
+    if repo_id_after is None or generation_after is None:
+        return _fact_slice_envelope(
+            "not_built", slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error="generation_unavailable",
+            reason="generation unavailable after IR conversion")
     if repo_id_after != repo_id or generation_after != generation:
         return _fact_slice_envelope(
             "stale", slice_value=slice_value, slice_token=slice_token,

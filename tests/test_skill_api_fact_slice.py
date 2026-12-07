@@ -536,6 +536,24 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         self.assertIsNotNone(built["slice"])
         self.assertIsNone(built["ir"])
         reusable = self.build()
+        repo_id, generation = self.identity()
+
+        def fake_map(slice_value, ir_version, run_context):
+            return {"fake": "converted-ir"}, None, None
+
+        with mock.patch.object(
+                skill_api, "_fact_slice_map_ir", side_effect=fake_map), \
+                mock.patch.object(
+                    skill_api, "_fact_slice_repo_state",
+                    side_effect=[(repo_id, generation), (None, None)]):
+            after_ir = resolve_fact_slice(
+                self.root, self.database,
+                slice=reusable["slice"], slice_token=reusable["slice_token"],
+                ir_version="1")
+        self.assertEqual(after_ir["status"], "not_built")
+        self.assertEqual(after_ir["error"], "generation_unavailable")
+        self.assertIsNotNone(after_ir["slice"])
+        self.assertIsNone(after_ir["ir"])
         os.remove(self.database)
         result = resolve_fact_slice(
             self.root, self.database,
