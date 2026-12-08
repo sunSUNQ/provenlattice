@@ -71,7 +71,6 @@ def record(**overrides):
         "subject_identity": "symbol:p",
         "method": "f01",
         "span": "src/t.c:6-6",
-        "negated_by_fact_id": "F-NEG-1",
     }
     value.update(overrides)
     return value
@@ -101,7 +100,7 @@ class IdentityTests(unittest.TestCase):
         first = cs.evaluate_candidate(value)
         second = cs.evaluate_candidate(value)
         self.assertTrue(first["candidate_id_synthetic"])
-        self.assertTrue(first["candidate_id"].startswith("cs:"))
+        self.assertEqual(first["candidate_id"], "4.2:event:aaaa:d#0")
         self.assertEqual(first["candidate_id"], second["candidate_id"])
 
     def test_m03_invalid_candidate_fails_closed(self):
@@ -209,11 +208,19 @@ class RefutationTests(unittest.TestCase):
                          "control_flow_infeasible")
 
     def test_m18_partial_refutation_defers(self):
-        partial = record(negated_by_fact_id="")
+        partial = record(anchor="")
         result = cs.evaluate_candidate(candidate(facts=[]), refutation_records=[partial])
         self.assertEqual(result["verdict"], cs.DEFER)
         self.assertEqual(result["decision_reason"], cs.DEFER_PARTIAL_REFUTATION)
         self.assertEqual(result["refuting_facts"], [])
+
+    def test_m17b_ambiguous_with_complete_refutation_refutes(self):
+        result = cs.evaluate_candidate(
+            candidate(facts=[], resolution_status="ambiguous"),
+            refutation_records=[record()])
+        self.assertEqual(result["verdict"], cs.REFUTE)
+        self.assertEqual(result["decision_reason"],
+                         "refuted_by_positive_counter_evidence")
 
     def test_m19_non_elimination_reasons_never_refute(self):
         for reason in ("missing_evidence", "empty", "unsupported", "INEXACT", "UNKNOWN"):
@@ -237,7 +244,7 @@ class RefutationTests(unittest.TestCase):
         cases = [
             record(anchor=""),
             record(span="not-a-span"),
-            record(negated_by_fact_id=""),
+            record(anchor=""),
         ]
         for value in cases:
             with self.subTest(value=value):
@@ -264,10 +271,11 @@ class TraceAndBatchTests(unittest.TestCase):
 
     def test_m25_trace_adds_refs_and_limits_only(self):
         baseline = cs.evaluate_candidate(candidate())
-        traced = cs.evaluate_candidate(candidate(), trace={
-            "evidence_references": ["event:trace-1"],
-            "limitations": ["trace_is_partial"],
-        })
+        traced = cs.evaluate_candidate(candidate(), trace=[
+            {"step_type": "access", "refs": ["event:trace-1"], "ground": "fact"},
+            {"step_type": "limitation", "label": "trace_is_partial",
+             "ground": "limitation"},
+        ])
         self.assertEqual(traced["verdict"], baseline["verdict"])
         self.assertEqual(traced["decision_reason"], baseline["decision_reason"])
         self.assertIn("event:trace-1", traced["evidence_references"])
@@ -342,7 +350,7 @@ class FailClosedTests(unittest.TestCase):
 
         with self.assertRaises(cs.CandidateSuggestError) as caught:
             cs.evaluate_candidate(candidate(), suggest_version="v2")
-        self.assertEqual(caught.exception.code, "unsupported_version")
+        self.assertEqual(caught.exception.code, "unknown_suggest_version")
 
         with self.assertRaises(cs.CandidateSuggestError) as caught:
             cs.evaluate_query_result(["not-a-result"])
@@ -419,7 +427,8 @@ class RealFixtureIntegrationTests(unittest.TestCase):
         self.assertEqual(result["coverage_status"], "ok")
         self.assertEqual(result["slice_id"], slice_["slice_id"])
         self.assertTrue(result["supporting_facts"])
-        self.assertEqual(result["evidence_references"][0], result["candidate_id"])
+        self.assertIn(result["candidate_id"], result["evidence_references"])
+        self.assertEqual(result["evidence_references"][0], "src/t.c:5-5")
 
     def test_real_candidate_confirms_without_slice(self):
         env = self.query()

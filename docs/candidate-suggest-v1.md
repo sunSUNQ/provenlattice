@@ -110,7 +110,8 @@ A record is a **complete refutation** only when all of the following hold:
 2. `provenance` starts with `graph:` or `declared:` (direct/trusted);
 3. identity matches exactly: `defect_key` equal **and** (`anchor` equal or
    `discriminator` equal);
-4. `negated_by_fact_id` is a non-empty string;
+4. a real negation id is available: `negated_by_fact_id` when present,
+   otherwise the record's `anchor` (the existing elimination-record shape);
 5. `anchor` is a non-empty string and `span` parses as
    `path:start_line-end_line` (or a mapping with the same fields).
 
@@ -191,7 +192,7 @@ candidate_id_synthetic    bool
 verdict                   "CONFIRM" | "REFUTE" | "DEFER"
 supporting_facts          list[dict]   # citable candidate facts, verbatim copies
 refuting_facts            list[dict]   # complete refutations only
-evidence_references       list[str]    # real evidence_id, fact refs, negated fact ids, trace refs
+evidence_references       list[str]    # source_evidence, evidence_id, fact refs, negated fact ids, trace refs
 coverage_status           "absent" | slice coverage status
 limitations               list[str]    # slice + candidate + trace + verdict notes
 decision_reason           str
@@ -219,15 +220,17 @@ appear in `limitations` (`partial_refutation_ignored`,
 | `invalid_refutation` | `refutation_records` is not iterable or contains a non-mapping. |
 | `invalid_query_result` | Query result is not a mapping; malformed candidates/coverage. |
 | `invalid_trace` | Trace is not a mapping/list, an entry is not mapping/string, or refs/limitations have the wrong type. |
-| `unsupported_version` | `suggest_version` is not `"v1"`. |
+| `unknown_suggest_version` | `suggest_version` is not `"v1"`. |
 
 ## 9. Trace
 
-`trace` is optional context. V1 reads `evidence_references` (list),
+`trace` is optional context. V1 reads trace-chain steps (`refs`, `label`,
+`ground`, `step_type`) as well as `evidence_references` (list),
 `event_id` / `point` / `fact_id` / `access_id` and `limitations` from a trace
-mapping or a list of mappings/strings. Trace only adds references and
-limitations; it never changes the verdict. V1 does not consume the trace chain
-module.
+mapping or a list of mappings/strings. `ground="fact"` refs become evidence
+references; `ground="limitation"` (or `step_type="limitation"`) labels become
+limitations. Trace only adds references and limitations; it never changes the
+verdict.
 
 ## 10. Limitations
 
@@ -235,9 +238,13 @@ module.
   no third IR.
 - No generic refutation inference: a missing elimination record is not
   evidence of anything.
-- V1 consumes currently available elimination records; it does not guarantee
-  end-to-end REFUTE for published candidates, because producers do not yet
-  emit `negated_by_fact_id`/spans for every reason.
+- V1 consumes currently available elimination records via the record's
+  `anchor` (falling back from an optional `negated_by_fact_id`). It does not
+  guarantee end-to-end REFUTE for published candidates: those candidates are
+  the ones the query did not eliminate, so a matching explicit record is
+  normally absent. REFUTE is reachable when the caller supplies a matching
+  elimination record (for example, a hypothesis evaluated against a query
+  result's `coverage.disqualified_evidence`).
 - The Fact Slice defect selector bug is out of scope; use a graph/file slice
   or `slice_value=None`.
 - `Skill API resolve_candidate_suggestion` is deliberately not part of V1.

@@ -38,7 +38,6 @@ Public surface:
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -145,7 +144,7 @@ class CandidateSuggestError(Exception):
 
     ``code`` is one of the stable error tokens exercised by M29:
     ``invalid_candidate``, ``invalid_slice``, ``invalid_refutation``,
-    ``invalid_query_result``, ``invalid_trace`` or ``unsupported_version``.
+    ``invalid_query_result``, ``invalid_trace`` or ``unknown_suggest_version``.
     """
 
     def __init__(self, code: str, detail: str = "") -> None:
@@ -226,14 +225,17 @@ def _candidate_id(view: Mapping[str, Any]) -> tuple[str, bool]:
     evidence_id = str(view["evidence_id"] or "")
     if evidence_id:
         return evidence_id, False
-    seed = "\x00".join((view["defect_key"], view["anchor"], view["discriminator"]))
-    return "cs:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24], True
+    return (
+        f"{view['defect_key']}:{view['anchor']}:{view['discriminator']}",
+        True,
+    )
 
 
 def _validate_version(suggest_version: Any) -> str:
     if suggest_version != SUGGEST_VERSION:
         raise CandidateSuggestError(
-            "unsupported_version", f"only {SUGGEST_VERSION!r} is supported, got {suggest_version!r}")
+            "unknown_suggest_version",
+            f"only {SUGGEST_VERSION!r} is supported, got {suggest_version!r}")
     return SUGGEST_VERSION
 
 
@@ -384,7 +386,8 @@ def _normalized_refutation(record: Mapping[str, Any], refutation_type: str,
         "reason": str(record.get("reason") or ""),
         "refutation_type": refutation_type,
         "provenance": str(record.get("provenance") or ""),
-        "negated_by_fact_id": str(record.get("negated_by_fact_id") or ""),
+        "negated_by_fact_id": str(
+            record.get("negated_by_fact_id") or record.get("anchor") or ""),
         "defect_key": str(record.get("defect_key") or ""),
         "anchor": str(record.get("anchor") or ""),
         "discriminator": str(record.get("discriminator") or ""),
@@ -409,7 +412,9 @@ def _classify_record(view: Mapping[str, Any], record: Mapping[str, Any]) -> tupl
         return "ignored", None, None
 
     provenance_class = _provenance_class(record.get("provenance"))
-    negated_by = record.get("negated_by_fact_id")
+    # Existing elimination records identify the negating event through
+    # ``anchor``; ``negated_by_fact_id`` is only an optional override.
+    negated_by = record.get("negated_by_fact_id") or record.get("anchor")
     anchor = record.get("anchor")
     span = _parse_span(record.get("span"))
     complete_fields = (
@@ -520,9 +525,11 @@ def _trace_context(trace: Any) -> tuple[list[str], list[str]]:
         if not isinstance(item, Mapping):
             raise CandidateSuggestError("invalid_trace", "trace entries must be mappings or strings")
         refs = item.get("evidence_references")
+        if refs is None:
+            refs = item.get("refs")
         if refs is not None:
             if isinstance(refs, (str, bytes)) or not isinstance(refs, (list, tuple)):
-                raise CandidateSuggestError("invalid_trace", "trace evidence_references must be a list")
+                raise CandidateSuggestError("invalid_trace", "trace references must be a list")
             references.extend(str(value) for value in refs if str(value).strip())
         for key in ("event_id", "point", "fact_id", "access_id"):
             value = item.get(key)
@@ -532,6 +539,11 @@ def _trace_context(trace: Any) -> tuple[list[str], list[str]]:
         if isinstance(item_limits, (str, bytes)) or not isinstance(item_limits, (list, tuple)):
             raise CandidateSuggestError("invalid_trace", "trace limitations must be a list")
         limitations.extend(str(value) for value in item_limits if str(value).strip())
+        label = item.get("label")
+        if (item.get("ground") == "limitation"
+                or item.get("step_type") == "limitation"):
+            if isinstance(label, str) and label.strip():
+                limitations.append(label)
     return references, limitations
 
 
@@ -599,7 +611,9 @@ def evaluate_candidate(candidate: Any, slice_value: Any = None, *, trace: Any = 
     supporting = _supporting_facts(view)
     refutations, rejected = _scan_refutations(candidate, refutation_records)
 
-    refs = [view["evidence_id"]] if view["evidence_id"] and not synthetic else []
+    refs = list(view["source_evidence"])
+    if view["evidence_id"] and not synthetic:
+        refs.append(view["evidence_id"])
     refs.extend(ref for fact in supporting for ref in [_fact_reference(fact)] if ref)
     refs.extend(ref["negated_by_fact_id"] for ref in refutations)
     refs.extend(trace_refs)
@@ -621,20 +635,25 @@ def evaluate_candidate(candidate: Any, slice_value: Any = None, *, trace: Any = 
 
     if slice_ctx is not None and slice_ctx["blocking_reason"]:
         return defer(slice_ctx["blocking_reason"])
-    if view["resolution_status"] == _IDENTITY_AMBIGUOUS:
-        return defer(DEFER_INEXACT_IDENTITY)
+    if slice_ctx is not None and slice_ctx["candidate_reason"]:
+        return defer(slice_ctx["candidate_reason"])
     if view["resolution_status"] == _IDENTITY_UNRESOLVED:
         return defer(DEFER_UNRESOLVED_IDENTITY)
 
+    if supporting and refutations:
+        return defer(DEFER_CONFLICTING_EVIDENCE)
+    if refutations and not supporting:
+        return _result(view, candidate_id, synthetic, REFUTE, DECISION_REFUTED,
+                       slice_ctx=slice_ctx, supporting=supporting,
+                       refutations=refutations, references=refs, limitations=limitations)
+    if partial:
+        return defer(DEFER_PARTIAL_REFUTATION)
+    if untrusted:
+        return defer(DEFER_UNTRUSTED_SOURCE)
+
     if supporting:
-        if slice_ctx is not None and slice_ctx["candidate_reason"]:
-            return defer(slice_ctx["candidate_reason"])
-        if refutations:
-            return defer(DEFER_CONFLICTING_EVIDENCE)
-        if partial:
-            return defer(DEFER_PARTIAL_REFUTATION)
-        if untrusted:
-            return defer(DEFER_UNTRUSTED_SOURCE)
+        if view["resolution_status"] == _IDENTITY_AMBIGUOUS:
+            return defer(DEFER_INEXACT_IDENTITY)
         if _has_decisive_uncertainty(view):
             limitations.append("decisive_uncertain_fact")
             return defer(DEFER_MISSING_EVIDENCE)
@@ -646,18 +665,12 @@ def evaluate_candidate(candidate: Any, slice_value: Any = None, *, trace: Any = 
                        slice_ctx=slice_ctx, supporting=supporting,
                        refutations=refutations, references=refs, limitations=limitations)
 
-    if partial:
-        return defer(DEFER_PARTIAL_REFUTATION)
-    if untrusted:
-        return defer(DEFER_UNTRUSTED_SOURCE)
+    if view["missing_evidence"]:
+        return defer(DEFER_MISSING_EVIDENCE)
+    if view["resolution_status"] == _IDENTITY_AMBIGUOUS:
+        return defer(DEFER_INEXACT_IDENTITY)
     if _has_decisive_uncertainty(view):
         limitations.append("decisive_uncertain_fact")
-        return defer(DEFER_MISSING_EVIDENCE)
-    if refutations:
-        return _result(view, candidate_id, synthetic, REFUTE, DECISION_REFUTED,
-                       slice_ctx=slice_ctx, supporting=supporting,
-                       refutations=refutations, references=refs, limitations=limitations)
-    if view["missing_evidence"]:
         return defer(DEFER_MISSING_EVIDENCE)
     return defer(DEFER_NO_POSITIVE_SUPPORT)
 
