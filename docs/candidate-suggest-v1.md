@@ -67,7 +67,7 @@ Required fields (missing/empty/invalid → `invalid_candidate`):
 | `defect_key` | non-empty str | Matrix key, e.g. `4.2`. |
 | `anchor` | non-empty str | Candidate anchor id. |
 | `discriminator` | non-empty str | Reformat-stable identity. |
-| `resolution_status` | `resolved` / `ambiguous` / `unresolved` | Only `resolved` can support CONFIRM or REFUTE. |
+| `resolution_status` | `resolved` / `ambiguous` / `unresolved` | CONFIRM requires `resolved`; REFUTE rejects `unresolved` but may use `ambiguous` with a complete refutation. |
 | `facts` | list/tuple of mappings | The **authoritative** positive facts; never recomputed from the slice. |
 
 Optional fields with safe defaults: `evidence_id`, `uncertain_facts`,
@@ -110,8 +110,9 @@ A record is a **complete refutation** only when all of the following hold:
 2. `provenance` starts with `graph:` or `declared:` (direct/trusted);
 3. identity matches exactly: `defect_key` equal **and** (`anchor` equal or
    `discriminator` equal);
-4. a real negation id is available: `negated_by_fact_id` when present,
-   otherwise the record's `anchor` (the existing elimination-record shape);
+4. a real negation id is available: `negated_by_fact_id` when absent/None
+   falls back to the record's `anchor` (the existing elimination-record shape);
+   explicit empty/non-string values are invalid and make the record partial;
 5. `anchor` is a non-empty string and `span` parses as
    `path:start_line-end_line` (or a mapping with the same fields).
 
@@ -156,7 +157,7 @@ All must hold:
 
 1. at least one complete refutation (see §5);
 2. no supporting facts;
-3. identity is resolved (not `unresolved` or `ambiguous`);
+3. identity is not `unresolved`; `ambiguous` is allowed only with a complete, exactly matched refutation and no support;
 4. slice is not `empty` / `unsupported_only` / `stale` / `failed` /
    `not_built` / `timeout` and is not critically truncated;
 5. no partial or untrusted matched refutation;
@@ -220,7 +221,7 @@ appear in `limitations` (`partial_refutation_ignored`,
 | `invalid_refutation` | `refutation_records` is not iterable or contains a non-mapping. |
 | `invalid_query_result` | Query result is not a mapping; malformed candidates/coverage. |
 | `invalid_trace` | Trace is not a mapping/list, an entry is not mapping/string, or refs/limitations have the wrong type. |
-| `unknown_suggest_version` | `suggest_version` is not `"v1"`. |
+| `unsupported_version` | `suggest_version` is not `"v1"`. |
 
 ## 9. Trace
 

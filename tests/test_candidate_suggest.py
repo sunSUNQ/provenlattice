@@ -100,7 +100,7 @@ class IdentityTests(unittest.TestCase):
         first = cs.evaluate_candidate(value)
         second = cs.evaluate_candidate(value)
         self.assertTrue(first["candidate_id_synthetic"])
-        self.assertEqual(first["candidate_id"], "4.2:event:aaaa:d#0")
+        self.assertTrue(first["candidate_id"].startswith("cs:"))
         self.assertEqual(first["candidate_id"], second["candidate_id"])
 
     def test_m03_invalid_candidate_fails_closed(self):
@@ -208,7 +208,7 @@ class RefutationTests(unittest.TestCase):
                          "control_flow_infeasible")
 
     def test_m18_partial_refutation_defers(self):
-        partial = record(anchor="")
+        partial = record(negated_by_fact_id="")
         result = cs.evaluate_candidate(candidate(facts=[]), refutation_records=[partial])
         self.assertEqual(result["verdict"], cs.DEFER)
         self.assertEqual(result["decision_reason"], cs.DEFER_PARTIAL_REFUTATION)
@@ -244,7 +244,7 @@ class RefutationTests(unittest.TestCase):
         cases = [
             record(anchor=""),
             record(span="not-a-span"),
-            record(anchor=""),
+            record(negated_by_fact_id=""),
         ]
         for value in cases:
             with self.subTest(value=value):
@@ -265,6 +265,27 @@ class RefutationTests(unittest.TestCase):
         self.assertEqual(result["decision_reason"], cs.DEFER_NO_POSITIVE_SUPPORT)
         self.assertEqual(result["refuting_facts"], [])
 
+    def test_complete_with_partial_or_untrusted_match_defers(self):
+        partial = record(negated_by_fact_id="")
+        untrusted = record(provenance="unknown:source")
+        for extra, reason in ((partial, cs.DEFER_PARTIAL_REFUTATION),
+                              (untrusted, cs.DEFER_UNTRUSTED_SOURCE)):
+            with self.subTest(reason=reason):
+                result = cs.evaluate_candidate(
+                    candidate(facts=[]),
+                    refutation_records=[record(), extra])
+                self.assertEqual(result["verdict"], cs.DEFER)
+                self.assertEqual(result["decision_reason"], reason)
+
+    def test_refute_is_not_blocked_by_slice_membership(self):
+        slice_ = slice_value(
+            "ok", candidate_coverage={"other": {"status": "ok"}})
+        result = cs.evaluate_candidate(
+            candidate(facts=[]), slice_, refutation_records=[record()])
+        self.assertEqual(result["verdict"], cs.REFUTE)
+        self.assertEqual(result["decision_reason"],
+                         "refuted_by_positive_counter_evidence")
+
 
 class TraceAndBatchTests(unittest.TestCase):
     """M25/M26."""
@@ -279,6 +300,16 @@ class TraceAndBatchTests(unittest.TestCase):
         self.assertEqual(traced["verdict"], baseline["verdict"])
         self.assertEqual(traced["decision_reason"], baseline["decision_reason"])
         self.assertIn("event:trace-1", traced["evidence_references"])
+        self.assertIn("trace_is_partial", traced["limitations"])
+
+    def test_limitation_grounded_refs_are_not_citations(self):
+        traced = cs.evaluate_candidate(candidate(), trace={
+            "step_type": "limitation",
+            "ground": "limitation",
+            "refs": ["event:not-a-citation"],
+            "label": "trace_is_partial",
+        })
+        self.assertNotIn("event:not-a-citation", traced["evidence_references"])
         self.assertIn("trace_is_partial", traced["limitations"])
 
     def test_m26_batch_is_ordered_deterministic_and_query_free(self):
@@ -350,7 +381,7 @@ class FailClosedTests(unittest.TestCase):
 
         with self.assertRaises(cs.CandidateSuggestError) as caught:
             cs.evaluate_candidate(candidate(), suggest_version="v2")
-        self.assertEqual(caught.exception.code, "unknown_suggest_version")
+        self.assertEqual(caught.exception.code, "unsupported_version")
 
         with self.assertRaises(cs.CandidateSuggestError) as caught:
             cs.evaluate_query_result(["not-a-result"])
