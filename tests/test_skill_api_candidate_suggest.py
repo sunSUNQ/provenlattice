@@ -484,6 +484,14 @@ class CandidateSuggestAPITests(unittest.TestCase):
             other_case_parent, database, candidates=candidate(),
             slice=envelope["slice"], slice_token=envelope["slice_token"])
         self.assert_error(case_mismatch, "invalid_request", "case_mismatch")
+        generation = envelope["slice"]["run"]["generation"]
+        with mock.patch.object(
+                skill_api, "_fact_slice_repo_state",
+                return_value=("other-repository", generation)):
+            repo_mismatch = resolve_candidate_suggestion(
+                root, database, candidates=candidate(),
+                slice=envelope["slice"], slice_token=envelope["slice_token"])
+        self.assert_error(repo_mismatch, "invalid_request", "repo_mismatch")
 
     def test_s32_stale_generation_token_reuse(self):
         root, database = self.make_repo()
