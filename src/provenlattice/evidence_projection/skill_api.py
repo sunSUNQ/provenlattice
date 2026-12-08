@@ -1166,6 +1166,19 @@ def _candidate_suggest_envelope(
     }
 
 
+def _candidate_refutations(value: Any) -> tuple[Any, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)):
+        raise _CandidateSuggestAPIError(
+            "invalid_refutation", "refutation_records must be an iterable of mappings")
+    try:
+        return tuple(value)
+    except TypeError as exc:
+        raise _CandidateSuggestAPIError(
+            "invalid_refutation", "refutation_records must be iterable") from exc
+
+
 def _candidate_summary(candidate: Any) -> dict[str, Any]:
     def field(name: str, default: Any = None) -> Any:
         if isinstance(candidate, Mapping):
@@ -1354,6 +1367,11 @@ def resolve_candidate_suggestion(
             "invalid_request", error="refutation_source_conflict",
             reason="query_result owns coverage.disqualified_evidence",
         )
+    try:
+        refutation_value = _candidate_refutations(refutation_records)
+    except _CandidateSuggestAPIError as exc:
+        return _candidate_suggest_envelope(
+            "invalid_request", error=exc.code, reason=exc.detail)
 
     try:
         slice_value, slice_status, slice_id, slice_error, slice_reason = (
@@ -1392,8 +1410,7 @@ def resolve_candidate_suggestion(
         elif isinstance(candidates, Mapping):
             suggestions = [evaluate_candidate(
                 candidates, slice_value, trace=trace,
-                refutation_records=(
-                    refutation_records if refutation_records is not None else ()),
+                refutation_records=refutation_value,
                 suggest_version=suggest_version)]
             sources = [candidates]
         else:
@@ -1422,8 +1439,7 @@ def resolve_candidate_suggestion(
                 )
             suggestions = evaluate_batch(
                 candidates_tuple, slice_value, trace=trace,
-                refutation_records=(
-                    refutation_records if refutation_records is not None else ()),
+                refutation_records=refutation_value,
                 suggest_version=suggest_version)
             sources = list(candidates_tuple)
     except CandidateSuggestError as exc:

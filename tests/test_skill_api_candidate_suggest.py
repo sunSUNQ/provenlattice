@@ -292,6 +292,17 @@ class CandidateSuggestAPITests(unittest.TestCase):
         self.assertEqual(len(refute["refuting_facts"]), 1)
         self.assertEqual(refute["refuting_facts"][0]["completeness"], "complete")
 
+    def test_batch_refutation_records_are_materialized(self):
+        records = (item for item in [record()])
+        result = resolve_candidate_suggestion(
+            "repo", "graph.db",
+            candidates=[candidate(facts=[], evidence_id="E-1"),
+                        candidate(facts=[], evidence_id="E-2")],
+            refutation_records=records)
+        self.assertEqual(
+            [item["verdict"] for item in result["suggestions"]],
+            [cs.REFUTE, cs.REFUTE])
+
     def test_s15_coverage_limitations_reason_passthrough(self):
         result = resolve_candidate_suggestion(
             "repo", "graph.db", candidates=candidate())["suggestions"][0]
