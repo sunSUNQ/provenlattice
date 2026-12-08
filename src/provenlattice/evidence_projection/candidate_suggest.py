@@ -16,10 +16,12 @@ Contract (issue-pilot #180, frozen M01-M32):
   caller (today: ``query_result["coverage"]["disqualified_evidence"]``). A
   record is complete only when its reason is on the V1 whitelist, its
   provenance is direct (``graph:`` / ``declared:``), its identity matches the
-  candidate exactly (``anchor`` or ``discriminator``), it names a
-  ``negated_by_fact_id``, and its ``span`` parses. Missing evidence, empty /
+  candidate exactly (``anchor`` or ``discriminator``), it names a real
+  negation id (``negated_by_fact_id`` when present, otherwise the record's
+  ``anchor``), and its ``span`` parses. Missing evidence, empty /
   unsupported / inexact answers, partial refutations, untrusted provenance and
   support/refutation conflicts all become ``DEFER`` -- never ``REFUTE``.
+  Trace steps contribute only ``refs`` / limitation labels, never a verdict.
 * **DEFER** covers everything else and carries one stable reason token.
 
 Purity: this module imports only the standard library, performs no I/O, runs no
@@ -33,7 +35,7 @@ Public surface:
 * :func:`evaluate_batch`
 * :func:`evaluate_query_result`
 * :func:`extract_refutations`
-* :func:`_scan_refutations` (exposed for the acceptance tests; not for callers)
+* internal ``_scan_refutations`` (not part of ``__all__``)
 """
 
 from __future__ import annotations
