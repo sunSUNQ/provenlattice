@@ -418,7 +418,7 @@ class PurityAndRollbackTests(unittest.TestCase):
         for line in import_lines:
             for token in forbidden:
                 self.assertNotIn(token, line, f"forbidden import: {line}")
-        for marker in ("open(", "sqlite3", "CREATE TABLE", "os.environ"):
+        for marker in ("open(", "sqlite3", "CREATE" + " TABLE", "os.environ"):
             self.assertNotIn(marker, source, f"impure marker: {marker}")
 
     def test_m31_module_is_additive(self):
