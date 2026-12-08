@@ -25,6 +25,9 @@ Public surface:
 * :func:`resolve_fact_slice`     -- additive Fact Slice V1 facade (Issue #179)
   that builds or safely reuses one bounded slice and optionally maps it through
   the existing IR V1/V2 transformers.
+* :func:`resolve_candidate_suggestion` -- additive Candidate Suggest facade
+  (Issue #181) over the pure MGS evaluator; consumes an existing candidate or
+  query result plus an optional reused slice.
 
 Positioning: this stage ships the *thin interface + capability manifest + skill
 requirements doc* (Issue #86) and the additive projection of the five concurrency
@@ -145,6 +148,14 @@ FACT_SLICE_STATUS_SEMANTICS = {
 }
 FACT_SLICE_REUSE_VALIDATES = ("case_workdir", "database", "repo_id", "generation")
 
+CANDIDATE_SUGGEST_MANIFEST_VERSION = "1"
+CANDIDATE_SUGGEST_VERSION = "v1"
+CANDIDATE_SUGGEST_STATUS_SEMANTICS = {
+    "ok": "suggestions produced; verdict is independent",
+    "invalid_request": "candidate/slice/token/version input error",
+    "failed": "unexpected failure",
+}
+
 _FACT_SLICE_REGISTRY_MAX = 256
 _FACT_SLICE_ORIGINS: dict[str, dict[str, Any]] = {}
 _FACT_SLICE_LOCK = _threading.RLock()
@@ -180,6 +191,36 @@ def _fact_slice_manifest() -> dict[str, Any]:
             "requires_slice_token": True,
             "validates": list(FACT_SLICE_REUSE_VALIDATES),
         },
+    }
+
+
+def _candidate_suggest_manifest() -> dict[str, Any]:
+    # Imported lazily so the existing evidence path keeps its module imports
+    # unchanged; candidate_suggest is a pure module (stdlib only).
+    from .candidate_suggest import (
+        CONFIRM,
+        DECISION_CONFIRMED,
+        DECISION_REFUTED,
+        DEFER,
+        DEFER_REASONS,
+        REFUTE,
+    )
+
+    return {
+        "manifest_version": CANDIDATE_SUGGEST_MANIFEST_VERSION,
+        "suggest_versions_supported": [CANDIDATE_SUGGEST_VERSION],
+        "verdicts": [CONFIRM, REFUTE, DEFER],
+        "decision_reasons": [
+            DECISION_CONFIRMED, DECISION_REFUTED, *DEFER_REASONS,
+        ],
+        "candidate_sources": ["query_result", "candidates"],
+        "refutation_source": "coverage.disqualified_evidence",
+        "slice_reuse": {
+            "requires_slice_token": True,
+            "validates": list(FACT_SLICE_REUSE_VALIDATES),
+        },
+        "trace": {"mode": "shared_optional"},
+        "status_semantics": dict(CANDIDATE_SUGGEST_STATUS_SEMANTICS),
     }
 
 # ---------------------------------------------------------------------------
@@ -541,6 +582,7 @@ def list_skill_capabilities() -> dict[str, Any]:
         "anchor_semantics": ANCHOR_SEMANTICS,
         "status_semantics": STATUS_SEMANTICS,
         "fact_slice": _fact_slice_manifest(),
+        "candidate_suggest": _candidate_suggest_manifest(),
     }
 
 
@@ -1078,6 +1120,362 @@ def resolve_fact_slice(
         return _fact_slice_invalid(exc.code, exc.detail)
 
 
+class _CandidateSuggestAPIError(Exception):
+    def __init__(
+        self,
+        code: str,
+        detail: str = "",
+        *,
+        slice_status: str = "absent",
+        slice_id: str | None = None,
+        slice_error: str | None = None,
+        slice_reason: str | None = None,
+    ) -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+        self.slice_status = slice_status
+        self.slice_id = slice_id
+        self.slice_error = slice_error
+        self.slice_reason = slice_reason
+
+
+def _candidate_suggest_envelope(
+    status: str,
+    *,
+    suggestions: list[dict[str, Any]] | None = None,
+    query_status: str | None = None,
+    slice_status: str = "absent",
+    slice_id: str | None = None,
+    slice_error: str | None = None,
+    slice_reason: str | None = None,
+    error: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "suggest_version": CANDIDATE_SUGGEST_VERSION,
+        "query_status": query_status,
+        "slice_status": slice_status,
+        "slice_id": slice_id,
+        "slice_error": slice_error,
+        "slice_reason": slice_reason,
+        "suggestions": list(suggestions or ()),
+        "error": error,
+        "reason": reason if reason is not None else error,
+    }
+
+
+def _candidate_refutations(value: Any) -> tuple[Any, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)):
+        raise _CandidateSuggestAPIError(
+            "invalid_refutation", "refutation_records must be an iterable of mappings")
+    try:
+        return tuple(value)
+    except TypeError as exc:
+        raise _CandidateSuggestAPIError(
+            "invalid_refutation", "refutation_records must be iterable") from exc
+
+
+def _candidate_summary(candidate: Any) -> dict[str, Any]:
+    def field(name: str, default: Any = None) -> Any:
+        if isinstance(candidate, Mapping):
+            return candidate.get(name, default)
+        return getattr(candidate, name, default)
+
+    subject = field("subject", {})
+    if isinstance(subject, Mapping):
+        subject = dict(subject)
+    return {
+        "defect_key": field("defect_key"),
+        "query": field("query"),
+        "subject": subject,
+        "anchor": field("anchor"),
+        "discriminator": field("discriminator"),
+        "resolution_status": field("resolution_status"),
+        "confidence": field("confidence"),
+        "evidence_id": field("evidence_id") or None,
+    }
+
+
+_BLOCKING_SLICE_STATUSES = frozenset({
+    "stale", "empty", "unsupported_only", "not_built", "failed", "timeout",
+})
+_CONDITION_BY_REFUTATION_TYPE = {
+    "condition_contradiction": "candidate_required_condition_contradicted",
+    "control_flow_infeasible": "candidate_path_infeasible",
+    "identity_contradiction": "candidate_identity_mismatch",
+    "resource_lifetime_contradiction": "candidate_lifetime_contradicted",
+    "type_or_kind_contradiction": "candidate_type_or_kind_mismatch",
+}
+
+
+def _candidate_suggest_slice(
+    case_workdir: Any,
+    database: Any,
+    slice_value: Any,
+    slice_token: Any,
+) -> tuple[Any, str, str | None, str | None, str | None]:
+    if slice_value is None and slice_token is None:
+        return None, "absent", None, None, None
+    if slice_value is None:
+        raise _CandidateSuggestAPIError(
+            "slice_parameter_conflict", "slice_token requires slice")
+    if slice_token is None:
+        raise _CandidateSuggestAPIError(
+            "slice_token_required", "slice reuse requires slice_token")
+    if not isinstance(slice_token, str) or not slice_token:
+        raise _CandidateSuggestAPIError(
+            "slice_token_required", "invalid slice_token")
+    envelope = resolve_fact_slice(
+        case_workdir, database, slice=slice_value, slice_token=slice_token)
+    if not isinstance(envelope, Mapping):
+        raise _CandidateSuggestAPIError(
+            "slice_validation_failed", "slice validation returned non-mapping")
+    validated = envelope.get("slice")
+    status = str(envelope.get("status") or "failed")
+    if validated is None:
+        raise _CandidateSuggestAPIError(
+            envelope.get("error") or "slice_validation_failed",
+            envelope.get("reason") or "",
+            slice_status=status,
+            slice_id=envelope.get("slice_id"),
+            slice_error=envelope.get("error"),
+            slice_reason=envelope.get("reason"),
+        )
+    # Reuse can report stale/not_built while the retained slice's own coverage
+    # still says ok (the slice was valid when built). MGS must see the current
+    # transport status as a blocking coverage status, without mutating the
+    # caller's slice object.
+    if status in _BLOCKING_SLICE_STATUSES:
+        validated = dict(validated)
+        coverage = dict(validated.get("coverage") or {})
+        coverage["status"] = status
+        validated["coverage"] = coverage
+    return (
+        validated,
+        status,
+        envelope.get("slice_id") or validated.get("slice_id"),
+        envelope.get("error"),
+        envelope.get("reason"),
+    )
+
+
+def _refutation_source_location(span: Any) -> dict[str, Any]:
+    if isinstance(span, Mapping):
+        path = span.get("path") or span.get("file") or span.get("relative_path")
+        start = span.get("start_line", span.get("line"))
+        end = span.get("end_line", start)
+        try:
+            start_i, end_i = int(start), int(end)
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(path, str) or not path or start_i <= 0 or end_i < start_i:
+            return {}
+        return {"file": path, "start_line": start_i, "end_line": end_i}
+    if not isinstance(span, str):
+        return {}
+    path, _, line_range = span.rpartition(":")
+    if not path or "-" not in line_range:
+        return {}
+    start_text, _, end_text = line_range.partition("-")
+    try:
+        start_i, end_i = int(start_text), int(end_text)
+    except ValueError:
+        return {}
+    if start_i <= 0 or end_i < start_i:
+        return {}
+    return {"file": path, "start_line": start_i, "end_line": end_i}
+
+
+def _normalize_suggestion(suggestion: Mapping[str, Any]) -> dict[str, Any]:
+    item = dict(suggestion)
+    normalized = []
+    for ref in suggestion.get("refuting_facts") or ():
+        if not isinstance(ref, Mapping):
+            continue
+        ref_value = dict(ref)
+        refutation_type = str(ref_value.get("refutation_type") or "")
+        ref_value.setdefault(
+            "candidate_condition",
+            _CONDITION_BY_REFUTATION_TYPE.get(
+                refutation_type, "candidate_required_condition"))
+        ref_value.setdefault(
+            "source_location", _refutation_source_location(ref_value.get("span")))
+        ref_value.setdefault(
+            "source_provenance", str(ref_value.get("provenance") or ""))
+        ref_value.setdefault("completeness", "complete")
+        provenance = str(ref_value.get("source_provenance") or "")
+        ref_value.setdefault(
+            "verifiability",
+            "direct" if provenance.startswith(("graph:", "declared:")) else "derived")
+        ref_value.setdefault(
+            "evidence_reference",
+            str(ref_value.get("negated_by_fact_id")
+                or ref_value.get("anchor") or ""))
+        normalized.append(ref_value)
+    item["refuting_facts"] = normalized
+    return item
+
+
+def resolve_candidate_suggestion(
+    case_workdir,
+    database=None,
+    *,
+    candidates: Any = None,
+    query_result: Mapping[str, Any] | None = None,
+    slice: Mapping[str, Any] | None = None,
+    slice_token: str | None = None,
+    trace: Any = None,
+    refutation_records: Any = None,
+    suggest_version: str = CANDIDATE_SUGGEST_VERSION,
+) -> dict[str, Any]:
+    """Additive Candidate Suggest facade (Issue #181).
+
+    ``candidates`` and ``query_result`` are mutually exclusive.  The facade
+    never queries candidates and never builds a slice: it consumes an existing
+    query result/candidate list, validates a reused slice through
+    :func:`resolve_fact_slice`, and delegates the verdict to the pure MGS
+    evaluator.
+    """
+    from .candidate_suggest import (
+        CandidateSuggestError,
+        evaluate_batch,
+        evaluate_candidate,
+        evaluate_query_result,
+    )
+
+    if suggest_version != CANDIDATE_SUGGEST_VERSION:
+        return _candidate_suggest_envelope(
+            "invalid_request", error="unsupported_version",
+            reason=f"only {CANDIDATE_SUGGEST_VERSION!r} is supported",
+        )
+    if candidates is not None and query_result is not None:
+        return _candidate_suggest_envelope(
+            "invalid_request", error="candidate_source_conflict",
+            reason="candidates and query_result are mutually exclusive",
+        )
+    if candidates is None and query_result is None:
+        return _candidate_suggest_envelope(
+            "invalid_request", error="candidate_source_required",
+            reason="provide candidates or query_result",
+        )
+    if query_result is not None and refutation_records is not None:
+        return _candidate_suggest_envelope(
+            "invalid_request", error="refutation_source_conflict",
+            reason="query_result owns coverage.disqualified_evidence",
+        )
+    try:
+        refutation_value = _candidate_refutations(refutation_records)
+    except _CandidateSuggestAPIError as exc:
+        return _candidate_suggest_envelope(
+            "invalid_request", error=exc.code, reason=exc.detail)
+
+    try:
+        slice_value, slice_status, slice_id, slice_error, slice_reason = (
+            _candidate_suggest_slice(
+                case_workdir, database, slice, slice_token))
+    except _CandidateSuggestAPIError as exc:
+        return _candidate_suggest_envelope(
+            "invalid_request", error=exc.code, reason=exc.detail,
+            slice_status=exc.slice_status, slice_id=exc.slice_id,
+            slice_error=exc.slice_error, slice_reason=exc.slice_reason,
+        )
+
+    try:
+        query_status: str | None = None
+        if query_result is not None:
+            if not isinstance(query_result, Mapping):
+                return _candidate_suggest_envelope(
+                    "invalid_request", error="invalid_query_result",
+                    reason="query_result must be a mapping",
+                    slice_status=slice_status, slice_id=slice_id,
+                    slice_error=slice_error, slice_reason=slice_reason,
+                )
+            source_candidates = query_result.get("candidates")
+            if not isinstance(source_candidates, (list, tuple)):
+                return _candidate_suggest_envelope(
+                    "invalid_request", error="invalid_query_result",
+                    reason="query_result.candidates must be a list",
+                    slice_status=slice_status, slice_id=slice_id,
+                    slice_error=slice_error, slice_reason=slice_reason,
+                )
+            query_status = query_result.get("status")
+            suggestions = evaluate_query_result(
+                query_result, slice_value, trace=trace,
+                suggest_version=suggest_version)
+            sources = list(source_candidates)
+        elif isinstance(candidates, Mapping):
+            suggestions = [evaluate_candidate(
+                candidates, slice_value, trace=trace,
+                refutation_records=refutation_value,
+                suggest_version=suggest_version)]
+            sources = [candidates]
+        else:
+            if isinstance(candidates, (str, bytes)):
+                return _candidate_suggest_envelope(
+                    "invalid_request", error="invalid_candidate",
+                    reason="candidates must be a mapping or iterable",
+                    slice_status=slice_status, slice_id=slice_id,
+                    slice_error=slice_error, slice_reason=slice_reason,
+                )
+            try:
+                candidates_tuple = tuple(candidates)
+            except TypeError:
+                return _candidate_suggest_envelope(
+                    "invalid_request", error="invalid_candidate",
+                    reason="candidates must be a mapping or iterable",
+                    slice_status=slice_status, slice_id=slice_id,
+                    slice_error=slice_error, slice_reason=slice_reason,
+                )
+            if not candidates_tuple:
+                return _candidate_suggest_envelope(
+                    "invalid_request", error="empty_candidates",
+                    reason="candidates must not be empty",
+                    slice_status=slice_status, slice_id=slice_id,
+                    slice_error=slice_error, slice_reason=slice_reason,
+                )
+            suggestions = evaluate_batch(
+                candidates_tuple, slice_value, trace=trace,
+                refutation_records=refutation_value,
+                suggest_version=suggest_version)
+            sources = list(candidates_tuple)
+    except CandidateSuggestError as exc:
+        return _candidate_suggest_envelope(
+            "invalid_request", error=exc.code, reason=exc.detail,
+            slice_status=slice_status, slice_id=slice_id,
+            slice_error=slice_error, slice_reason=slice_reason,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-closed facade
+        return _candidate_suggest_envelope(
+            "failed", error="suggestion_failed",
+            reason=f"{type(exc).__name__}: {exc}",
+            slice_status=slice_status, slice_id=slice_id,
+            slice_error=slice_error, slice_reason=slice_reason,
+        )
+
+    if len(suggestions) != len(sources):
+        return _candidate_suggest_envelope(
+            "failed", error="suggestion_failed",
+            reason="candidate/suggestion length mismatch",
+            slice_status=slice_status, slice_id=slice_id,
+            slice_error=slice_error, slice_reason=slice_reason,
+        )
+
+    wrapped = []
+    for suggestion, source in zip(suggestions, sources):
+        item = _normalize_suggestion(suggestion)
+        item["candidate"] = _candidate_summary(source)
+        wrapped.append(item)
+    return _candidate_suggest_envelope(
+        "ok", suggestions=wrapped, query_status=query_status,
+        slice_status=slice_status, slice_id=slice_id,
+        slice_error=slice_error, slice_reason=slice_reason,
+    )
+
+
 def _resolve_evidence_v1(
     case_workdir,
     database,
@@ -1138,4 +1536,5 @@ __all__ = [
     "list_skill_capabilities",
     "resolve_evidence",
     "resolve_fact_slice",
+    "resolve_candidate_suggestion",
 ]

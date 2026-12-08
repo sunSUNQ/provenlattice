@@ -714,7 +714,7 @@ class SkillAPIFactSliceTests(unittest.TestCase):
             set(capabilities),
             {"manifest_version", "ir_versions_supported", "ir_v2",
              "defect_types", "anchor_semantics", "status_semantics",
-             "fact_slice"})
+             "fact_slice", "candidate_suggest"})
         self.assertEqual(capabilities["ir_versions_supported"], ["1", "2"])
         fact_slice = capabilities["fact_slice"]
         self.assertEqual(fact_slice["manifest_version"], "1")
@@ -738,6 +738,21 @@ class SkillAPIFactSliceTests(unittest.TestCase):
         self.assertEqual(
             fact_slice["reuse"]["validates"],
             ["case_workdir", "database", "repo_id", "generation"])
+        candidate_suggest = capabilities["candidate_suggest"]
+        self.assertEqual(candidate_suggest["manifest_version"], "1")
+        self.assertEqual(candidate_suggest["suggest_versions_supported"], ["v1"])
+        self.assertEqual(
+            candidate_suggest["verdicts"], ["CONFIRM", "REFUTE", "DEFER"])
+        self.assertEqual(
+            candidate_suggest["candidate_sources"],
+            ["query_result", "candidates"])
+        self.assertEqual(
+            candidate_suggest["refutation_source"],
+            "coverage.disqualified_evidence")
+        self.assertTrue(candidate_suggest["slice_reuse"]["requires_slice_token"])
+        self.assertEqual(
+            candidate_suggest["slice_reuse"]["validates"],
+            ["case_workdir", "database", "repo_id", "generation"])
 
     # -- F25-F28 ---------------------------------------------------------
 
@@ -755,7 +770,7 @@ class SkillAPIFactSliceTests(unittest.TestCase):
     def test_f26_additive_rollback_surface(self) -> None:
         capabilities = list_skill_capabilities()
         self.assertEqual(
-            set(capabilities) - {"fact_slice"},
+            set(capabilities) - {"fact_slice", "candidate_suggest"},
             {"manifest_version", "ir_versions_supported", "ir_v2",
              "defect_types", "anchor_semantics", "status_semantics"})
         self.assertEqual(
