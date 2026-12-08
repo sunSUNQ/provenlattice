@@ -286,6 +286,15 @@ class RefutationTests(unittest.TestCase):
         self.assertEqual(result["decision_reason"],
                          "refuted_by_positive_counter_evidence")
 
+    def test_decisive_uncertainty_blocks_refute(self):
+        result = cs.evaluate_candidate(
+            candidate(facts=[], uncertain_facts=[
+                {"fact": "X", "decisive": True}]),
+            refutation_records=[record()])
+        self.assertEqual(result["verdict"], cs.DEFER)
+        self.assertEqual(result["decision_reason"], cs.DEFER_MISSING_EVIDENCE)
+        self.assertIn("decisive_uncertain_fact", result["limitations"])
+
 
 class TraceAndBatchTests(unittest.TestCase):
     """M25/M26."""

@@ -659,6 +659,9 @@ def evaluate_candidate(candidate: Any, slice_value: Any = None, *, trace: Any = 
         return defer(DEFER_PARTIAL_REFUTATION)
     if untrusted:
         return defer(DEFER_UNTRUSTED_SOURCE)
+    if _has_decisive_uncertainty(view):
+        limitations.append("decisive_uncertain_fact")
+        return defer(DEFER_MISSING_EVIDENCE)
     if refutations and not supporting:
         return _result(view, candidate_id, synthetic, REFUTE, DECISION_REFUTED,
                        slice_ctx=slice_ctx, supporting=supporting,
@@ -669,9 +672,6 @@ def evaluate_candidate(candidate: Any, slice_value: Any = None, *, trace: Any = 
             return defer(slice_ctx["candidate_reason"])
         if view["resolution_status"] == _IDENTITY_AMBIGUOUS:
             return defer(DEFER_INEXACT_IDENTITY)
-        if _has_decisive_uncertainty(view):
-            limitations.append("decisive_uncertain_fact")
-            return defer(DEFER_MISSING_EVIDENCE)
         cited = bool(view["source_evidence"]) or bool(
             view["evidence_id"] and not synthetic)
         if not cited:
@@ -684,9 +684,6 @@ def evaluate_candidate(candidate: Any, slice_value: Any = None, *, trace: Any = 
         return defer(DEFER_MISSING_EVIDENCE)
     if view["resolution_status"] == _IDENTITY_AMBIGUOUS:
         return defer(DEFER_INEXACT_IDENTITY)
-    if _has_decisive_uncertainty(view):
-        limitations.append("decisive_uncertain_fact")
-        return defer(DEFER_MISSING_EVIDENCE)
     return defer(DEFER_NO_POSITIVE_SUPPORT)
 
 

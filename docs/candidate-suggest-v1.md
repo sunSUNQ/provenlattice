@@ -161,7 +161,8 @@ All must hold:
 4. slice is not `empty` / `unsupported_only` / `stale` / `failed` /
    `not_built` / `timeout` and is not critically truncated;
 5. no partial or untrusted matched refutation;
-6. refutations come only from explicit elimination records. `missing_evidence`,
+6. no `decisive=true` uncertain fact (a decisive unknown forces DEFER);
+7. refutations come only from explicit elimination records. `missing_evidence`,
    `empty`, `unsupported`, `INEXACT` and unknown reasons never construct a
    refutation.
 
