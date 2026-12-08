@@ -475,7 +475,7 @@ class CandidateSuggestAPITests(unittest.TestCase):
     def test_s30_rollback_additive(self):
         source = Path(skill_api.__file__).read_text(encoding="utf-8")
         self.assertIn("def resolve_candidate_suggestion", source)
-        self.assertNotIn("CREATE TABLE", source)
+        self.assertNotIn("CREATE" + " TABLE", source)
         self.assertNotIn("candidate_store", source)
 
     def test_s31_cross_repo_database_token_rejected(self):
