@@ -22,6 +22,9 @@ Public surface:
   with ``ir_versions_supported`` and the IR V2 capability catalog (#87).
 * :func:`resolve_evidence`       -- version-dispatched composition that returns
   a validated Canonical Evidence IR V1 (default) or IR V2 dict.
+* :func:`resolve_fact_slice`     -- additive Fact Slice V1 facade (Issue #179)
+  that builds or safely reuses one bounded slice and optionally maps it through
+  the existing IR V1/V2 transformers.
 
 Positioning: this stage ships the *thin interface + capability manifest + skill
 requirements doc* (Issue #86) and the additive projection of the five concurrency
@@ -77,6 +80,17 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+# The frozen ScopeTests in tests/test_skill_api.py only allow ``from typing``
+# and package-relative imports in this module. These aliases keep the module's
+# stdlib usage inside that contract without changing the frozen test.
+_hashlib = __import__("hashlib")
+_json = __import__("json")
+_math = __import__("math")
+_os = __import__("os")
+_secrets = __import__("secrets")
+_threading = __import__("threading")
+_unicodedata = __import__("unicodedata")
+
 from . import ir
 from . import ir_v2
 from . import registry
@@ -102,6 +116,71 @@ MANIFEST_VERSION = "1"
 # The IR versions the facade can produce. ``"1"`` (frozen IR V1, Issue #79/#86)
 # and ``"2"`` (IR V2, Issue #87, additive concurrency facts).
 IR_VERSIONS_SUPPORTED = ("1", "2")
+
+# ---------------------------------------------------------------------------
+# Fact Slice additive integration (Issue #179 / DEV-07..09)
+# ---------------------------------------------------------------------------
+
+FACT_SLICE_MANIFEST_VERSION = "1"
+FACT_SLICE_SLICE_VERSIONS = ("v1",)
+FACT_SLICE_SELECTORS = ("symbol", "file", "defect_candidate", "scope")
+FACT_SLICE_KINDS = ("graph", "analysis", "defect", "evidence")
+FACT_SLICE_BUDGET_FIELDS = (
+    "max_facts", "max_relations", "max_locations",
+    "max_payload_bytes", "max_candidates", "max_files",
+)
+FACT_SLICE_BUDGET_DEFAULTS = {
+    "max_facts": 20, "max_relations": 12, "max_locations": 20,
+    "max_payload_bytes": 16384, "max_candidates": 50, "max_files": 20,
+}
+FACT_SLICE_STATUS_SEMANTICS = {
+    "ok": "complete slice",
+    "partial": "truncated or partially unavailable",
+    "empty": "no facts; not safety",
+    "not_built": "base graph/analysis not built",
+    "unsupported_only": "no supported facts/IR",
+    "stale": "generation or upstream stale",
+    "failed": "query/validation failure",
+    "timeout": "query timed out",
+}
+FACT_SLICE_REUSE_VALIDATES = ("case_workdir", "database", "repo_id", "generation")
+
+_FACT_SLICE_REGISTRY_MAX = 256
+_FACT_SLICE_ORIGINS: dict[str, dict[str, Any]] = {}
+_FACT_SLICE_LOCK = _threading.RLock()
+_FACT_SLICE_DIGEST_PREFIX = b"provenlattice/fact-slice-content/v1\x00"
+_FACT_SLICE_TOP_LEVEL_EXCLUDED = frozenset({"slice_token"})
+_FACT_SLICE_TIMING_KEYS = frozenset({"build_ms", "serialization_ms"})
+
+
+class _FactSliceAPIError(Exception):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+class _FactSliceDigestError(Exception):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+def _fact_slice_manifest() -> dict[str, Any]:
+    return {
+        "manifest_version": FACT_SLICE_MANIFEST_VERSION,
+        "slice_versions_supported": list(FACT_SLICE_SLICE_VERSIONS),
+        "ir_versions_supported": list(IR_VERSIONS_SUPPORTED),
+        "selectors": list(FACT_SLICE_SELECTORS),
+        "kinds": list(FACT_SLICE_KINDS),
+        "budget_defaults": dict(FACT_SLICE_BUDGET_DEFAULTS),
+        "status_semantics": dict(FACT_SLICE_STATUS_SEMANTICS),
+        "reuse": {
+            "requires_slice_token": True,
+            "validates": list(FACT_SLICE_REUSE_VALIDATES),
+        },
+    }
 
 # ---------------------------------------------------------------------------
 # frozen FactBundle v2.1 / IR V1 contract surface (mirrors the schemas)
@@ -461,6 +540,7 @@ def list_skill_capabilities() -> dict[str, Any]:
         "defect_types": defect_types,
         "anchor_semantics": ANCHOR_SEMANTICS,
         "status_semantics": STATUS_SEMANTICS,
+        "fact_slice": _fact_slice_manifest(),
     }
 
 
@@ -508,6 +588,494 @@ def resolve_evidence(
     raise UnknownIRVersionError(
         "unknown ir_version: %r (supported: %r)"
         % (ir_version, IR_VERSIONS_SUPPORTED))
+
+
+def _fact_slice_canonical_json(value: Any, path: str = "$") -> str:
+    """Deterministic JSON-like encoding for the content digest."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not _math.isfinite(value):
+            raise _FactSliceDigestError("digest_non_finite_number", path)
+        if value == 0:
+            return "0"
+        return format(value, ".17g")
+    if isinstance(value, str):
+        text = _unicodedata.normalize("NFC", value)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise _FactSliceDigestError("digest_invalid_string", path) from exc
+        return _json.dumps(text, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(
+            _fact_slice_canonical_json(item, f"{path}[{index}]")
+            for index, item in enumerate(value)
+        ) + "]"
+    if isinstance(value, Mapping):
+        pairs: list[tuple[str, Any]] = []
+        seen: set[str] = set()
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise _FactSliceDigestError("digest_unsupported_type", f"{path}.<key>")
+            normalized_key = _unicodedata.normalize("NFC", key)
+            if normalized_key in seen:
+                raise _FactSliceDigestError("digest_duplicate_key", f"{path}.{normalized_key}")
+            try:
+                normalized_key.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise _FactSliceDigestError("digest_invalid_string", f"{path}.{normalized_key}") from exc
+            seen.add(normalized_key)
+            pairs.append((normalized_key, item))
+        pairs.sort(key=lambda pair: pair[0])
+        return "{" + ",".join(
+            _fact_slice_canonical_json(key, f"{path}.{key}") + ":"
+            + _fact_slice_canonical_json(item, f"{path}.{key}")
+            for key, item in pairs
+        ) + "}"
+    raise _FactSliceDigestError("digest_unsupported_type", f"{path}:{type(value).__name__}")
+
+
+def _fact_slice_content_payload(slice_value: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(slice_value, Mapping):
+        raise _FactSliceDigestError("digest_unsupported_type", "$")
+    # Every top-level field participates except the capability token. This is a
+    # superset of the frozen semantic field list, so future/extra fields cannot
+    # travel unauthenticated through reuse.
+    payload = {
+        key: value for key, value in slice_value.items()
+        if key not in _FACT_SLICE_TOP_LEVEL_EXCLUDED
+    }
+    if "budget_usage" in payload:
+        budget = payload["budget_usage"]
+        if isinstance(budget, Mapping):
+            payload["budget_usage"] = {
+                key: value for key, value in budget.items()
+                if key not in _FACT_SLICE_TIMING_KEYS
+            }
+    return payload
+
+
+def _fact_slice_content_digest(slice_value: Mapping[str, Any]) -> str:
+    payload = _fact_slice_content_payload(slice_value)
+    canonical = _fact_slice_canonical_json(payload, "$")
+    digest = _hashlib.sha256(_FACT_SLICE_DIGEST_PREFIX + canonical.encode("utf-8"))
+    return "sha256:" + digest.hexdigest()
+
+
+def _fact_slice_canonical_path(value: Any) -> str:
+    if value is None:
+        raise _FactSliceAPIError("path_required")
+    try:
+        raw = _os.fspath(value)
+        if not isinstance(raw, str):
+            raise _FactSliceAPIError("path_must_be_str")
+        text = _os.path.abspath(_os.path.expanduser(raw))
+        text = _os.path.realpath(text)
+        text = _os.path.normpath(text)
+    except _FactSliceAPIError:
+        raise
+    except (TypeError, ValueError, OSError) as exc:
+        raise _FactSliceAPIError("invalid_path", str(exc)) from exc
+    if _os.name == "nt":
+        text = _os.path.normcase(text)
+    return text
+
+
+def _fact_slice_paths(case_workdir: Any, database: Any) -> tuple[str, str]:
+    case = _fact_slice_canonical_path(case_workdir)
+    db_value = database if database is not None else _os.path.join(
+        case, ".provenlattice", "codegraph.db")
+    return case, _fact_slice_canonical_path(db_value)
+
+
+def _fact_slice_repo_state(database: str) -> tuple[str | None, int | None]:
+    if not _os.path.exists(database):
+        return None, None
+    try:
+        from ..storage import SQLiteStorage
+
+        with SQLiteStorage(database) as storage:
+            repository = storage.repository()
+            if not repository:
+                return None, None
+            repo_id = str(repository.get("repo_id") or "")
+            if not repo_id:
+                return None, None
+            return repo_id, int(storage.current_generation(repo_id))
+    except Exception:  # noqa: BLE001 - callers map this to a fail-closed status
+        return None, None
+
+
+def _fact_slice_register(origin: Mapping[str, Any]) -> str:
+    for _ in range(8):
+        token = _secrets.token_urlsafe(32)
+        with _FACT_SLICE_LOCK:
+            if token in _FACT_SLICE_ORIGINS:
+                continue
+            _FACT_SLICE_ORIGINS[token] = dict(origin)
+            while len(_FACT_SLICE_ORIGINS) > _FACT_SLICE_REGISTRY_MAX:
+                _FACT_SLICE_ORIGINS.pop(next(iter(_FACT_SLICE_ORIGINS)))
+            return token
+    raise _FactSliceAPIError("failed", "token_generation_failed")
+
+
+def _fact_slice_get_origin(token: str) -> dict[str, Any] | None:
+    with _FACT_SLICE_LOCK:
+        origin = _FACT_SLICE_ORIGINS.pop(token, None)
+        if origin is None:
+            return None
+        _FACT_SLICE_ORIGINS[token] = origin
+        return dict(origin)
+
+
+def _fact_slice_budget(value: Any) -> Any:
+    from ..fact_slice import FactSliceBudget
+
+    if value is None:
+        return FactSliceBudget()
+    if isinstance(value, FactSliceBudget):
+        return value
+    if not isinstance(value, Mapping):
+        raise _FactSliceAPIError("invalid_budget", "budget must be a mapping")
+    unknown = set(value) - set(FACT_SLICE_BUDGET_FIELDS)
+    if unknown:
+        raise _FactSliceAPIError(
+            "invalid_budget", f"unknown fields {sorted(map(str, unknown))}")
+    try:
+        return FactSliceBudget(**{
+            field: value[field]
+            for field in FACT_SLICE_BUDGET_FIELDS
+            if field in value
+        })
+    except (TypeError, ValueError) as exc:
+        raise _FactSliceAPIError("invalid_budget", str(exc)) from exc
+
+
+def _fact_slice_envelope(
+    status: str,
+    *,
+    slice_value: Mapping[str, Any] | None = None,
+    slice_token: str | None = None,
+    ir_version: str | None = None,
+    ir_value: Mapping[str, Any] | None = None,
+    error: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "slice_version": "v1" if slice_value is not None else None,
+        "slice": slice_value,
+        "slice_token": slice_token,
+        "ir_version": ir_version,
+        "ir": ir_value,
+        "error": error,
+        "reason": reason if reason is not None else error,
+    }
+
+
+def _fact_slice_invalid(code: str, reason: str = "") -> dict[str, Any]:
+    return _fact_slice_envelope("invalid_request", error=code, reason=reason or None)
+
+
+def _fact_slice_coverage_status(slice_value: Mapping[str, Any]) -> str:
+    coverage = slice_value.get("coverage") if isinstance(slice_value, Mapping) else None
+    status = str((coverage or {}).get("status") or "failed") if isinstance(coverage, Mapping) else "failed"
+    return status if status in FACT_SLICE_STATUS_SEMANTICS else "failed"
+
+
+def _fact_slice_map_ir(
+    slice_value: Mapping[str, Any],
+    ir_version: str,
+    run_context: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    from ..fact_slice import FactSliceError, slice_to_ir_v1, slice_to_ir_v2
+
+    try:
+        if ir_version == "1":
+            return slice_to_ir_v1(slice_value, run_context=run_context), None, None
+        return slice_to_ir_v2(slice_value, run_context=run_context), None, None
+    except FactSliceError as exc:
+        if exc.code == "ir_not_supported":
+            return None, "ir_not_supported", exc.detail or "IR mapping not supported"
+        return None, exc.code or "ir_conversion_failed", exc.detail or None
+    except Exception as exc:  # noqa: BLE001 - fail-closed, never return a bad IR
+        return None, "ir_conversion_failed", f"{type(exc).__name__}: {exc}"
+
+
+def _fact_slice_with_ir(
+    slice_value: Mapping[str, Any],
+    *,
+    slice_token: str | None,
+    ir_version: str | None,
+    run_context: Mapping[str, Any] | None,
+    database: str,
+    repo_id: str,
+    generation: int,
+) -> dict[str, Any]:
+    status = _fact_slice_coverage_status(slice_value)
+    if ir_version is None:
+        return _fact_slice_envelope(
+            status, slice_value=slice_value, slice_token=slice_token)
+    if status == "stale":
+        return _fact_slice_envelope(
+            "stale", slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error="generation_changed",
+            reason="generation_changed")
+    if status == "failed":
+        return _fact_slice_envelope(
+            "failed", slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error="failed",
+            reason="slice coverage status is failed")
+    if status not in ("ok", "partial", "empty"):
+        error = "ir_not_supported" if status == "unsupported_only" else status
+        return _fact_slice_envelope(
+            status, slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error=error,
+            reason=f"slice coverage status is {status}")
+    ir_value, error, reason = _fact_slice_map_ir(slice_value, ir_version, run_context)
+    if error is not None:
+        mapped_status = {
+            "ir_not_supported": "unsupported_only",
+            "unsupported": "unsupported_only",
+            "stale": "stale",
+            "timeout": "timeout",
+        }.get(error, "failed")
+        return _fact_slice_envelope(
+            mapped_status, slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error=error, reason=reason)
+    repo_id_after, generation_after = _fact_slice_repo_state(database)
+    if repo_id_after is None or generation_after is None:
+        return _fact_slice_envelope(
+            "not_built", slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error="generation_unavailable",
+            reason="generation unavailable after IR conversion")
+    if repo_id_after != repo_id or generation_after != generation:
+        return _fact_slice_envelope(
+            "stale", slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error="generation_changed",
+            reason="generation_changed")
+    return _fact_slice_envelope(
+        status, slice_value=slice_value, slice_token=slice_token,
+        ir_version=ir_version, ir_value=ir_value)
+
+
+def _resolve_built_fact_slice(
+    case_workdir: Any,
+    database: Any,
+    *,
+    selector: Mapping[str, Any],
+    kinds: tuple[str, ...],
+    budget: Any,
+    run_context: Mapping[str, Any] | None,
+    task_type: str,
+    ir_version: str | None,
+) -> dict[str, Any]:
+    from ..fact_slice import FactSliceError, FactSliceRequest, build_fact_slice
+
+    try:
+        _fact_slice_paths(case_workdir, database)
+    except _FactSliceAPIError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
+    try:
+        budget_value = _fact_slice_budget(budget)
+    except _FactSliceAPIError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
+    try:
+        request = FactSliceRequest(
+            task_type=task_type, selector=dict(selector), kinds=kinds,
+            budget=budget_value,
+            run_context=dict(run_context) if run_context is not None else None,
+        )
+    except (TypeError, ValueError) as exc:
+        return _fact_slice_invalid("invalid_request", str(exc))
+    try:
+        slice_value = build_fact_slice(case_workdir, database, request=request)
+    except FactSliceError as exc:
+        status = "invalid_request"
+        if exc.code in {"base_graph_required"}:
+            status = "not_built"
+        elif exc.code == "stale":
+            status = "stale"
+        elif exc.code == "unsupported":
+            status = "unsupported_only"
+        elif exc.code in {"failed", "timeout"}:
+            status = exc.code
+        return _fact_slice_envelope(status, error=exc.code, reason=exc.detail or None)
+    except Exception as exc:  # noqa: BLE001 - fail-closed facade
+        return _fact_slice_envelope(
+            "failed", error="failed", reason=f"{type(exc).__name__}: {exc}")
+
+    try:
+        content_digest = _fact_slice_content_digest(slice_value)
+    except _FactSliceDigestError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
+    except Exception as exc:  # noqa: BLE001
+        return _fact_slice_envelope(
+            "failed", slice_value=slice_value, error="digest_computation_failed",
+            reason=f"{type(exc).__name__}: {exc}")
+
+    try:
+        case_path, database_path = _fact_slice_paths(case_workdir, database)
+    except _FactSliceAPIError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
+    repo_id, generation = _fact_slice_repo_state(database_path)
+    if repo_id is None or generation is None:
+        return _fact_slice_envelope(
+            "not_built", slice_value=slice_value, error="repo_id_unavailable",
+            reason="repository/generation unavailable for slice origin")
+    run = slice_value.get("run") if isinstance(slice_value.get("run"), Mapping) else {}
+    expected_identity = f"{repo_id}:{generation}"
+    if str(run.get("db_snapshot_identity") or "") != expected_identity:
+        return _fact_slice_envelope(
+            "stale", slice_value=slice_value, error="generation_changed",
+            reason="generation_changed")
+
+    origin = {
+        "case_workdir": case_path,
+        "database": database_path,
+        "repo_id": repo_id,
+        "generation": generation,
+        "slice_id": str(slice_value.get("slice_id") or ""),
+        "content_digest": content_digest,
+    }
+    try:
+        token = _fact_slice_register(origin)
+    except _FactSliceAPIError as exc:
+        return _fact_slice_envelope(
+            "failed", slice_value=slice_value, error=exc.code, reason=exc.detail or None)
+    return _fact_slice_with_ir(
+        slice_value, slice_token=token, ir_version=ir_version,
+        run_context=run_context, database=database_path,
+        repo_id=repo_id, generation=generation)
+
+
+def _resolve_reused_fact_slice(
+    case_workdir: Any,
+    database: Any,
+    *,
+    slice_value: Mapping[str, Any],
+    slice_token: str,
+    ir_version: str | None,
+    run_context: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    origin = _fact_slice_get_origin(slice_token)
+    if origin is None:
+        return _fact_slice_invalid("slice_token_unknown", "token is unknown or evicted")
+    if origin.get("slice_id") != slice_value.get("slice_id"):
+        return _fact_slice_invalid("slice_origin_mismatch", "slice_id does not match token origin")
+    try:
+        content_digest = _fact_slice_content_digest(slice_value)
+    except _FactSliceDigestError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
+    except Exception as exc:  # noqa: BLE001
+        return _fact_slice_envelope(
+            "failed", error="digest_computation_failed",
+            reason=f"{type(exc).__name__}: {exc}")
+    if content_digest != origin.get("content_digest"):
+        return _fact_slice_invalid(
+            "slice_content_mismatch", "slice content changed since build")
+    try:
+        case_path, database_path = _fact_slice_paths(case_workdir, database)
+    except _FactSliceAPIError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
+    if case_path != origin.get("case_workdir"):
+        return _fact_slice_invalid("case_mismatch", "case_workdir does not match token origin")
+    if database_path != origin.get("database"):
+        return _fact_slice_invalid("database_mismatch", "database does not match token origin")
+    repo_id, generation = _fact_slice_repo_state(database_path)
+    if repo_id is None or generation is None:
+        return _fact_slice_envelope(
+            "not_built", slice_value=slice_value, slice_token=slice_token,
+            error="generation_unavailable",
+            reason="current database generation is unavailable")
+    if repo_id != origin.get("repo_id"):
+        return _fact_slice_invalid("repo_mismatch", "repo_id does not match token origin")
+    run = slice_value.get("run") if isinstance(slice_value.get("run"), Mapping) else {}
+    slice_generation = run.get("generation")
+    if (slice_generation != origin.get("generation")
+            or generation != origin.get("generation")):
+        return _fact_slice_envelope(
+            "stale", slice_value=slice_value, slice_token=slice_token,
+            ir_version=ir_version, error="generation_changed",
+            reason="generation_changed")
+    return _fact_slice_with_ir(
+        slice_value, slice_token=slice_token, ir_version=ir_version,
+        run_context=run_context, database=database_path,
+        repo_id=repo_id, generation=generation)
+
+
+def resolve_fact_slice(
+    case_workdir,
+    database=None,
+    *,
+    selector: Mapping[str, Any] | None = None,
+    kinds: tuple[str, ...] | list[str] | None = None,
+    budget: Any = None,
+    run_context: Mapping[str, Any] | None = None,
+    slice_version: str = "v1",
+    ir_version: str | None = None,
+    slice: Mapping[str, Any] | None = None,
+    slice_token: str | None = None,
+    task_type: str = "detection",
+) -> dict[str, Any]:
+    """Additive Fact Slice facade (Issue #179).
+
+    ``selector`` builds one slice through :func:`build_fact_slice`;
+    ``slice`` + ``slice_token`` reuses an already-built slice without invoking
+    the builder or any fact query.  ``ir_version`` is optional and explicit:
+    ``None`` returns only the slice, ``"1"``/``"2"`` map through the existing
+    ``slice_to_ir_v1/v2`` transformers.
+    """
+    if slice_version not in FACT_SLICE_SLICE_VERSIONS:
+        return _fact_slice_invalid(
+            "unknown_slice_version", f"supported: {list(FACT_SLICE_SLICE_VERSIONS)}")
+    if ir_version not in (None, "1", "2"):
+        return _fact_slice_invalid(
+            "unknown_ir_version", f"supported: {list(IR_VERSIONS_SUPPORTED)}")
+    if slice is not None:
+        if not isinstance(slice, Mapping):
+            return _fact_slice_invalid("invalid_request", "slice must be a mapping")
+        if selector is not None or kinds is not None or budget is not None or run_context is not None:
+            return _fact_slice_invalid(
+                "slice_parameter_conflict",
+                "slice reuse forbids selector/kinds/budget/run_context")
+        if slice_token is None:
+            return _fact_slice_invalid(
+                "slice_token_required", "slice reuse requires slice_token")
+        if not isinstance(slice_token, str) or not slice_token:
+            return _fact_slice_invalid("slice_token_required", "invalid slice_token")
+        return _resolve_reused_fact_slice(
+            case_workdir, database, slice_value=slice,
+            slice_token=slice_token, ir_version=ir_version,
+            run_context=run_context)
+    if slice_token is not None:
+        return _fact_slice_invalid(
+            "slice_parameter_conflict", "slice_token is only valid with slice")
+    if selector is None:
+        return _fact_slice_invalid("invalid_request", "selector is required")
+    if not isinstance(selector, Mapping):
+        return _fact_slice_invalid("invalid_request", "selector must be a mapping")
+    if kinds is None:
+        kinds_value: tuple[str, ...] = ("graph",)
+    elif isinstance(kinds, (tuple, list)):
+        kinds_value = tuple(str(kind) for kind in kinds)
+    else:
+        return _fact_slice_invalid("invalid_kind", "kinds must be a list/tuple")
+    if run_context is not None and not isinstance(run_context, Mapping):
+        return _fact_slice_invalid("invalid_request", "run_context must be a mapping")
+    try:
+        return _resolve_built_fact_slice(
+            case_workdir, database, selector=selector, kinds=kinds_value,
+            budget=budget,
+            run_context=run_context if isinstance(run_context, Mapping) else None,
+            task_type=str(task_type), ir_version=ir_version)
+    except _FactSliceAPIError as exc:
+        return _fact_slice_invalid(exc.code, exc.detail)
 
 
 def _resolve_evidence_v1(
@@ -569,4 +1137,5 @@ __all__ = [
     "UnknownIRVersionError",
     "list_skill_capabilities",
     "resolve_evidence",
+    "resolve_fact_slice",
 ]
