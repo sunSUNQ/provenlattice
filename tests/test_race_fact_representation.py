@@ -129,6 +129,56 @@ class ProtectionStateRepresentationTests(unittest.TestCase):
         self.assertEqual(
             set(state["relations"]), {"SAME_LOCK", "PROTECTS"})
 
+    def test_a09a_complete_same_lock_bundle_is_protected(self):
+        # A09a, defect-query bundle: F06's `data`/`ready` accesses carry a
+        # complete held-lockset, PROTECTS, and SAME_LOCK. The data-access
+        # protection state is PROTECTED. This says nothing about whether the
+        # condition-variable WAIT/SIGNAL happens-before is complete.
+        index = _index(
+            [_record("a", ("m",)), _record("b", ("m",))],
+            [
+                {"relation": "PROTECTS", "access_event_id": "a", "lock": "m"},
+                {"relation": "PROTECTS", "access_event_id": "b", "lock": "m"},
+                {
+                    "relation": "SAME_LOCK",
+                    "access_event_ids": ["a", "b"],
+                    "locks": ["m"],
+                },
+            ],
+        )
+        state = _pair_state(index, lock_modes={
+            ("oa", "m"): frozenset({"exclusive"}),
+            ("ob", "m"): frozenset({"exclusive"}),
+        })
+        self.assertEqual(state["state"], PROTECTION_PROTECTED)
+
+    def test_a09b_profile_limitation_degrades_same_lock_bundle(self):
+        # A09b, L5 profile bundle: the same lock facts plus the legacy
+        # `cross_function_call` limitation cannot prove the data access is
+        # protected. It must be UNKNOWN, and that UNKNOWN is about the data
+        # access, not a claim about condvar WAIT/SIGNAL semantics.
+        index = _index(
+            [
+                _record("a", ("m",), ("cross_function_call",)),
+                _record("b", ("m",)),
+            ],
+            [
+                {"relation": "PROTECTS", "access_event_id": "a", "lock": "m"},
+                {"relation": "PROTECTS", "access_event_id": "b", "lock": "m"},
+                {
+                    "relation": "SAME_LOCK",
+                    "access_event_ids": ["a", "b"],
+                    "locks": ["m"],
+                },
+            ],
+        )
+        state = _pair_state(index, lock_modes={
+            ("oa", "m"): frozenset({"exclusive"}),
+            ("ob", "m"): frozenset({"exclusive"}),
+        })
+        self.assertEqual(state["state"], PROTECTION_UNKNOWN)
+        self.assertIn("cross_function_call", state["limitations"])
+
     def test_different_lock_is_unprotected(self):
         index = _index(
             [_record("a"), _record("b")],
@@ -226,6 +276,37 @@ class ProtectionStateRepresentationTests(unittest.TestCase):
         })
         self.assertEqual(state["state"], PROTECTION_UNKNOWN)
         self.assertIn("UNLOCK_OMITTED_ON_PATH", state["detail"])
+
+    def test_same_lock_on_one_pair_and_different_on_another_is_unknown(self):
+        # A mixed relation set is as contradictory as a pair carrying both:
+        # one cross-side pair says the shared lock serializes, another says it
+        # does not. Nothing in that set proves protection for the whole pair.
+        index = _index(
+            [
+                _record("a1", ("m",)),
+                _record("a2", ("m",)),
+                _record("b", ("m",)),
+            ],
+            [
+                {"relation": "PROTECTS", "access_event_id": "a1", "lock": "m"},
+                {"relation": "PROTECTS", "access_event_id": "a2", "lock": "m"},
+                {"relation": "PROTECTS", "access_event_id": "b", "lock": "m"},
+                {
+                    "relation": "SAME_LOCK",
+                    "access_event_ids": ["a1", "b"],
+                    "locks": ["m"],
+                },
+                {
+                    "relation": "DIFFERENT_LOCK",
+                    "access_event_ids": ["a2", "b"],
+                    "unprotected": False,
+                },
+            ],
+        )
+        state = _pair_state(
+            index, left_ids=("a1", "a2"), right_ids=("b",))
+        self.assertEqual(state["state"], PROTECTION_UNKNOWN)
+        self.assertIn("disagree", state["detail"])
 
     def test_same_and_different_lock_conflict_is_unknown(self):
         index = _index(
