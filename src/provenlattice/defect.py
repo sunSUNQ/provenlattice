@@ -3284,7 +3284,8 @@ def _race_pair_protection(
     """
     left_ids = tuple(left.get("access_event_ids") or ())
     right_ids = tuple(right.get("access_event_ids") or ())
-    side_ids = tuple(sorted(set(left_ids) | set(right_ids)))
+    side_id_set = set(left_ids) | set(right_ids)
+    side_ids = tuple(sorted(side_id_set))
     limitations = tuple(sorted(
         {str(item) for item in left.get("limitations") or () if item}
         | {str(item) for item in right.get("limitations") or () if item}
@@ -3328,7 +3329,7 @@ def _race_pair_protection(
     omitted_hits = sorted(
         (event_id, str(lock))
         for event_id, lock in omitted
-        if event_id in set(side_ids)
+        if event_id in side_id_set
     )
     if omitted_hits:
         return result(
