@@ -49,8 +49,13 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from .contracts import FUNCTION_STATIC_STORAGE, ContractTable
-from .concurrency_lock_scenarios import canonical_lock_identity
+from .concurrency_lock_scenarios import (
+    _cfg_rank,
+    _flow_successor,
+    canonical_lock_identity,
+)
 from .evidence import DefectEvidenceBundle, Evidence
+from .identity import CFG_EXIT_PREFIX
 from .models import (
     STORAGE_FIELD, STORAGE_FILE_STATIC, STORAGE_FUNCTION_STATIC, STORAGE_GLOBAL,
     STORAGE_LOCAL, STORAGE_PARAMETER, STORAGE_UNKNOWN,
@@ -61,6 +66,7 @@ from .sparsecfg import (
     BRANCH_FALSE,
     BRANCH_TRUE,
     BUFFER_EXTENT_KEY,
+    DECLARATION,
     MEMORY_ACCESS_KEY,
     POINTER_OFFSET_KEY,
     SUBJECT_FROM_ASSIGNMENT,
@@ -352,6 +358,21 @@ RACE_SUBJECT_EVENTS = frozenset({"ALLOC", "RELEASE", "CALL", "DEREFERENCE", "CHE
 # `_EDGELESS_EVENT_TYPES` in `sparsecfg.py`).
 RACE_ACCESS_EVENTS = frozenset({"READ", "WRITE"})
 SYNCHRONIZATION_EVENTS = frozenset({"LOCK", "UNLOCK", "ATOMIC"})
+
+# PILOT-06, Phase 2A: the shadow state machine over thread lifecycles. It is
+# deliberately not wired into candidate resolution or publication yet; the
+# race query computes it for every shared subject/method pair and reports it in
+# coverage so the determinism case can be audited against the frozen output.
+MAY_PARALLEL_MAY = "MAY"
+MAY_PARALLEL_NOT = "NOT"
+MAY_PARALLEL_UNKNOWN = "UNKNOWN"
+_JOIN_TERMINATE_NAMES = frozenset({
+    "pthread_join", "thrd_join", "join", "WaitForSingleObject",
+})
+_JOIN_DETACH_NAMES = frozenset({"pthread_detach", "detach"})
+_JOIN_MULTI_NAMES = frozenset({"WaitForMultipleObjects"})
+_MAX_SHADOW_RECORDS = 200
+_MAX_SHADOW_EVIDENCE = 32
 # C's thread-local objects (C11 §7.5): `errno` is a thread-local lvalue, so two
 # methods touching it can never be a cross-method race no matter how the graph
 # pairs them. Stage 5B's tuning ruling: exempted at *pairing* time only -- the
@@ -2679,9 +2700,11 @@ def race_condition(
     }
 
     spawn_index = _spawn_index(points)
+    lifecycle_index = _lifecycle_index(points, adjacency, names)
     lock_modes = _lock_mode_index(points)
 
     candidates: list[Candidate] = []
+    shadow_records: list[dict[str, Any]] = []
     read_read_pairs = 0
     disqualified_atomic = 0
     disqualified_same_lock = 0
@@ -2782,6 +2805,28 @@ def race_condition(
                 # the memoized `side()` is only valid when nothing was trimmed.
                 short_a = _short_name((names or {}).get(owner_a, ""))
                 short_b = _short_name((names or {}).get(owner_b, ""))
+                shadow_accesses_a = _side_access_ids(points, methods[owner_a])
+                shadow_accesses_b = _side_access_ids(points, methods[owner_b])
+                shadow = _may_parallel_shadow(
+                    lifecycle_index, points, owner_a, owner_b,
+                    shadow_accesses_a, shadow_accesses_b,
+                )
+                shadow_record = {
+                    "subject": name,
+                    "identity": key,
+                    "owners": [owner_a, owner_b],
+                    "accesses": {
+                        owner_a: list(shadow_accesses_a),
+                        owner_b: list(shadow_accesses_b),
+                    },
+                    "state": shadow["state"],
+                    "reason": shadow["reason"],
+                    "pair_states": shadow["pair_states"],
+                    "evidence": shadow["evidence"][:16],
+                    "evidence_truncated": len(shadow["evidence"]) > 16,
+                    "legacy_disposition": "unknown",
+                }
+                shadow_records.append(shadow_record)
                 points_a, trim_a = _trim_pre_spawn_accesses(
                     owner_a, methods[owner_a], short_b, points, spawn_index,
                 )
@@ -2802,6 +2847,9 @@ def race_condition(
                         # A cross-method race needs a real access on each side.
                         # Trimming a side to empty removes the pair (and keeps
                         # `_race_candidate`'s anchor indexable).
+                        shadow_record["legacy_disposition"] = (
+                            "pre_spawn_trim_drop"
+                        )
                         continue
                     kind_a, decided_a = _access_kind(points, points_a)
                     kind_b, decided_b = _access_kind(points, points_b)
@@ -2814,9 +2862,11 @@ def race_condition(
                     kind_b, decided_b, atomic_b, protection_b = side(owner_b)
                 if kind_a == "read" and kind_b == "read":
                     read_read_pairs += 1
+                    shadow_record["legacy_disposition"] = "read_read"
                     continue
                 if atomic_a and atomic_b:
                     disqualified_atomic += 1
+                    shadow_record["legacy_disposition"] = "atomic"
                     continue
                 # PAIR-05 (safe post-join): drop when one end is provably
                 # post-join; a bound join orders the pair by itself.
@@ -2825,6 +2875,7 @@ def race_condition(
                     names,
                 ):
                     disqualified_post_lifecycle += 1
+                    shadow_record["legacy_disposition"] = "post_join_drop"
                     continue
                 if _race_bundle_same_lock(
                     protection_a, protection_b, race_fact_index,
@@ -2832,7 +2883,9 @@ def race_condition(
                     kind_a=kind_a, kind_b=kind_b, lock_modes=lock_modes,
                 ):
                     disqualified_same_lock += 1
+                    shadow_record["legacy_disposition"] = "same_lock"
                     continue
+                shadow_record["legacy_disposition"] = "published"
                 # A pair is decided only when *both* sides read real access
                 # events; one proxy side makes the whole pair's kind claim a
                 # proxy claim, and the split has to say so.
@@ -2923,6 +2976,30 @@ def race_condition(
         "disqualified_same_lock": disqualified_same_lock,
         "disqualified_pre_spawn": disqualified_pre_spawn,
         "disqualified_post_lifecycle": disqualified_post_lifecycle,
+        # PILOT-06 Phase 2A shadow. The records are computed for the full
+        # candidate space before the legacy byte filters and never feed
+        # candidate publication or MGS. `conflicts` names the pairs where the
+        # shadow lifecycle proof disagrees with the legacy lifecycle drop;
+        # those are diagnostics only in this phase.
+        "may_parallel_shadow": {
+            "pairs": len(shadow_records),
+            "state_counts": dict(sorted(
+                Counter(record["state"] for record in shadow_records).items()
+            )),
+            "legacy_disposition_counts": dict(sorted(
+                Counter(
+                    record["legacy_disposition"] for record in shadow_records
+                ).items()
+            )),
+            "conflict_count": sum(
+                1 for record in shadow_records if _shadow_conflict(record)
+            ),
+            "conflicts": [
+                record for record in shadow_records if _shadow_conflict(record)
+            ][:_MAX_SHADOW_RECORDS],
+            "records": shadow_records[:_MAX_SHADOW_RECORDS],
+            "records_truncated": len(shadow_records) > _MAX_SHADOW_RECORDS,
+        },
         "spawn_points": len(spawns),
         "join_points": len(joins),
         "resolved_thread_functions": len(thread_functions),
@@ -3631,6 +3708,559 @@ def _spawn_index(points: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
             owner: tuple(sorted(items)) for owner, items in spawn_handles.items()
         },
     }
+
+
+class _LifecycleCfg:
+    """Per-owner control-flow positions used by the shadow lifecycle rules.
+
+    Access events are edgeless in sparse_cfg, so an access is first mapped to
+    the threaded point it flows into (the same `_flow_successor` the lock
+    producer uses). Reachability and dominators are computed on the owner's
+    control-flow graph and memoised for the query. None of this changes the
+    published query; Phase 2A is shadow-only.
+    """
+
+    def __init__(
+        self,
+        points: Mapping[str, Mapping[str, Any]],
+        adjacency: Mapping[str, list[tuple[str, str, frozenset[str]]]],
+    ) -> None:
+        self._points = points
+        self._adjacency = adjacency
+        self._owners: dict[str, dict[str, Any]] = {}
+
+    def _owner_data(self, owner: str) -> dict[str, Any]:
+        cached = self._owners.get(owner)
+        if cached is not None:
+            return cached
+        threaded = {
+            point_id: info
+            for point_id, info in self._points.items()
+            if str(info.get("owner_symbol_id", "")) == owner
+            and info["event_type"] not in RACE_ACCESS_EVENTS
+            and info["event_type"] != DECLARATION
+        }
+        nodes: set[str] = set(threaded)
+        succ: dict[str, list[str]] = {}
+        for source, neighbours in self._adjacency.items():
+            if source not in nodes:
+                continue
+            for _edge_id, target, _flags in neighbours:
+                succ.setdefault(source, []).append(target)
+                nodes.add(target)
+        rank = _cfg_rank(succ, threaded) if threaded else {}
+        entry = f"__lifecycle_entry__:{owner}"
+        preds: dict[str, set[str]] = {node: set() for node in nodes}
+        preds[entry] = set()
+        for source, targets in succ.items():
+            if source not in preds:
+                preds[source] = set()
+            for target in targets:
+                preds.setdefault(target, set()).add(source)
+        all_nodes = set(nodes) | {entry}
+        for node in all_nodes:
+            preds.setdefault(node, set())
+        for node in nodes:
+            if not preds[node]:
+                preds[node].add(entry)
+        dominators: dict[str, set[str]] = {entry: {entry}}
+        for node in all_nodes - {entry}:
+            dominators[node] = set(all_nodes)
+        changed = True
+        while changed:
+            changed = False
+            for node in sorted(all_nodes - {entry}):
+                incoming = preds.get(node) or set()
+                if not incoming:
+                    current = {node}
+                else:
+                    iterator = iter(incoming)
+                    current = set(dominators[next(iterator)])
+                    for predecessor in iterator:
+                        current &= dominators[predecessor]
+                    current.add(node)
+                if current != dominators[node]:
+                    dominators[node] = current
+                    changed = True
+        data = {
+            "threaded": threaded,
+            "succ": succ,
+            "nodes": nodes,
+            "rank": rank,
+            "dominators": dominators,
+        }
+        self._owners[owner] = data
+        return data
+
+    def successor(self, access_id: str) -> str | None:
+        info = self._points.get(access_id)
+        if info is None:
+            return None
+        owner = str(info.get("owner_symbol_id", ""))
+        data = self._owner_data(owner)
+        if not data["threaded"]:
+            return None
+        target = _flow_successor(
+            info, data["threaded"], cfg_rank=data["rank"],
+        )
+        if target is None:
+            exits = sorted(
+                node for node in data["nodes"]
+                if str(node).startswith(CFG_EXIT_PREFIX)
+            )
+            target = exits[0] if exits else None
+        if target is None or target not in data["nodes"]:
+            return None
+        return target
+
+    def can_reach(self, owner: str, source: str, target: str) -> bool | None:
+        data = self._owner_data(owner)
+        nodes = set(data["nodes"]) | {f"__lifecycle_entry__:{owner}"}
+        if source not in nodes or target not in nodes:
+            return None
+        if source == target:
+            return True
+        seen = {source}
+        queue = deque([source])
+        while queue:
+            current = queue.popleft()
+            for neighbour in data["succ"].get(current, ()):
+                if neighbour == target:
+                    return True
+                if neighbour not in seen:
+                    seen.add(neighbour)
+                    queue.append(neighbour)
+        return False
+
+    def dominates(self, owner: str, join_id: str, target: str) -> bool | None:
+        data = self._owner_data(owner)
+        if join_id not in data["dominators"] or target not in data["dominators"]:
+            return None
+        if join_id == target:
+            return False
+        return join_id in data["dominators"][target]
+
+
+def _function_tail(name: str) -> str:
+    return name.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+
+
+def _lifecycle_index(
+    points: Mapping[str, Mapping[str, Any]],
+    adjacency: Mapping[str, list[tuple[str, str, frozenset[str]]]],
+    names: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Thread generations, joins, and per-owner CFG, computed once per query.
+
+    A generation is one spawn joined to the one true termination join that
+    follows it before the next spawn of the same handle. Two spawns before one
+    join, an unbound join, or a detached/unfinished generation all stay
+    UNKNOWN; they are never cross-product paired. ``pthread_detach`` is kept
+    distinct from a termination join.
+    """
+    cfg = _LifecycleCfg(points, adjacency)
+    owner_names = {
+        str(owner): name
+        for owner, name in (names or {}).items()
+        if owner and name
+    }
+    tail_to_owners: dict[str, list[str]] = {}
+    for owner, name in owner_names.items():
+        tail_to_owners.setdefault(_function_tail(name), []).append(owner)
+
+    def resolve_entry(function_text: str) -> str:
+        if not function_text:
+            return ""
+        exact = [
+            owner for owner, name in owner_names.items()
+            if name == function_text or _function_tail(name) == function_text
+        ]
+        if len(exact) == 1:
+            return exact[0]
+        candidates = tail_to_owners.get(_function_tail(function_text), [])
+        return candidates[0] if len(candidates) == 1 else ""
+
+    spawns: list[dict[str, Any]] = []
+    joins: list[dict[str, Any]] = []
+    for point_id, info in sorted(points.items()):
+        event_type = info.get("event_type")
+        if event_type == "THREAD_SPAWN":
+            spawns.append({
+                "id": point_id,
+                "owner": str(info.get("owner_symbol_id", "")),
+                "start_byte": int(info.get("start_byte") or 0),
+                "function_text": str(info.get("thread_function", "")),
+                "handle_decl": str(info.get("subject_decl", "")),
+                "matched_name": str(info.get("matched_name", "")),
+                "entry": resolve_entry(str(info.get("thread_function", ""))),
+            })
+        elif event_type == "THREAD_JOIN":
+            matched = str(info.get("matched_name", ""))
+            if matched in _JOIN_TERMINATE_NAMES:
+                kind = "TERMINATE"
+            elif matched in _JOIN_DETACH_NAMES:
+                kind = "DETACH"
+            elif matched in _JOIN_MULTI_NAMES:
+                kind = "WAIT_MULTIPLE"
+            else:
+                kind = "UNKNOWN"
+            joins.append({
+                "id": point_id,
+                "owner": str(info.get("owner_symbol_id", "")),
+                "start_byte": int(info.get("start_byte") or 0),
+                "handle_decl": str(info.get("subject_decl", "")),
+                "matched_name": matched,
+                "kind": kind,
+            })
+
+    joins_by_id = {join["id"]: join for join in joins}
+    generations: list[dict[str, Any]] = []
+    groups: dict[tuple[str, str], list[tuple[str, Mapping[str, Any]]]] = {}
+    for spawn in spawns:
+        groups.setdefault((spawn["owner"], spawn["handle_decl"]), []).append(
+            ("spawn", spawn))
+    for join in joins:
+        groups.setdefault((join["owner"], join["handle_decl"]), []).append(
+            ("join", join))
+    for (owner, handle_decl), events in sorted(groups.items()):
+        ordered = sorted(
+            events,
+            key=lambda item: (
+                int(item[1].get("start_byte") or 0),
+                0 if item[0] == "spawn" else 1,
+                str(item[1].get("id") or ""),
+            ),
+        )
+        active: list[dict[str, Any]] = []
+        for kind, item in ordered:
+            if kind == "spawn":
+                generation = {
+                    "spawn_id": item["id"],
+                    "owner": owner,
+                    "handle_decl": handle_decl,
+                    "entry": item["entry"],
+                    "function_text": item["function_text"],
+                    "spawn_byte": item["start_byte"],
+                    "join_id": "",
+                    "join_kind": "",
+                    "join_byte": 0,
+                    "state": "OPEN",
+                    "ambiguity": "",
+                }
+                generations.append(generation)
+                active.append(generation)
+                if not handle_decl:
+                    generation["state"] = "UNKNOWN"
+                    generation["ambiguity"] = "missing_handle"
+                if not generation["entry"]:
+                    generation["state"] = "UNKNOWN"
+                    generation["ambiguity"] = "entry_unresolved"
+                if len(active) > 1:
+                    for current in active:
+                        current["state"] = "UNKNOWN"
+                        current["ambiguity"] = "multiple_active_spawns"
+                continue
+            join = item
+            join_kind = str(join["kind"])
+            if join_kind == "DETACH":
+                if len(active) == 1:
+                    generation = active.pop()
+                    generation["join_id"] = join["id"]
+                    generation["join_kind"] = "DETACH"
+                    generation["join_byte"] = join["start_byte"]
+                    if generation["state"] == "OPEN":
+                        generation["state"] = "DETACHED"
+                elif len(active) > 1:
+                    for current in active:
+                        current["state"] = "UNKNOWN"
+                        current["ambiguity"] = "multiple_spawns_before_detach"
+                    active = []
+                continue
+            if join_kind != "TERMINATE":
+                if active:
+                    for current in active:
+                        current["state"] = "UNKNOWN"
+                        current["ambiguity"] = "unbound_join"
+                    active = []
+                continue
+            if len(active) == 1:
+                generation = active.pop()
+                generation["join_id"] = join["id"]
+                generation["join_kind"] = "TERMINATE"
+                generation["join_byte"] = join["start_byte"]
+                if generation["state"] != "UNKNOWN":
+                    generation["state"] = "CLOSED"
+            elif len(active) > 1:
+                for current in active:
+                    current["state"] = "UNKNOWN"
+                    current["ambiguity"] = "multiple_spawns_before_join"
+                active = []
+    by_entry: dict[str, list[dict[str, Any]]] = {}
+    by_owner: dict[str, list[dict[str, Any]]] = {}
+    for generation in generations:
+        if generation["entry"]:
+            by_entry.setdefault(generation["entry"], []).append(generation)
+        by_owner.setdefault(generation["owner"], []).append(generation)
+    return {
+        "generations": generations,
+        "by_entry": by_entry,
+        "by_owner": by_owner,
+        "joins": joins_by_id,
+        "cfg": cfg,
+    }
+
+
+def _side_access_ids(
+    points: Mapping[str, Mapping[str, Any]], point_ids: Sequence[str],
+) -> tuple[str, ...]:
+    return tuple(sorted(
+        point_id for point_id in point_ids
+        if points[point_id]["event_type"] in RACE_ACCESS_EVENTS
+    ))
+
+
+def _generation_brief(generation: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "spawn": generation["spawn_id"],
+        "handle_decl": generation["handle_decl"],
+        "entry": generation["entry"],
+        "state": generation["state"],
+        "join": generation["join_id"],
+        "join_kind": generation["join_kind"],
+    }
+
+
+def _shadow_before(
+    cfg: _LifecycleCfg, owner: str, left: str, right: str,
+) -> bool | None:
+    forward = cfg.can_reach(owner, left, right)
+    backward = cfg.can_reach(owner, right, left)
+    if forward is None or backward is None:
+        return None
+    if forward and not backward:
+        return True
+    if backward and not forward:
+        return False
+    return None
+
+
+def _shadow_worker_worker(
+    cfg: _LifecycleCfg,
+    left: Mapping[str, Any], right: Mapping[str, Any],
+) -> tuple[str, str]:
+    if left["state"] == "UNKNOWN" or right["state"] == "UNKNOWN":
+        return MAY_PARALLEL_UNKNOWN, "generation_unknown"
+    if left["spawn_id"] == right["spawn_id"]:
+        return MAY_PARALLEL_NOT, "same_generation"
+    if left["owner"] != right["owner"]:
+        return MAY_PARALLEL_UNKNOWN, "different_spawners"
+    owner = left["owner"]
+    if left["join_kind"] == "TERMINATE" and right["join_kind"] == "TERMINATE":
+        left_before_right = _shadow_before(
+            cfg, owner, left["join_id"], right["spawn_id"])
+        right_before_left = _shadow_before(
+            cfg, owner, right["join_id"], left["spawn_id"])
+        if left_before_right is True:
+            return MAY_PARALLEL_NOT, "join_before_spawn"
+        if right_before_left is True:
+            return MAY_PARALLEL_NOT, "join_before_spawn"
+        overlap_left = _shadow_before(
+            cfg, owner, left["spawn_id"], right["join_id"])
+        overlap_right = _shadow_before(
+            cfg, owner, right["spawn_id"], left["join_id"])
+        if overlap_left is True and overlap_right is True:
+            return MAY_PARALLEL_MAY, "interval_overlap"
+        return MAY_PARALLEL_UNKNOWN, "interval_order_unknown"
+    # An open/detached generation has no proved end; do not claim overlap.
+    return MAY_PARALLEL_UNKNOWN, "open_interval"
+
+
+def _shadow_spawner_relation(
+    cfg: _LifecycleCfg,
+    generation: Mapping[str, Any],
+    spawner: str,
+    access_id: str,
+) -> tuple[str, str]:
+    if generation["state"] == "UNKNOWN":
+        return MAY_PARALLEL_UNKNOWN, "generation_unknown"
+    if generation["owner"] != spawner:
+        return MAY_PARALLEL_UNKNOWN, "spawner_mismatch"
+    successor = cfg.successor(access_id)
+    if successor is None:
+        return MAY_PARALLEL_UNKNOWN, "access_has_no_cfg_position"
+    if successor == generation["spawn_id"]:
+        return MAY_PARALLEL_NOT, "access_in_spawn_expression"
+    reachable = cfg.can_reach(
+        generation["owner"], generation["spawn_id"], successor)
+    if reachable is None:
+        return MAY_PARALLEL_UNKNOWN, "spawn_reachability_unknown"
+    if not reachable:
+        return MAY_PARALLEL_NOT, "pre_spawn"
+    if generation["join_kind"] == "TERMINATE" and generation["join_id"]:
+        if successor == generation["join_id"]:
+            return MAY_PARALLEL_MAY, "access_in_join_expression"
+        dominated = cfg.dominates(
+            generation["owner"], generation["join_id"], successor)
+        if dominated is True:
+            return MAY_PARALLEL_NOT, "post_join"
+        if dominated is None:
+            return MAY_PARALLEL_UNKNOWN, "join_dominance_unknown"
+    return MAY_PARALLEL_MAY, "inside_interval"
+
+
+def _aggregate_shadow(
+    states: Sequence[tuple[str, str]],
+) -> tuple[str, str]:
+    if not states:
+        return MAY_PARALLEL_UNKNOWN, "no_cross_access_pair"
+    if any(state == MAY_PARALLEL_UNKNOWN for state, _reason in states):
+        reason = next(
+            reason for state, reason in states
+            if state == MAY_PARALLEL_UNKNOWN
+        )
+        return MAY_PARALLEL_UNKNOWN, reason
+    if any(state == MAY_PARALLEL_MAY for state, _reason in states):
+        reason = next(
+            reason for state, reason in states if state == MAY_PARALLEL_MAY
+        )
+        return MAY_PARALLEL_MAY, reason
+    return MAY_PARALLEL_NOT, "all_pairs_ordered"
+
+
+def _append_shadow_evidence(
+    evidence: list[dict[str, Any]], entry: dict[str, Any],
+) -> None:
+    if len(evidence) < _MAX_SHADOW_EVIDENCE:
+        evidence.append(entry)
+
+
+def _may_parallel_shadow(
+    index: Mapping[str, Any],
+    points: Mapping[str, Mapping[str, Any]],
+    owner_a: str,
+    owner_b: str,
+    access_ids_a: Sequence[str],
+    access_ids_b: Sequence[str],
+) -> dict[str, Any]:
+    cfg: _LifecycleCfg = index["cfg"]
+    workers_a = index["by_entry"].get(owner_a, [])
+    workers_b = index["by_entry"].get(owner_b, [])
+    spawners_a = index["by_owner"].get(owner_a, [])
+    spawners_b = index["by_owner"].get(owner_b, [])
+    evidence: list[dict[str, Any]] = []
+    pair_states: list[tuple[str, str]] = []
+    for left_id in access_ids_a:
+        for right_id in access_ids_b:
+            state = MAY_PARALLEL_UNKNOWN
+            reason = "unrelated_thread_context"
+            left_generations: list[dict[str, Any]] = []
+            right_generations: list[dict[str, Any]] = []
+            if workers_a and workers_b:
+                for left in workers_a:
+                    for right in workers_b:
+                        left_generations.append(_generation_brief(left))
+                        right_generations.append(_generation_brief(right))
+                        state, reason = _shadow_worker_worker(
+                            cfg, left, right)
+                        pair_states.append((state, reason))
+                        _append_shadow_evidence(evidence, {
+                            "left": left_id, "right": right_id,
+                            "state": state, "reason": reason,
+                            "left_generations": left_generations,
+                            "right_generations": right_generations,
+                        })
+                        left_generations = []
+                        right_generations = []
+                continue
+            if workers_a and spawners_b:
+                generation_states: list[tuple[str, str]] = []
+                for generation in workers_a:
+                    if generation["owner"] != owner_b:
+                        generation_states.append(
+                            (MAY_PARALLEL_UNKNOWN, "spawner_mismatch"))
+                        continue
+                    generation_states.append(_shadow_spawner_relation(
+                        cfg, generation, owner_b, right_id))
+                state, reason = _aggregate_shadow(generation_states)
+                pair_states.extend(generation_states)
+                _append_shadow_evidence(evidence, {
+                    "left": left_id, "right": right_id,
+                    "state": state, "reason": reason,
+                    "left_generations": [
+                        _generation_brief(generation)
+                        for generation in workers_a
+                    ],
+                    "right_generations": [
+                        _generation_brief(generation)
+                        for generation in spawners_b
+                    ],
+                })
+                continue
+            if workers_b and spawners_a:
+                generation_states = []
+                for generation in workers_b:
+                    if generation["owner"] != owner_a:
+                        generation_states.append(
+                            (MAY_PARALLEL_UNKNOWN, "spawner_mismatch"))
+                        continue
+                    generation_states.append(_shadow_spawner_relation(
+                        cfg, generation, owner_a, left_id))
+                state, reason = _aggregate_shadow(generation_states)
+                pair_states.extend(generation_states)
+                _append_shadow_evidence(evidence, {
+                    "left": left_id, "right": right_id,
+                    "state": state, "reason": reason,
+                    "left_generations": [
+                        _generation_brief(generation)
+                        for generation in spawners_a
+                    ],
+                    "right_generations": [
+                        _generation_brief(generation)
+                        for generation in workers_b
+                    ],
+                })
+                continue
+            pair_states.append((state, reason))
+            _append_shadow_evidence(evidence, {
+                "left": left_id, "right": right_id,
+                "state": state, "reason": reason,
+                "left_generations": [
+                    _generation_brief(generation)
+                    for generation in workers_a
+                ],
+                "right_generations": [
+                    _generation_brief(generation)
+                    for generation in workers_b
+                ],
+            })
+    state, reason = _aggregate_shadow(pair_states)
+    counts = Counter(state for state, _reason in pair_states)
+    return {
+        "state": state,
+        "reason": reason,
+        "pair_states": {
+            MAY_PARALLEL_MAY: counts.get(MAY_PARALLEL_MAY, 0),
+            MAY_PARALLEL_NOT: counts.get(MAY_PARALLEL_NOT, 0),
+            MAY_PARALLEL_UNKNOWN: counts.get(MAY_PARALLEL_UNKNOWN, 0),
+        },
+        "evidence": evidence,
+    }
+
+
+def _shadow_conflict(record: Mapping[str, Any]) -> bool:
+    state = record.get("state")
+    disposition = record.get("legacy_disposition")
+    if state == MAY_PARALLEL_MAY and disposition in {
+        "pre_spawn_trim_drop", "post_join_drop",
+    }:
+        return True
+    if state == MAY_PARALLEL_NOT and disposition == "published":
+        return True
+    if state == MAY_PARALLEL_UNKNOWN and disposition in {
+        "pre_spawn_trim_drop", "post_join_drop",
+    }:
+        return True
+    return False
 
 
 def _access_positions(
