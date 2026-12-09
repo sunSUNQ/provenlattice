@@ -2840,14 +2840,6 @@ def race_condition(
                     access_decided_pairs += 1
                 else:
                     access_proxy_pairs += 1
-                access_ids_a = [
-                    point_id for point_id in points_a
-                    if points[point_id]["event_type"] in RACE_ACCESS_EVENTS
-                ]
-                access_ids_b = [
-                    point_id for point_id in points_b
-                    if points[point_id]["event_type"] in RACE_ACCESS_EVENTS
-                ]
                 protection_state = _race_pair_protection(
                     protection_a, protection_b, race_fact_index,
                     owner_a=owner_a, owner_b=owner_b,
@@ -3354,10 +3346,14 @@ def _race_pair_protection(
     different_pairs = cross_pairs & set(different)
     unmentioned = cross_pairs - same_pairs - different_pairs
     if unmentioned:
+        # frozensets of equal size are incomparable, so their plain sort (and
+        # the set iteration order behind it) follows the hash seed. Order the
+        # pairs by their canonical endpoint tuple to keep the detail stable.
+        ordered = sorted(unmentioned, key=lambda pair: tuple(sorted(pair)))
         return result(
             PROTECTION_UNKNOWN,
             "no SAME_LOCK/DIFFERENT_LOCK relation for "
-            + ", ".join("/".join(sorted(pair)) for pair in sorted(unmentioned)),
+            + ", ".join("/".join(sorted(pair)) for pair in ordered),
         )
     if same_pairs and different_pairs:
         return result(

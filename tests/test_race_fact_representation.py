@@ -11,6 +11,9 @@ Fact Slice, or IR:
   relation is never, by itself, UNPROTECTED.
 """
 
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -366,6 +369,54 @@ class ProtectionStateRepresentationTests(unittest.TestCase):
             index, left_ids=("a1", "a2"), right_ids=("b",))
         self.assertEqual(state["state"], PROTECTION_UNKNOWN)
         self.assertIn("no SAME_LOCK/DIFFERENT_LOCK relation", state["detail"])
+
+    def test_unmentioned_pair_detail_is_hash_seed_stable(self):
+        # Equal-size frozensets are incomparable, so sorting them directly
+        # follows set iteration order. The candidate detail is part of the
+        # query output and must not vary with PYTHONHASHSEED.
+        script = r"""
+from provenlattice.defect import (
+    _race_bundle_protection,
+    _race_fact_index,
+    _race_pair_protection,
+)
+records = [
+    {"access_event_id": event_id, "event_type": "WRITE",
+     "held_locks": [], "limitation": []}
+    for event_id in ("a1", "a2", "b1", "b2")
+]
+index = _race_fact_index({"access_locksets": records, "relations": []})
+left = _race_bundle_protection(("a1", "a2"), index)
+right = _race_bundle_protection(("b1", "b2"), index)
+state = _race_pair_protection(
+    left, right, index,
+    owner_a="oa", owner_b="ob",
+    kind_a="write", kind_b="write", lock_modes={},
+)
+print(state["detail"])
+"""
+        repo = Path(__file__).resolve().parents[1]
+        base_env = os.environ.copy()
+        base_env["PYTHONPATH"] = (
+            str(repo / "src")
+            + os.pathsep
+            + base_env.get("PYTHONPATH", "")
+        )
+        details = set()
+        for seed in ("1", "2", "3"):
+            env = dict(base_env)
+            env["PYTHONHASHSEED"] = seed
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                check=True, capture_output=True, text=True, env=env,
+            )
+            details.add(proc.stdout.strip())
+        self.assertEqual(len(details), 1, details)
+        self.assertEqual(
+            details.pop(),
+            "no SAME_LOCK/DIFFERENT_LOCK relation for "
+            "a1/b1, a1/b2, a2/b1, a2/b2",
+        )
 
 
 F01 = r"""
