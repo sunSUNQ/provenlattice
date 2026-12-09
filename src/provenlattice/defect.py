@@ -93,6 +93,13 @@ RESOLVED = "resolved"
 AMBIGUOUS = "ambiguous"
 UNRESOLVED = "unresolved"
 
+# The three states a race pair's PROTECTED_BY fact can take. They are
+# representation states over the facts the shared producer already emits -- not
+# a candidate verdict, which stays `AMBIGUOUS` until the Phase 2 contract.
+PROTECTION_PROTECTED = "PROTECTED"
+PROTECTION_UNPROTECTED = "UNPROTECTED"
+PROTECTION_UNKNOWN = "UNKNOWN"
+
 # How many elimination records travel in the coverage block. The *count* is
 # never capped -- only the records -- because a coverage block that grows with
 # the finding count stops being a coverage block.
@@ -2833,12 +2840,25 @@ def race_condition(
                     access_decided_pairs += 1
                 else:
                     access_proxy_pairs += 1
+                access_ids_a = [
+                    point_id for point_id in points_a
+                    if points[point_id]["event_type"] in RACE_ACCESS_EVENTS
+                ]
+                access_ids_b = [
+                    point_id for point_id in points_b
+                    if points[point_id]["event_type"] in RACE_ACCESS_EVENTS
+                ]
+                protection_state = _race_pair_protection(
+                    protection_a, protection_b, race_fact_index,
+                    owner_a=owner_a, owner_b=owner_b,
+                    kind_a=kind_a, kind_b=kind_b, lock_modes=lock_modes,
+                )
                 candidates.append(
                     _race_candidate(
                         name, key, owner_a, owner_b, points_a, points_b,
                         kind_a, kind_b, decided_a, decided_b,
-                        protection_a, protection_b, points, names,
-                        spawn_index,
+                        protection_a, protection_b, protection_state,
+                        points, names, spawn_index,
                     )
                 )
 
@@ -2975,6 +2995,31 @@ def _access_kind(
     return "read", False
 
 
+def _access_kind_uncertainty(
+    decided_a: bool, decided_b: bool, kind_a: str, kind_b: str,
+) -> dict[str, Any]:
+    """The ACCESS_KIND fact, stated from what the access events decided.
+
+    Both sides decided means the READ/WRITE events named the kinds, so the
+    fact is resolved. A proxy side keeps the pair ambiguous: the kind came
+    from the syntactic fallback, not from a seen access, and reporting it as
+    resolved would launder a guess into a fact.
+    """
+    if decided_a and decided_b:
+        status = RESOLVED
+        detail = f"access kind from READ/WRITE events: {kind_a} vs {kind_b}"
+    elif decided_a or decided_b:
+        status = AMBIGUOUS
+        detail = (
+            "one side has access events, one uses the syntactic proxy: "
+            f"{kind_a} vs {kind_b}"
+        )
+    else:
+        status = AMBIGUOUS
+        detail = f"write/read decided syntactically: {kind_a} vs {kind_b}"
+    return _uncertain("ACCESS_KIND", decisive=True, status=status, detail=detail)
+
+
 def _race_fact_index(race_facts: Mapping[str, Any] | None) -> dict[str, Any]:
     """Index shared race facts without recomputing lock state."""
     if not race_facts:
@@ -2987,6 +3032,11 @@ def _race_fact_index(race_facts: Mapping[str, Any] | None) -> dict[str, Any]:
     protects: dict[str, set[str]] = {}
     same: dict[frozenset[str], frozenset[str]] = {}
     different: set[frozenset[str]] = set()
+    # The producer's DIFFERENT_LOCK `unprotected` flag is kept so the
+    # protection state can quote the fact rather than re-deriving it from an
+    # empty held-lockset: one pair may hold two distinct locks (no common
+    # protection, `unprotected=False`) while another holds none on one side.
+    different_unprotected: dict[frozenset[str], bool] = {}
     # (access_event_id, lock) pairs the producer could not prove fully covered:
     # an UNLOCK_OMITTED_ON_PATH means the lock may not be held on every path, so
     # it cannot expected to serialize the access (PAIR-02's coverage condition).
@@ -3013,11 +3063,16 @@ def _race_fact_index(race_facts: Mapping[str, Any] | None) -> dict[str, Any]:
             same[pair] = frozenset(str(lock) for lock in relation.get("locks") or ())
         elif kind == "DIFFERENT_LOCK":
             different.add(pair)
+            different_unprotected[pair] = (
+                different_unprotected.get(pair, False)
+                or bool(relation.get("unprotected"))
+            )
     return {
         "accesses": accesses,
         "protects": protects,
         "same": same,
         "different": different,
+        "different_unprotected": different_unprotected,
         "omitted": omitted,
     }
 
@@ -3025,23 +3080,31 @@ def _race_fact_index(race_facts: Mapping[str, Any] | None) -> dict[str, Any]:
 def _race_bundle_protection(
     access_event_ids: Sequence[str], race_fact_index: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Return exact common protection for one side, otherwise ambiguous."""
+    """Return exact common protection for one side, otherwise ambiguous.
+
+    `complete` says whether every access has a lockset record with no
+    limitation. An incomplete side stays ambiguous and cannot be read as
+    unprotected: the pair helper needs to tell "the producer reports no common
+    lock" apart from "the producer could not see the whole side".
+    """
+    event_ids = tuple(access_event_ids)
     accesses = race_fact_index.get("accesses") or {}
     protects = race_fact_index.get("protects") or {}
-    if not access_event_ids or not accesses:
+    if not event_ids or not accesses:
         return {
             "status": AMBIGUOUS, "lock": "", "locks": (), "display": "",
-            "access_event_ids": tuple(access_event_ids),
+            "access_event_ids": event_ids, "complete": False, "limitations": (),
             "detail": "no shared access-lockset fact is available",
         }
     held_sets: list[set[str]] = []
     limitations: set[str] = set()
-    for event_id in access_event_ids:
+    for event_id in event_ids:
         record = accesses.get(event_id)
         if record is None:
             return {
                 "status": AMBIGUOUS, "lock": "", "locks": (), "display": "",
-                "access_event_ids": tuple(access_event_ids),
+                "access_event_ids": event_ids, "complete": False,
+                "limitations": tuple(sorted(limitations)),
                 "detail": f"access-lockset fact is missing for {event_id}",
             }
         limitations.update(str(item) for item in record.get("limitation") or () if item)
@@ -3054,20 +3117,22 @@ def _race_bundle_protection(
     if limitations:
         return {
             "status": AMBIGUOUS, "lock": "", "locks": (), "display": "",
-            "access_event_ids": tuple(access_event_ids),
+            "access_event_ids": event_ids, "complete": False,
+            "limitations": tuple(sorted(limitations)),
             "detail": "shared lock facts are limited: " + ", ".join(sorted(limitations)),
         }
     common = set.intersection(*held_sets) if held_sets else set()
     if not common:
         return {
             "status": AMBIGUOUS, "lock": "", "locks": (), "display": "",
-            "access_event_ids": tuple(access_event_ids),
+            "access_event_ids": event_ids, "complete": True, "limitations": (),
             "detail": "shared producer reports no exact common held lock",
         }
     locks = tuple(sorted(common))
     return {
         "status": RESOLVED, "lock": locks[0], "locks": locks,
-        "display": ", ".join(locks), "access_event_ids": tuple(access_event_ids),
+        "display": ", ".join(locks), "access_event_ids": event_ids,
+        "complete": True, "limitations": (),
         "detail": "held-lockset and PROTECTS agree for every access",
     }
 
@@ -3196,6 +3261,153 @@ def _race_bundle_same_lock(
     return True
 
 
+def _race_pair_protection(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+    race_fact_index: Mapping[str, Any],
+    *,
+    owner_a: str,
+    owner_b: str,
+    kind_a: str,
+    kind_b: str,
+    lock_modes: Mapping[tuple[str, str], frozenset[str]],
+) -> dict[str, Any]:
+    """The pair's PROTECTED / UNPROTECTED / UNKNOWN state.
+
+    PROTECTED needs the full same-lock proof: every cross-side access pair
+    carries a SAME_LOCK relation whose shared locks the producer also marks
+    PROTECTS, whose acquire modes exclude the two operations, and for which no
+    UNLOCK_OMITTED_ON_PATH was emitted. UNPROTECTED needs the same complete
+    facts plus an explicit DIFFERENT_LOCK relation for every cross-side pair --
+    an empty held-lockset or a missing relation is not evidence of lack of
+    protection. Everything incomplete is UNKNOWN, never a safe pair.
+    """
+    left_ids = tuple(left.get("access_event_ids") or ())
+    right_ids = tuple(right.get("access_event_ids") or ())
+    side_ids = tuple(sorted(set(left_ids) | set(right_ids)))
+    limitations = tuple(sorted(
+        {str(item) for item in left.get("limitations") or () if item}
+        | {str(item) for item in right.get("limitations") or () if item}
+    ))
+
+    def result(
+        state: str,
+        detail: str,
+        *,
+        relations: tuple[str, ...] = (),
+        locks: Sequence[str] = (),
+        unprotected: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "state": state,
+            "relations": relations,
+            "locks": tuple(locks),
+            "access_event_ids": side_ids,
+            "limitations": limitations,
+            "unprotected": unprotected,
+            "display": ", ".join(locks),
+            "detail": detail,
+        }
+
+    if not left.get("complete") or not right.get("complete"):
+        incomplete = [
+            f"{label}: {side.get('detail', 'lock facts are incomplete')}"
+            for label, side in (("left", left), ("right", right))
+            if not side.get("complete")
+        ]
+        return result(
+            PROTECTION_UNKNOWN,
+            "access-lockset facts are incomplete (" + "; ".join(incomplete) + ")",
+        )
+    if limitations:
+        return result(
+            PROTECTION_UNKNOWN,
+            "shared lock facts are limited: " + ", ".join(limitations),
+        )
+    omitted = race_fact_index.get("omitted") or set()
+    omitted_hits = sorted(
+        (event_id, str(lock))
+        for event_id, lock in omitted
+        if event_id in set(side_ids)
+    )
+    if omitted_hits:
+        return result(
+            PROTECTION_UNKNOWN,
+            "UNLOCK_OMITTED_ON_PATH leaves coverage unproven: "
+            + ", ".join(f"{event_id}/{lock}" for event_id, lock in omitted_hits),
+        )
+    cross_pairs = {
+        frozenset((left_id, right_id))
+        for left_id in left_ids
+        for right_id in right_ids
+        if left_id != right_id
+    }
+    if not cross_pairs:
+        return result(
+            PROTECTION_UNKNOWN,
+            "no cross-side access pair to compare",
+        )
+    same = race_fact_index.get("same") or {}
+    different = race_fact_index.get("different_unprotected") or {}
+    same_pairs = cross_pairs & set(same)
+    different_pairs = cross_pairs & set(different)
+    unmentioned = cross_pairs - same_pairs - different_pairs
+    if unmentioned:
+        return result(
+            PROTECTION_UNKNOWN,
+            "no SAME_LOCK/DIFFERENT_LOCK relation for "
+            + ", ".join("/".join(sorted(pair)) for pair in sorted(unmentioned)),
+        )
+    if same_pairs and different_pairs:
+        return result(
+            PROTECTION_UNKNOWN,
+            "SAME_LOCK and DIFFERENT_LOCK disagree on the same access pair",
+            relations=("SAME_LOCK", "DIFFERENT_LOCK"),
+        )
+    if different_pairs:
+        if different_pairs != cross_pairs:
+            return result(
+                PROTECTION_UNKNOWN,
+                "only part of the cross-side access pairs carry DIFFERENT_LOCK",
+                relations=("DIFFERENT_LOCK",),
+            )
+        unprotected = any(bool(different[pair]) for pair in different_pairs)
+        detail = "producer emits DIFFERENT_LOCK for every cross-side access pair"
+        if unprotected:
+            detail += " with unprotected=true"
+        return result(
+            PROTECTION_UNPROTECTED, detail,
+            relations=("DIFFERENT_LOCK",), unprotected=unprotected,
+        )
+    if same_pairs != cross_pairs:
+        return result(
+            PROTECTION_UNKNOWN,
+            "only part of the cross-side access pairs carry SAME_LOCK",
+            relations=("SAME_LOCK",),
+        )
+    if _race_bundle_same_lock(
+        left, right, race_fact_index,
+        owner_a=owner_a, owner_b=owner_b,
+        kind_a=kind_a, kind_b=kind_b, lock_modes=lock_modes,
+    ):
+        locks = tuple(sorted(
+            set(left.get("locks") or ()) & set(right.get("locks") or ())
+        ))
+        if locks:
+            return result(
+                PROTECTION_PROTECTED,
+                "SAME_LOCK, PROTECTS, and acquire modes cover every cross-side "
+                "access pair",
+                relations=("SAME_LOCK", "PROTECTS"), locks=locks,
+            )
+    return result(
+        PROTECTION_UNKNOWN,
+        "SAME_LOCK is present but PROTECTS, acquire mode, or coverage does not "
+        "prove mutual exclusion",
+        relations=("SAME_LOCK",),
+    )
+
+
 def _touches_atomically(
     points: Mapping[str, Mapping[str, Any]],
     point_ids: Sequence[str],
@@ -3247,6 +3459,7 @@ def _race_candidate(
     decided_b: bool,
     protection_a: Mapping[str, Any],
     protection_b: Mapping[str, Any],
+    protection_state: Mapping[str, Any],
     points: Mapping[str, Mapping[str, Any]],
     names: Mapping[str, str] | None,
     spawn_index: Mapping[str, Any],
@@ -3260,29 +3473,30 @@ def _race_candidate(
         for point_id in sorted({*points_a, *points_b})
         if points[point_id]["event_type"] != "LOCK"
     )
+    protection_state_name = str(protection_state["state"])
+    protection_status = (
+        RESOLVED
+        if protection_state_name in (PROTECTION_PROTECTED, PROTECTION_UNPROTECTED)
+        else AMBIGUOUS
+    )
     uncertain = [
         _uncertain(
             "MAY_PARALLEL", decisive=True,
             detail=_may_parallel_detail(spawn_index, owner_a, owner_b, names),
         ),
         _uncertain(
-            "PROTECTED_BY", decisive=True, status=protection_a["status"],
+            "PROTECTED_BY", decisive=True, status=protection_status,
             method=_method_name(points[points_a[0]], names),
-            lock=protection_a["display"], detail=protection_a["detail"],
+            lock=protection_state.get("display", ""),
+            detail=protection_state["detail"],
         ),
         _uncertain(
-            "PROTECTED_BY", decisive=True, status=protection_b["status"],
+            "PROTECTED_BY", decisive=True, status=protection_status,
             method=_method_name(points[points_b[0]], names),
-            lock=protection_b["display"], detail=protection_b["detail"],
+            lock=protection_state.get("display", ""),
+            detail=protection_state["detail"],
         ),
-        _uncertain(
-            "ACCESS_KIND", decisive=True,
-            detail=(
-                f"access kind from READ/WRITE events: {kind_a} vs {kind_b}"
-                if decided_a and decided_b
-                else f"write/read decided syntactically: {kind_a} vs {kind_b}"
-            ),
-        ),
+        _access_kind_uncertainty(decided_a, decided_b, kind_a, kind_b),
     ]
     return Candidate(
         defect_key="1.1",
@@ -3353,6 +3567,17 @@ def _race_candidate(
             "access": {
                 owner_a: _access_summary(points, points_a, kind_a, decided_a),
                 owner_b: _access_summary(points, points_b, kind_b, decided_b),
+            },
+            # Additive representation of the pair's protection state. The
+            # producer's facts are quoted, not re-derived; `resolution_status`
+            # and the race publication rules are deliberately unchanged.
+            "protection_state": protection_state_name,
+            "protection_evidence": {
+                "relations": list(protection_state.get("relations") or ()),
+                "access_event_ids": list(protection_state.get("access_event_ids") or ()),
+                "locks": list(protection_state.get("locks") or ()),
+                "limitations": list(protection_state.get("limitations") or ()),
+                "unprotected": bool(protection_state.get("unprotected")),
             },
         },
     )
