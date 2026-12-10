@@ -151,6 +151,7 @@ def _run_query_specs(
     race_facts: Mapping[str, Any] | None = None,
     points: object | None = None,
     adjacency: object | None = None,
+    resolution_version: str = defect.RACE_RESOLUTION_LEGACY,
 ) -> tuple[list, list, bool, dict, dict]:
     """Run ``(query, kwargs)`` specs and merge their results.
 
@@ -175,6 +176,7 @@ def _run_query_specs(
             contracts=contract_table,
             race_facts=race_facts,
             points=points, adjacency=adjacency,
+            resolution_version=resolution_version,
             **extra,
         )
         results.append(one)
@@ -436,6 +438,7 @@ def query_defect_candidates(
     confidence_gate: float | None = defect.DEFAULT_CONFIDENCE_THRESHOLD,
     suppress_below: bool = True,
     allow_partial: bool = False,
+    resolution_version: str = defect.RACE_RESOLUTION_LEGACY,
 ) -> dict:
     """Run the ported defect queries over the cached derived graph.
 
@@ -472,6 +475,13 @@ def query_defect_candidates(
         raise AnalysisRequestError(
             "invalid_request",
             "--type and --category are mutually exclusive; specify exactly one",
+        )
+    if resolution_version not in (
+        defect.RACE_RESOLUTION_LEGACY, defect.RACE_RESOLUTION_V1,
+    ):
+        raise AnalysisRequestError(
+            "invalid_request",
+            f"unknown resolution_version: {resolution_version!r}",
         )
     category_specs = _expand_categories(category) if category else None
     root = Path(repo).resolve()
@@ -687,6 +697,7 @@ def query_defect_candidates(
                 contract_table=contract_table, signatures=signatures,
                 race_facts=race_facts,
                 points=shared_points, adjacency=shared_adjacency,
+                resolution_version=resolution_version,
             )
             query = "category " + category + " (" + ", ".join(
                 dict.fromkeys(name for name, _ in specs)) + ")"
@@ -699,6 +710,7 @@ def query_defect_candidates(
                 contract_table=contract_table, signatures=signatures,
                 race_facts=race_facts,
                 points=shared_points, adjacency=shared_adjacency,
+                resolution_version=resolution_version,
             )
             query = "all (" + ", ".join(SUPPORTED_DEFECT_QUERIES) + ")"
         else:
@@ -709,6 +721,7 @@ def query_defect_candidates(
                     max_candidates=max_candidates, names=names,
                     callees=contract_table, signatures=signatures,
                     contracts=contract_table, race_facts=race_facts,
+                    resolution_version=resolution_version,
                 )
             except ValueError as error:
                 raise AnalysisRequestError(

@@ -366,6 +366,16 @@ SYNCHRONIZATION_EVENTS = frozenset({"LOCK", "UNLOCK", "ATOMIC"})
 MAY_PARALLEL_MAY = "MAY"
 MAY_PARALLEL_NOT = "NOT"
 MAY_PARALLEL_UNKNOWN = "UNKNOWN"
+
+# Phase 2B B-lite (DEV-02). The formal resolution is additive and gated:
+# "legacy" reproduces the pre-2B output exactly; the v1 value enables
+# per-access-pair resolution and publication. The gate defaults to legacy.
+RACE_RESOLUTION_LEGACY = "legacy"
+RACE_RESOLUTION_V1 = "race_may_parallel_v1"
+RACE_ACCESS_CONFLICT = "CONFLICT"
+RACE_ACCESS_NO_CONFLICT = "NO_CONFLICT"
+RACE_ACCESS_UNKNOWN = "UNKNOWN"
+_MAX_SHADOW_PAIRS = 64
 _JOIN_TERMINATE_NAMES = frozenset({
     "pthread_join", "thrd_join", "join", "WaitForSingleObject",
 })
@@ -2597,6 +2607,7 @@ def race_condition(
     race_facts: Mapping[str, Any] | None = None,
     points: Points | None = None,
     adjacency: Adjacency | None = None,
+    resolution_version: str = RACE_RESOLUTION_LEGACY,
 ) -> DefectQueryResult:
     """One object touched by two methods, at least one touch a write, where the
     graph cannot show the two touches are ordered or protected.
@@ -2637,6 +2648,12 @@ def race_condition(
     by spelling, exactly as before, because a cross-file global is the most
     important shared state this query can see.
     """
+    if resolution_version not in (RACE_RESOLUTION_LEGACY, RACE_RESOLUTION_V1):
+        raise ValueError(
+            f"unknown race resolution_version: {resolution_version!r}; "
+            f"known: {RACE_RESOLUTION_LEGACY!r}, {RACE_RESOLUTION_V1!r}"
+        )
+    resolution_v1 = resolution_version == RACE_RESOLUTION_V1
     points, adjacency = _published_graph(events, edges, points, adjacency)
     race_fact_index = _race_fact_index(race_facts)
     # The synchronization facilities, by identity. Subtracting them by spelling
@@ -2705,6 +2722,9 @@ def race_condition(
 
     candidates: list[Candidate] = []
     shadow_records: list[dict[str, Any]] = []
+    resolution_counts: Counter = Counter()
+    pair_resolution_counts: Counter = Counter()
+    filtered_by: Counter = Counter()
     read_read_pairs = 0
     disqualified_atomic = 0
     disqualified_same_lock = 0
@@ -2810,6 +2830,7 @@ def race_condition(
                 shadow = _may_parallel_shadow(
                     lifecycle_index, points, owner_a, owner_b,
                     shadow_accesses_a, shadow_accesses_b,
+                    collect_pairs=resolution_v1,
                 )
                 shadow_record = {
                     "subject": name,
@@ -2827,6 +2848,62 @@ def race_condition(
                     "legacy_disposition": "unknown",
                 }
                 shadow_records.append(shadow_record)
+
+                if resolution_v1:
+                    # Phase 2B B-lite: the shadow decides publication. The
+                    # legacy byte/handle filters below are intentionally not
+                    # consulted here (they are the F14/F15 false-NOT source);
+                    # read/read and atomic pairs are handled by the formal
+                    # per-pair resolution.
+                    kind_a, decided_a = _access_kind(points, methods[owner_a])
+                    kind_b, decided_b = _access_kind(points, methods[owner_b])
+                    atomic_a = _touches_atomically(
+                        points, methods[owner_a], key, identity=identity)
+                    atomic_b = _touches_atomically(
+                        points, methods[owner_b], key, identity=identity)
+                    if atomic_a and atomic_b:
+                        resolution_counts["filtered"] += 1
+                        filtered_by["atomic"] += 1
+                        shadow_record["legacy_disposition"] = "v1_filtered_atomic"
+                        continue
+                    protection_a = _race_bundle_protection(
+                        shadow_accesses_a, race_fact_index)
+                    protection_b = _race_bundle_protection(
+                        shadow_accesses_b, race_fact_index)
+                    resolution = _race_resolution_v1(
+                        points, owner_a, owner_b,
+                        shadow_accesses_a, shadow_accesses_b,
+                        shadow, race_fact_index, lock_modes,
+                    )
+                    pair_resolution_counts.update(resolution["pair_counts"])
+                    if resolution["state"] == "filtered":
+                        resolution_counts["filtered"] += 1
+                        filtered_by[resolution["reason"]] += 1
+                        shadow_record["legacy_disposition"] = "v1_filtered"
+                        continue
+                    resolution_counts[resolution["state"]] += 1
+                    shadow_record["legacy_disposition"] = "v1_published"
+                    if decided_a and decided_b:
+                        access_decided_pairs += 1
+                    else:
+                        access_proxy_pairs += 1
+                    protection_state = _race_pair_protection(
+                        protection_a, protection_b, race_fact_index,
+                        owner_a=owner_a, owner_b=owner_b,
+                        kind_a=kind_a, kind_b=kind_b, lock_modes=lock_modes,
+                    )
+                    candidates.append(
+                        _race_candidate(
+                            name, key, owner_a, owner_b,
+                            list(methods[owner_a]), list(methods[owner_b]),
+                            kind_a, kind_b, decided_a, decided_b,
+                            protection_a, protection_b, protection_state,
+                            points, names, spawn_index,
+                            resolution=resolution,
+                        )
+                    )
+                    continue
+
                 points_a, trim_a = _trim_pre_spawn_accesses(
                     owner_a, methods[owner_a], short_b, points, spawn_index,
                 )
@@ -3011,6 +3088,14 @@ def race_condition(
         "semantic_edges": sum(len(item) for item in adjacency.values()),
         "points_by_type": _points_by_type(points),
     }
+    if resolution_v1:
+        coverage["race_resolution_v1"] = {
+            "version": RACE_RESOLUTION_V1,
+            "gate": "on",
+            "pairs": dict(sorted(pair_resolution_counts.items())),
+            "candidates": dict(sorted(resolution_counts.items())),
+            "filtered_by": dict(sorted(filtered_by.items())),
+        }
     if bindings is not None:
         # The 5B composition's own accounting, absent from every pre-5B run:
         # how many candidates stand on a composed pair, how many arguments
@@ -3537,6 +3622,7 @@ def _race_candidate(
     points: Mapping[str, Mapping[str, Any]],
     names: Mapping[str, str] | None,
     spawn_index: Mapping[str, Any],
+    resolution: Mapping[str, Any] | None = None,
 ) -> Candidate:
     protected = sum(
         1 for protection in (protection_a, protection_b) if protection["status"] == RESOLVED
@@ -3547,17 +3633,50 @@ def _race_candidate(
         for point_id in sorted({*points_a, *points_b})
         if points[point_id]["event_type"] != "LOCK"
     )
-    protection_state_name = str(protection_state["state"])
+    resolution_v1 = resolution is not None
+    if resolution_v1:
+        protection_state_name = str(
+            resolution.get("protection") or PROTECTION_UNKNOWN)
+        resolution_state = str(resolution.get("state") or "ambiguous")
+        may_value = str(resolution.get("may_parallel") or MAY_PARALLEL_UNKNOWN)
+        access_value = str(resolution.get("access") or RACE_ACCESS_UNKNOWN)
+        may_status = (
+            RESOLVED if may_value in (MAY_PARALLEL_MAY, MAY_PARALLEL_NOT)
+            else AMBIGUOUS
+        )
+        access_status = (
+            RESOLVED if access_value == RACE_ACCESS_CONFLICT else AMBIGUOUS
+        )
+    else:
+        protection_state_name = str(protection_state["state"])
+        resolution_state = AMBIGUOUS
+        may_value = ""
+        access_value = ""
+        may_status = AMBIGUOUS
+        access_status = AMBIGUOUS
     protection_status = (
         RESOLVED
         if protection_state_name in (PROTECTION_PROTECTED, PROTECTION_UNPROTECTED)
         else AMBIGUOUS
     )
+    may_fact = _uncertain(
+        "MAY_PARALLEL", decisive=True,
+        status=may_status,
+        detail=_may_parallel_detail(spawn_index, owner_a, owner_b, names),
+    )
+    if resolution_v1:
+        may_fact["value"] = may_value
+    if resolution_v1:
+        access_fact = _uncertain(
+            "ACCESS_KIND", decisive=True, status=access_status,
+            value=access_value,
+            detail=f"per-pair access resolution: {access_value}",
+        )
+    else:
+        access_fact = _access_kind_uncertainty(
+            decided_a, decided_b, kind_a, kind_b)
     uncertain = [
-        _uncertain(
-            "MAY_PARALLEL", decisive=True,
-            detail=_may_parallel_detail(spawn_index, owner_a, owner_b, names),
-        ),
+        may_fact,
         _uncertain(
             "PROTECTED_BY", decisive=True, status=protection_status,
             method=_method_name(points[points_a[0]], names),
@@ -3570,7 +3689,7 @@ def _race_candidate(
             lock=protection_state.get("display", ""),
             detail=protection_state["detail"],
         ),
-        _access_kind_uncertainty(decided_a, decided_b, kind_a, kind_b),
+        access_fact,
     ]
     return Candidate(
         defect_key="1.1",
@@ -3607,7 +3726,10 @@ def _race_candidate(
         # `int n` in `f` and `int n` in `g` was a candidate on redis-50 and is
         # two variables here, so the id has to move with the object.
         discriminator=f"{identity_key}|{min(owner_a, owner_b)}|{max(owner_a, owner_b)}",
-        resolution_status=AMBIGUOUS,
+        resolution_status=(
+            RESOLVED if resolution_v1 and resolution_state == "resolved"
+            else AMBIGUOUS
+        ),
         confidence=RACE_CONFIDENCE[protected],
         facts=facts,
         uncertain_facts=tuple(uncertain),
@@ -3653,6 +3775,7 @@ def _race_candidate(
                 "limitations": list(protection_state.get("limitations") or ()),
                 "unprotected": bool(protection_state.get("unprotected")),
             },
+            **({"resolution": dict(resolution)} if resolution_v1 else {}),
         },
     )
 
@@ -4141,6 +4264,8 @@ def _may_parallel_shadow(
     owner_b: str,
     access_ids_a: Sequence[str],
     access_ids_b: Sequence[str],
+    *,
+    collect_pairs: bool = False,
 ) -> dict[str, Any]:
     cfg: _LifecycleCfg = index["cfg"]
     workers_a = index["by_entry"].get(owner_a, [])
@@ -4149,6 +4274,9 @@ def _may_parallel_shadow(
     spawners_b = index["by_owner"].get(owner_b, [])
     evidence: list[dict[str, Any]] = []
     pair_states: list[tuple[str, str]] = []
+    pair_records: list[dict[str, Any]] = []
+    pair_counts: Counter = Counter()
+    pair_status: dict[tuple[str, str], tuple[str, str]] = {}
     for left_id in access_ids_a:
         for right_id in access_ids_b:
             state = MAY_PARALLEL_UNKNOWN
@@ -4156,12 +4284,14 @@ def _may_parallel_shadow(
             left_generations: list[dict[str, Any]] = []
             right_generations: list[dict[str, Any]] = []
             if workers_a and workers_b:
+                generation_states: list[tuple[str, str]] = []
                 for left in workers_a:
                     for right in workers_b:
                         left_generations.append(_generation_brief(left))
                         right_generations.append(_generation_brief(right))
                         state, reason = _shadow_worker_worker(
                             cfg, left, right)
+                        generation_states.append((state, reason))
                         pair_states.append((state, reason))
                         _append_shadow_evidence(evidence, {
                             "left": left_id, "right": right_id,
@@ -4171,6 +4301,23 @@ def _may_parallel_shadow(
                         })
                         left_generations = []
                         right_generations = []
+                pair_state, pair_reason = _aggregate_shadow(generation_states)
+                if collect_pairs:
+                    pair_counts[pair_state] += 1
+                    pair_status[(left_id, right_id)] = (pair_state, pair_reason)
+                    if len(pair_records) < _MAX_SHADOW_PAIRS:
+                        pair_records.append({
+                            "left": left_id, "right": right_id,
+                            "state": pair_state, "reason": pair_reason,
+                            "left_generations": [
+                                _generation_brief(g)
+                                for g in workers_a
+                            ],
+                            "right_generations": [
+                                _generation_brief(g)
+                                for g in workers_b
+                            ],
+                        })
                 continue
             if workers_a and spawners_b:
                 generation_states: list[tuple[str, str]] = []
@@ -4183,6 +4330,22 @@ def _may_parallel_shadow(
                         cfg, generation, owner_b, right_id))
                 state, reason = _aggregate_shadow(generation_states)
                 pair_states.extend(generation_states)
+                if collect_pairs:
+                    pair_counts[state] += 1
+                    pair_status[(left_id, right_id)] = (state, reason)
+                    if len(pair_records) < _MAX_SHADOW_PAIRS:
+                        pair_records.append({
+                            "left": left_id, "right": right_id,
+                            "state": state, "reason": reason,
+                            "left_generations": [
+                                _generation_brief(generation)
+                                for generation in workers_a
+                            ],
+                            "right_generations": [
+                                _generation_brief(generation)
+                                for generation in spawners_b
+                            ],
+                        })
                 _append_shadow_evidence(evidence, {
                     "left": left_id, "right": right_id,
                     "state": state, "reason": reason,
@@ -4207,6 +4370,22 @@ def _may_parallel_shadow(
                         cfg, generation, owner_a, left_id))
                 state, reason = _aggregate_shadow(generation_states)
                 pair_states.extend(generation_states)
+                if collect_pairs:
+                    pair_counts[state] += 1
+                    pair_status[(left_id, right_id)] = (state, reason)
+                    if len(pair_records) < _MAX_SHADOW_PAIRS:
+                        pair_records.append({
+                            "left": left_id, "right": right_id,
+                            "state": state, "reason": reason,
+                            "left_generations": [
+                                _generation_brief(generation)
+                                for generation in spawners_a
+                            ],
+                            "right_generations": [
+                                _generation_brief(generation)
+                                for generation in workers_b
+                            ],
+                        })
                 _append_shadow_evidence(evidence, {
                     "left": left_id, "right": right_id,
                     "state": state, "reason": reason,
@@ -4221,6 +4400,22 @@ def _may_parallel_shadow(
                 })
                 continue
             pair_states.append((state, reason))
+            if collect_pairs:
+                pair_counts[state] += 1
+                pair_status[(left_id, right_id)] = (state, reason)
+                if len(pair_records) < _MAX_SHADOW_PAIRS:
+                    pair_records.append({
+                        "left": left_id, "right": right_id,
+                        "state": state, "reason": reason,
+                        "left_generations": [
+                            _generation_brief(generation)
+                            for generation in workers_a
+                        ],
+                        "right_generations": [
+                            _generation_brief(generation)
+                            for generation in workers_b
+                        ],
+                    })
             _append_shadow_evidence(evidence, {
                 "left": left_id, "right": right_id,
                 "state": state, "reason": reason,
@@ -4235,7 +4430,7 @@ def _may_parallel_shadow(
             })
     state, reason = _aggregate_shadow(pair_states)
     counts = Counter(state for state, _reason in pair_states)
-    return {
+    result = {
         "state": state,
         "reason": reason,
         "pair_states": {
@@ -4244,6 +4439,350 @@ def _may_parallel_shadow(
             MAY_PARALLEL_UNKNOWN: counts.get(MAY_PARALLEL_UNKNOWN, 0),
         },
         "evidence": evidence,
+    }
+    if collect_pairs:
+        result["pairs"] = pair_records
+        result["pair_status"] = pair_status
+        result["pair_counts"] = {
+            "total": sum(pair_counts.values()),
+            MAY_PARALLEL_MAY: pair_counts.get(MAY_PARALLEL_MAY, 0),
+            MAY_PARALLEL_NOT: pair_counts.get(MAY_PARALLEL_NOT, 0),
+            MAY_PARALLEL_UNKNOWN: pair_counts.get(MAY_PARALLEL_UNKNOWN, 0),
+        }
+        result["pairs_truncated"] = (
+            sum(pair_counts.values()) > len(pair_records)
+        )
+    return result
+
+
+def _access_pair_state(
+    points: Mapping[str, Mapping[str, Any]], left_id: str, right_id: str,
+) -> str:
+    """READ/WRITE state of one cross access pair (Phase 2B).
+
+    A pair is CONFLICT only when both endpoints are real access events and at
+    least one is a WRITE. Two READs are NO_CONFLICT; anything else (a proxy
+    ALLOC/RELEASE point, a missing point, an unrelated event) is UNKNOWN and
+    must not be read as either side of the race question.
+    """
+    left = points.get(left_id)
+    right = points.get(right_id)
+    if left is None or right is None:
+        return RACE_ACCESS_UNKNOWN
+    left_type = left.get("event_type")
+    right_type = right.get("event_type")
+    if left_type not in RACE_ACCESS_EVENTS or right_type not in RACE_ACCESS_EVENTS:
+        return RACE_ACCESS_UNKNOWN
+    if left_type == "READ" and right_type == "READ":
+        return RACE_ACCESS_NO_CONFLICT
+    return RACE_ACCESS_CONFLICT
+
+
+def _race_pair_protection_v1(
+    left_id: str,
+    right_id: str,
+    race_fact_index: Mapping[str, Any],
+    *,
+    owner_a: str,
+    owner_b: str,
+    kind_a: str,
+    kind_b: str,
+    lock_modes: Mapping[tuple[str, str], frozenset[str]],
+) -> dict[str, Any]:
+    """Per-access-pair PROTECTED / UNPROTECTED / UNKNOWN (Phase 2B).
+
+    This is the pair-level counterpart of ``_race_pair_protection``. It reads
+    the same producer facts, but it never lets one pair's SAME_LOCK answer for
+    another pair: a pair with no SAME_LOCK / DIFFERENT_LOCK relation is
+    UNKNOWN, and a pair whose facts carry a limitation is UNKNOWN. An empty
+    held-lockset is never UNPROTECTED; only an explicit DIFFERENT_LOCK is.
+    """
+    accesses = race_fact_index.get("accesses") or {}
+    left = accesses.get(left_id)
+    right = accesses.get(right_id)
+    if left is None or right is None:
+        return {
+            "state": PROTECTION_UNKNOWN, "relations": (), "locks": (),
+            "limitations": (), "detail": "access-lockset fact is missing",
+        }
+    limitations = tuple(sorted({
+        str(item)
+        for item in (
+            list(left.get("limitation") or ())
+            + list(right.get("limitation") or ())
+        )
+        if item
+    }))
+    if limitations:
+        return {
+            "state": PROTECTION_UNKNOWN, "relations": (), "locks": (),
+            "limitations": limitations,
+            "detail": "shared lock facts are limited: " + ", ".join(limitations),
+        }
+    omitted = race_fact_index.get("omitted") or set()
+    omitted_hits = sorted(
+        (event_id, str(lock))
+        for event_id, lock in omitted
+        if event_id in (left_id, right_id)
+    )
+    if omitted_hits:
+        return {
+            "state": PROTECTION_UNKNOWN, "relations": (), "locks": (),
+            "limitations": (),
+            "detail": "UNLOCK_OMITTED_ON_PATH leaves coverage unproven",
+        }
+    pair = frozenset((left_id, right_id))
+    same = race_fact_index.get("same") or {}
+    different = race_fact_index.get("different") or {}
+    if pair in same and pair in different:
+        return {
+            "state": PROTECTION_UNKNOWN,
+            "relations": ("SAME_LOCK", "DIFFERENT_LOCK"), "locks": (),
+            "limitations": (),
+            "detail": "SAME_LOCK and DIFFERENT_LOCK disagree on the pair",
+        }
+    if pair in different:
+        return {
+            "state": PROTECTION_UNPROTECTED,
+            "relations": ("DIFFERENT_LOCK",), "locks": (),
+            "limitations": (),
+            "detail": "producer emits DIFFERENT_LOCK for the pair",
+        }
+    shared = same.get(pair)
+    if shared:
+        protects = race_fact_index.get("protects") or {}
+        left_protects = set(protects.get(left_id) or ())
+        right_protects = set(protects.get(right_id) or ())
+        proven = [
+            str(lock) for lock in shared
+            if str(lock) in left_protects
+            and str(lock) in right_protects
+            and (left_id, str(lock)) not in omitted
+            and (right_id, str(lock)) not in omitted
+            and _lock_hold_excludes(
+                str(lock), owner_a, owner_b, kind_a, kind_b, lock_modes,
+            )
+        ]
+        if proven:
+            return {
+                "state": PROTECTION_PROTECTED,
+                "relations": ("SAME_LOCK", "PROTECTS"),
+                "locks": tuple(sorted(proven)), "limitations": (),
+                "detail": "SAME_LOCK and PROTECTS cover the pair",
+            }
+        return {
+            "state": PROTECTION_UNKNOWN,
+            "relations": ("SAME_LOCK",), "locks": (),
+            "limitations": (),
+            "detail": "SAME_LOCK present but PROTECTS/mode/coverage incomplete",
+        }
+    return {
+        "state": PROTECTION_UNKNOWN,
+        "relations": (), "locks": (), "limitations": (),
+        "detail": "no SAME_LOCK/DIFFERENT_LOCK relation for the pair",
+    }
+
+
+def _race_resolution_v1(
+    points: Mapping[str, Mapping[str, Any]],
+    owner_a: str,
+    owner_b: str,
+    access_ids_a: Sequence[str],
+    access_ids_b: Sequence[str],
+    shadow: Mapping[str, Any],
+    race_fact_index: Mapping[str, Any],
+    lock_modes: Mapping[tuple[str, str], frozenset[str]],
+) -> dict[str, Any]:
+    """Combine per-pair MAY/PROTECTION/ACCESS into a candidate resolution.
+
+    A candidate is resolved only when *every* pair that was not proved
+    ordered/protected/read-read is CERTAIN (MAY + UNPROTECTED + CONFLICT).
+    One CERTAIN pair never resolves a candidate that still has an UNRESOLVED
+    pair; one UNRESOLVED pair keeps the candidate ambiguous.
+    """
+    shadow_pairs = {
+        (str(record.get("left")), str(record.get("right"))): record
+        for record in shadow.get("pairs") or ()
+    }
+    shadow_status = shadow.get("pair_status") or {}
+    if access_ids_a and access_ids_b:
+        pairs: list[tuple[str | None, str | None]] = [
+            (left, right) for left in access_ids_a for right in access_ids_b
+        ]
+    elif access_ids_a:
+        pairs = [(left, None) for left in access_ids_a]
+    elif access_ids_b:
+        pairs = [(None, right) for right in access_ids_b]
+    else:
+        pairs = [(None, None)]
+
+    counts: Counter = Counter()
+    active_may_counts: Counter = Counter()
+    active_protection_counts: Counter = Counter()
+    active_access_counts: Counter = Counter()
+    records: list[dict[str, Any]] = []
+    witness_access: list[str] = []
+    witness_spawns: list[str] = []
+    witness_joins: list[str] = []
+    witness_relations: set[str] = set()
+    witness_locks: set[str] = set()
+    limitations: set[str] = set()
+
+    for left_id, right_id in pairs:
+        counts["total"] += 1
+        if left_id is None or right_id is None:
+            may_state, may_reason = MAY_PARALLEL_UNKNOWN, "access_side_missing"
+            protection = {
+                "state": PROTECTION_UNKNOWN, "relations": (), "locks": (),
+                "limitations": (), "detail": "access side has no READ/WRITE event",
+            }
+            access_state = RACE_ACCESS_UNKNOWN
+        else:
+            status = shadow_status.get((left_id, right_id))
+            if status is None:
+                may_state, may_reason = MAY_PARALLEL_UNKNOWN, "no_shadow_pair"
+            else:
+                may_state = str(status[0] or MAY_PARALLEL_UNKNOWN)
+                may_reason = str(status[1] or "unknown")
+            shadow_record = shadow_pairs.get((left_id, right_id))
+            left = points.get(left_id) or {}
+            right = points.get(right_id) or {}
+            kind_a = "write" if left.get("event_type") == "WRITE" else "read"
+            kind_b = "write" if right.get("event_type") == "WRITE" else "read"
+            protection = _race_pair_protection_v1(
+                left_id, right_id, race_fact_index,
+                owner_a=owner_a, owner_b=owner_b,
+                kind_a=kind_a, kind_b=kind_b, lock_modes=lock_modes,
+            )
+            access_state = _access_pair_state(points, left_id, right_id)
+            witness_access.extend([left_id, right_id])
+            if shadow_record is not None:
+                for generation in shadow_record.get("left_generations") or ():
+                    if generation.get("spawn"):
+                        witness_spawns.append(str(generation["spawn"]))
+                    if generation.get("join"):
+                        witness_joins.append(str(generation["join"]))
+                for generation in shadow_record.get("right_generations") or ():
+                    if generation.get("spawn"):
+                        witness_spawns.append(str(generation["spawn"]))
+                    if generation.get("join"):
+                        witness_joins.append(str(generation["join"]))
+        witness_relations.update(str(item) for item in protection.get("relations") or ())
+        witness_locks.update(str(item) for item in protection.get("locks") or ())
+        limitations.update(str(item) for item in protection.get("limitations") or ())
+        if protection.get("state") == PROTECTION_UNKNOWN:
+            detail = str(protection.get("detail") or "")
+            if detail:
+                limitations.add(detail)
+
+        if access_state == RACE_ACCESS_NO_CONFLICT:
+            counts["dropped_read_read"] += 1
+            disposition = "read_read"
+        elif may_state == MAY_PARALLEL_NOT:
+            counts["dropped_not"] += 1
+            disposition = "not"
+        elif protection.get("state") == PROTECTION_PROTECTED:
+            counts["dropped_protected"] += 1
+            disposition = "protected"
+        elif (
+            may_state == MAY_PARALLEL_MAY
+            and protection.get("state") == PROTECTION_UNPROTECTED
+            and access_state == RACE_ACCESS_CONFLICT
+        ):
+            counts["certain"] += 1
+            disposition = "certain"
+        else:
+            counts["unresolved"] += 1
+            if access_state == RACE_ACCESS_UNKNOWN:
+                counts["access_unknown"] += 1
+            disposition = "unresolved"
+        if disposition in ("certain", "unresolved"):
+            active_may_counts[may_state] += 1
+            active_protection_counts[
+                str(protection.get("state") or PROTECTION_UNKNOWN)
+            ] += 1
+            active_access_counts[access_state] += 1
+        if len(records) < _MAX_SHADOW_PAIRS:
+            records.append({
+                "left": left_id,
+                "right": right_id,
+                "may": may_state,
+                "may_reason": may_reason,
+                "protection": protection.get("state"),
+                "protection_detail": protection.get("detail", ""),
+                "access": access_state,
+                "disposition": disposition,
+            })
+
+    publish = counts["certain"] + counts["unresolved"] > 0
+    if not publish:
+        state = "filtered"
+        reason = "all_pairs_dropped" if counts["total"] else "no_pairs"
+    elif counts["unresolved"]:
+        state = "ambiguous"
+        reason = "unresolved_pairs"
+    else:
+        state = "resolved"
+        reason = "all_pairs_certain"
+
+    active_total = counts["certain"] + counts["unresolved"]
+    if not active_total:
+        may_aggregate = MAY_PARALLEL_UNKNOWN
+    elif active_may_counts.get(MAY_PARALLEL_UNKNOWN):
+        may_aggregate = MAY_PARALLEL_UNKNOWN
+    elif active_may_counts.get(MAY_PARALLEL_MAY):
+        may_aggregate = MAY_PARALLEL_MAY
+    elif active_may_counts.get(MAY_PARALLEL_NOT) == active_total:
+        may_aggregate = MAY_PARALLEL_NOT
+    else:
+        may_aggregate = MAY_PARALLEL_UNKNOWN
+
+    if not active_total:
+        protection_aggregate = PROTECTION_UNKNOWN
+    elif active_protection_counts.get(PROTECTION_UNKNOWN):
+        protection_aggregate = PROTECTION_UNKNOWN
+    elif active_protection_counts.get(PROTECTION_PROTECTED) == active_total:
+        protection_aggregate = PROTECTION_PROTECTED
+    elif active_protection_counts.get(PROTECTION_UNPROTECTED) == active_total:
+        protection_aggregate = PROTECTION_UNPROTECTED
+    else:
+        protection_aggregate = PROTECTION_UNKNOWN
+
+    if not active_total:
+        access_aggregate = RACE_ACCESS_UNKNOWN
+    elif active_access_counts.get(RACE_ACCESS_UNKNOWN):
+        access_aggregate = RACE_ACCESS_UNKNOWN
+    elif active_access_counts.get(RACE_ACCESS_CONFLICT):
+        access_aggregate = RACE_ACCESS_CONFLICT
+    else:
+        access_aggregate = RACE_ACCESS_NO_CONFLICT
+
+    return {
+        "version": RACE_RESOLUTION_V1,
+        "state": state,
+        "reason": reason,
+        "may_parallel": may_aggregate,
+        "protection": protection_aggregate,
+        "access": access_aggregate,
+        "pair_counts": {
+            "total": counts["total"],
+            "certain": counts["certain"],
+            "unresolved": counts["unresolved"],
+            "dropped_not": counts["dropped_not"],
+            "dropped_protected": counts["dropped_protected"],
+            "dropped_read_read": counts["dropped_read_read"],
+            "access_unknown": counts["access_unknown"],
+        },
+        "witness": {
+            "access_event_ids": sorted(set(witness_access))[:64],
+            "spawn_ids": sorted(set(witness_spawns))[:64],
+            "join_ids": sorted(set(witness_joins))[:64],
+            "relation_types": sorted(witness_relations),
+            "locks": sorted(witness_locks),
+        },
+        "limitations": sorted(limitations)[:16],
+        "pairs": records,
+        "pairs_truncated": counts["total"] > len(records),
     }
 
 
