@@ -734,6 +734,50 @@ def _cfg_rank(
     return rank
 
 
+def _opaque_before_access(
+    succ: Mapping[str, list[str]],
+    opaque_calls: frozenset[str],
+    reset_nodes: frozenset[str],
+) -> dict[str, bool]:
+    """Whether an opaque CALL may precede a point in the current lock interval.
+
+    This is a may analysis, separate from the held-lock taint: an opaque helper
+    can acquire a lock the producer did not model, so ``held_locks=[]`` alone is
+    not proof of absence of protection. A *fresh blocking acquisition* (or RAII
+    scope start) resets the interval: after an observed lock acquisition the
+    access is protected by that lock even if an earlier opaque call ran outside
+    the interval. A later release does not invent a new interval here; the
+    conservative may state is retained until the next acquisition.
+
+    The returned value is the state *before* each node, so an access that flows
+    into the opaque CALL itself is not marked by that CALL's own effect (the
+    signal call after a protected data write is the motivating case).
+    """
+    nodes = set(succ) | {_ENTRY, _EXIT}
+    preds: dict[str, set[str]] = {node: set() for node in nodes}
+    for source, targets in succ.items():
+        for target in targets:
+            preds.setdefault(target, set()).add(source)
+    before: dict[str, bool] = {node: False for node in nodes}
+    after: dict[str, bool] = {node: False for node in nodes}
+    changed = True
+    while changed:
+        changed = False
+        for node in nodes:
+            if node == _ENTRY:
+                continue
+            incoming = any(after[pred] for pred in preds.get(node, ()))
+            if incoming and not before[node]:
+                before[node] = True
+                changed = True
+            outgoing = False if node in reset_nodes else (
+                before[node] or node in opaque_calls)
+            if outgoing and not after[node]:
+                after[node] = True
+                changed = True
+    return before
+
+
 def _flow_successor(
     access: Mapping[str, Any], threaded: Mapping[str, Mapping[str, Any]],
     *, byte_spans: bool = True,
@@ -1070,6 +1114,16 @@ def build_access_lockset(
             opaque_calls=opaque_calls, raii_scopes=raii_scopes,
             source_entry=not legacy_call_limitations)
         cfg_rank = _cfg_rank(succ, threaded)
+        reset_nodes = frozenset(
+            eid for eid, event in threaded.items()
+            if event.get("event_type") == _LOCK
+            and (fact := lock_by_id.get(eid)) is not None
+            and fact["subject_exact"]
+            and fact["lock_identity"]
+            and (fact["raii"] or fact["acquire_kind"] == _ACQUIRE_BLOCKING)
+        )
+        opaque_before = _opaque_before_access(
+            succ, opaque_calls, reset_nodes)
 
         # Identity limitations remain method-level: they describe the lock fact
         # itself, not a particular CALL-crossing hold interval. With no additive
@@ -1136,7 +1190,19 @@ def build_access_lockset(
                     ):
                         tainted = tainted | tainted_out[nid]
             access_limitations = list(limitations)
-            if held & tainted:
+            opaque_open = opaque_before.get(
+                successor if successor is not None else _EXIT, False)
+            # An opaque call before the access can acquire a lock the producer
+            # did not model. With no held lock the old rule saw nothing to
+            # taint and reported the access as unprotected; that was the
+            # F09/F10 false-UNPROTECTED gap. A fresh observed blocking
+            # acquisition resets the interval, so an access protected by that
+            # lock is not marked by an earlier opaque call outside the interval.
+            # The access still stays unprotected when no opaque call precedes
+            # it (F01).
+            if ((held & tainted) or (not held and opaque_open)) and (
+                "cross_function_call" not in access_limitations
+            ):
                 access_limitations.append("cross_function_call")
             access_records.append(
                 _access_record(owner, owner_label, ev, held, access_limitations))
