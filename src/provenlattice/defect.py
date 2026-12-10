@@ -4610,9 +4610,9 @@ def _race_resolution_v1(
         pairs = [(None, None)]
 
     counts: Counter = Counter()
-    may_counts: Counter = Counter()
-    protection_counts: Counter = Counter()
-    access_counts: Counter = Counter()
+    active_may_counts: Counter = Counter()
+    active_protection_counts: Counter = Counter()
+    active_access_counts: Counter = Counter()
     records: list[dict[str, Any]] = []
     witness_access: list[str] = []
     witness_spawns: list[str] = []
@@ -4659,9 +4659,6 @@ def _race_resolution_v1(
                         witness_spawns.append(str(generation["spawn"]))
                     if generation.get("join"):
                         witness_joins.append(str(generation["join"]))
-        may_counts[may_state] += 1
-        protection_counts[str(protection.get("state") or PROTECTION_UNKNOWN)] += 1
-        access_counts[access_state] += 1
         witness_relations.update(str(item) for item in protection.get("relations") or ())
         witness_locks.update(str(item) for item in protection.get("locks") or ())
         limitations.update(str(item) for item in protection.get("limitations") or ())
@@ -4691,6 +4688,12 @@ def _race_resolution_v1(
             if access_state == RACE_ACCESS_UNKNOWN:
                 counts["access_unknown"] += 1
             disposition = "unresolved"
+        if disposition in ("certain", "unresolved"):
+            active_may_counts[may_state] += 1
+            active_protection_counts[
+                str(protection.get("state") or PROTECTION_UNKNOWN)
+            ] += 1
+            active_access_counts[access_state] += 1
         if len(records) < _MAX_SHADOW_PAIRS:
             records.append({
                 "left": left_id,
@@ -4714,33 +4717,34 @@ def _race_resolution_v1(
         state = "resolved"
         reason = "all_pairs_certain"
 
-    if not counts["total"]:
+    active_total = counts["certain"] + counts["unresolved"]
+    if not active_total:
         may_aggregate = MAY_PARALLEL_UNKNOWN
-    elif may_counts.get(MAY_PARALLEL_UNKNOWN):
+    elif active_may_counts.get(MAY_PARALLEL_UNKNOWN):
         may_aggregate = MAY_PARALLEL_UNKNOWN
-    elif may_counts.get(MAY_PARALLEL_MAY):
+    elif active_may_counts.get(MAY_PARALLEL_MAY):
         may_aggregate = MAY_PARALLEL_MAY
-    elif may_counts.get(MAY_PARALLEL_NOT) == counts["total"]:
+    elif active_may_counts.get(MAY_PARALLEL_NOT) == active_total:
         may_aggregate = MAY_PARALLEL_NOT
     else:
         may_aggregate = MAY_PARALLEL_UNKNOWN
 
-    if not counts["total"]:
+    if not active_total:
         protection_aggregate = PROTECTION_UNKNOWN
-    elif protection_counts.get(PROTECTION_UNKNOWN):
+    elif active_protection_counts.get(PROTECTION_UNKNOWN):
         protection_aggregate = PROTECTION_UNKNOWN
-    elif protection_counts.get(PROTECTION_PROTECTED) == counts["total"]:
+    elif active_protection_counts.get(PROTECTION_PROTECTED) == active_total:
         protection_aggregate = PROTECTION_PROTECTED
-    elif protection_counts.get(PROTECTION_UNPROTECTED) == counts["total"]:
+    elif active_protection_counts.get(PROTECTION_UNPROTECTED) == active_total:
         protection_aggregate = PROTECTION_UNPROTECTED
     else:
         protection_aggregate = PROTECTION_UNKNOWN
 
-    if not counts["total"]:
+    if not active_total:
         access_aggregate = RACE_ACCESS_UNKNOWN
-    elif access_counts.get(RACE_ACCESS_UNKNOWN):
+    elif active_access_counts.get(RACE_ACCESS_UNKNOWN):
         access_aggregate = RACE_ACCESS_UNKNOWN
-    elif access_counts.get(RACE_ACCESS_CONFLICT):
+    elif active_access_counts.get(RACE_ACCESS_CONFLICT):
         access_aggregate = RACE_ACCESS_CONFLICT
     else:
         access_aggregate = RACE_ACCESS_NO_CONFLICT
