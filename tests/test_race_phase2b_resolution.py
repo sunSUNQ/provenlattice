@@ -116,6 +116,52 @@ int main(void) {
 }
 """
 
+def _many_writes() -> str:
+    return "\n".join(
+        f"    shared_counter = {index};" for index in range(12)
+    )
+
+
+MANY_OVERLAPPING_WORKERS = (
+    "#include <pthread.h>\n"
+    "int shared_counter;\n"
+    "void *worker_a(void *arg) {\n"
+    "    (void)arg;\n"
+    + _many_writes()
+    + "\n    return 0;\n}\n"
+    "void *worker_b(void *arg) {\n"
+    "    (void)arg;\n"
+    + _many_writes()
+    + "\n    return 0;\n}\n"
+    "int main(void) {\n"
+    "    pthread_t a, b;\n"
+    "    pthread_create(&a, 0, worker_a, 0);\n"
+    "    pthread_create(&b, 0, worker_b, 0);\n"
+    "    pthread_join(a, 0);\n"
+    "    pthread_join(b, 0);\n"
+    "    return 0;\n"
+    "}\n"
+)
+
+MANY_ORDERED_WORKERS = (
+    "#include <pthread.h>\n"
+    "int shared_counter;\n"
+    "void *worker(void *arg) {\n"
+    "    (void)arg;\n"
+    + _many_writes()
+    + "\n    return 0;\n}\n"
+    "int main(void) {\n"
+    "    pthread_t a;\n"
+    "    pthread_create(&a, 0, worker, 0);\n"
+    "    pthread_join(a, 0);\n"
+    "    pthread_create(&a, 0, worker, 0);\n"
+    "    pthread_join(a, 0);\n"
+    + _many_writes()
+    + "\n    return 0;\n"
+    "}\n"
+)
+
+
 FIXTURES = {
     "F01": F01,
     "F02": F02,
@@ -276,6 +322,12 @@ class Phase2BResolutionTests(unittest.TestCase):
                     "left_generations": [], "right_generations": [],
                 },
             ],
+            "pair_status": {
+                ("a1", "b1"): ("MAY", "interval_overlap"),
+                ("a2", "b2"): ("UNKNOWN", "generation_unknown"),
+                ("a1", "b2"): ("NOT", "pre_spawn"),
+                ("a2", "b1"): ("NOT", "pre_spawn"),
+            },
         }
         index = {
             "accesses": {
@@ -300,6 +352,7 @@ class Phase2BResolutionTests(unittest.TestCase):
         self.assertEqual(resolution["pair_counts"]["unresolved"], 1)
 
         shadow["pairs"][1]["state"] = "MAY"
+        shadow["pair_status"][("a2", "b2")] = ("MAY", "interval_overlap")
         resolution = _race_resolution_v1(
             points, "A", "B", ("a1", "a2"), ("b1", "b2"),
             shadow, index, {},
@@ -346,6 +399,35 @@ class Phase2BResolutionTests(unittest.TestCase):
         try:
             with self.assertRaises(AnalysisRequestError):
                 _race(root, database, "not-a-version")
+        finally:
+            tmp.cleanup()
+
+    def test_more_than_audit_cap_all_certain_resolves(self):
+        root, database, tmp = _build(MANY_OVERLAPPING_WORKERS)
+        try:
+            env = _race(root, database, "race_may_parallel_v1")
+            self.assertEqual(len(env["candidates"]), 1)
+            candidate = env["candidates"][0]
+            self.assertEqual(candidate["resolution_status"], "resolved")
+            resolution = candidate["metadata"]["resolution"]
+            self.assertGreater(resolution["pair_counts"]["total"], 64)
+            self.assertEqual(
+                resolution["pair_counts"]["certain"],
+                resolution["pair_counts"]["total"],
+            )
+            self.assertTrue(resolution["pairs_truncated"])
+            self.assertLessEqual(len(resolution["pairs"]), 64)
+        finally:
+            tmp.cleanup()
+
+    def test_more_than_audit_cap_all_not_filters(self):
+        root, database, tmp = _build(MANY_ORDERED_WORKERS)
+        try:
+            env = _race(root, database, "race_may_parallel_v1")
+            self.assertEqual(len(env["candidates"]), 0)
+            coverage = env["coverage"]["race_resolution_v1"]
+            self.assertGreater(coverage["pairs"]["total"], 64)
+            self.assertEqual(coverage["candidates"].get("filtered"), 1)
         finally:
             tmp.cleanup()
 

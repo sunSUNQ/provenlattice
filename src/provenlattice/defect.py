@@ -4276,6 +4276,7 @@ def _may_parallel_shadow(
     pair_states: list[tuple[str, str]] = []
     pair_records: list[dict[str, Any]] = []
     pair_counts: Counter = Counter()
+    pair_status: dict[tuple[str, str], tuple[str, str]] = {}
     for left_id in access_ids_a:
         for right_id in access_ids_b:
             state = MAY_PARALLEL_UNKNOWN
@@ -4303,6 +4304,7 @@ def _may_parallel_shadow(
                 pair_state, pair_reason = _aggregate_shadow(generation_states)
                 if collect_pairs:
                     pair_counts[pair_state] += 1
+                    pair_status[(left_id, right_id)] = (pair_state, pair_reason)
                     if len(pair_records) < _MAX_SHADOW_PAIRS:
                         pair_records.append({
                             "left": left_id, "right": right_id,
@@ -4330,6 +4332,7 @@ def _may_parallel_shadow(
                 pair_states.extend(generation_states)
                 if collect_pairs:
                     pair_counts[state] += 1
+                    pair_status[(left_id, right_id)] = (state, reason)
                     if len(pair_records) < _MAX_SHADOW_PAIRS:
                         pair_records.append({
                             "left": left_id, "right": right_id,
@@ -4369,6 +4372,7 @@ def _may_parallel_shadow(
                 pair_states.extend(generation_states)
                 if collect_pairs:
                     pair_counts[state] += 1
+                    pair_status[(left_id, right_id)] = (state, reason)
                     if len(pair_records) < _MAX_SHADOW_PAIRS:
                         pair_records.append({
                             "left": left_id, "right": right_id,
@@ -4398,6 +4402,7 @@ def _may_parallel_shadow(
             pair_states.append((state, reason))
             if collect_pairs:
                 pair_counts[state] += 1
+                pair_status[(left_id, right_id)] = (state, reason)
                 if len(pair_records) < _MAX_SHADOW_PAIRS:
                     pair_records.append({
                         "left": left_id, "right": right_id,
@@ -4437,6 +4442,7 @@ def _may_parallel_shadow(
     }
     if collect_pairs:
         result["pairs"] = pair_records
+        result["pair_status"] = pair_status
         result["pair_counts"] = {
             "total": sum(pair_counts.values()),
             MAY_PARALLEL_MAY: pair_counts.get(MAY_PARALLEL_MAY, 0),
@@ -4598,6 +4604,7 @@ def _race_resolution_v1(
         (str(record.get("left")), str(record.get("right"))): record
         for record in shadow.get("pairs") or ()
     }
+    shadow_status = shadow.get("pair_status") or {}
     if access_ids_a and access_ids_b:
         pairs: list[tuple[str | None, str | None]] = [
             (left, right) for left in access_ids_a for right in access_ids_b
@@ -4631,12 +4638,13 @@ def _race_resolution_v1(
             }
             access_state = RACE_ACCESS_UNKNOWN
         else:
-            shadow_record = shadow_pairs.get((left_id, right_id))
-            if shadow_record is None:
+            status = shadow_status.get((left_id, right_id))
+            if status is None:
                 may_state, may_reason = MAY_PARALLEL_UNKNOWN, "no_shadow_pair"
             else:
-                may_state = str(shadow_record.get("state") or MAY_PARALLEL_UNKNOWN)
-                may_reason = str(shadow_record.get("reason") or "unknown")
+                may_state = str(status[0] or MAY_PARALLEL_UNKNOWN)
+                may_reason = str(status[1] or "unknown")
+            shadow_record = shadow_pairs.get((left_id, right_id))
             left = points.get(left_id) or {}
             right = points.get(right_id) or {}
             kind_a = "write" if left.get("event_type") == "WRITE" else "read"
