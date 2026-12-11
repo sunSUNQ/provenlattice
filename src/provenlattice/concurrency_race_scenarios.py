@@ -231,7 +231,8 @@ def build_race_scenarios(
     have_lockset = edges is not None and lock_facts is not None
     held_by_event: dict[str, list[str]] = {}
     if have_lockset:
-        lockset = build_access_lockset(events, edges, lock_facts)
+        lockset = build_access_lockset(
+            events, edges, lock_facts, include_relations=False)
         for record in lockset["access_locksets"]:
             held_by_event[record["access_event_id"]] = list(record["held_locks"])
 
