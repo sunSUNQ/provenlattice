@@ -980,6 +980,7 @@ def build_access_lockset(
     lock_facts: Iterable[Mapping[str, Any]] = (),
     call_callees: Mapping[tuple[str, str, int], str | None] | None = None,
     lock_free_callees: Iterable[str] = (),
+    include_relations: bool = True,
 ) -> dict[str, Any]:
     """Project a per-access held-lockset and lock identity relations (SUB-04/R4).
 
@@ -995,6 +996,12 @@ def build_access_lockset(
     missing, ambiguous, unresolved, indirect and unavailable targets remain
     opaque. Omitting these additive inputs therefore preserves the previous
     fail-closed call classification.
+
+    ``include_relations=False`` still builds the full ``access_locksets``
+    (held_locks, limitations and identities) but skips the relation projection
+    and its sort. It is intended only for callers that consume held-locksets
+    alone (the legacy competing-access path); the default ``True`` preserves
+    the complete historical output.
 
     The function is pure and deterministic. It never modifies the graph, never
     derives a new points-to or underlying relation, and never reports a locked
@@ -1206,28 +1213,29 @@ def build_access_lockset(
                 access_limitations.append("cross_function_call")
             access_records.append(
                 _access_record(owner, owner_label, ev, held, access_limitations))
-            for lock in sorted(held):
-                relations.append({
-                    "relation": "PROTECTS",
-                    "lock": lock,
-                    "access_event_id": eid,
-                    "owner": owner_label,
-                    "owner_symbol_id": owner,
-                })
-                # A RAII lock releases implicitly at its scope end, so "no
-                # explicit unlock on the path" is not a leak and must not
-                # surface as UNLOCK_OMITTED_ON_PATH.
-                if lock in raii_identities:
-                    continue
-                if _omits_unlock_on_path(successor, lock, succ, threaded, lock_by_id):
+            if include_relations:
+                for lock in sorted(held):
                     relations.append({
-                        "relation": "UNLOCK_OMITTED_ON_PATH",
+                        "relation": "PROTECTS",
                         "lock": lock,
                         "access_event_id": eid,
                         "owner": owner_label,
                         "owner_symbol_id": owner,
-                        "candidate_state": "ambiguous",
                     })
+                    # A RAII lock releases implicitly at its scope end, so "no
+                    # explicit unlock on the path" is not a leak and must not
+                    # surface as UNLOCK_OMITTED_ON_PATH.
+                    if lock in raii_identities:
+                        continue
+                    if _omits_unlock_on_path(successor, lock, succ, threaded, lock_by_id):
+                        relations.append({
+                            "relation": "UNLOCK_OMITTED_ON_PATH",
+                            "lock": lock,
+                            "access_event_id": eid,
+                            "owner": owner_label,
+                            "owner_symbol_id": owner,
+                            "candidate_state": "ambiguous",
+                        })
 
     # SAME_LOCK / DIFFERENT_LOCK over access pairs sharing one subject identity.
     by_subject: dict[str, list[dict[str, Any]]] = {}
@@ -1235,40 +1243,42 @@ def build_access_lockset(
         key = _subject_key(record)
         if key:
             by_subject.setdefault(key, []).append(record)
-    for key in sorted(by_subject):
-        group = sorted(
-            by_subject[key],
-            key=lambda rec: (rec["start_line"], rec["access_event_id"] or ""),
-        )
-        for i in range(len(group)):
-            for j in range(i + 1, len(group)):
-                left, right = group[i], group[j]
-                common = sorted(set(left["held_locks"]) & set(right["held_locks"]))
-                pair = [left["access_event_id"], right["access_event_id"]]
-                owners = sorted({left["owner"], right["owner"]})
-                if common:
-                    relations.append({
-                        "relation": "SAME_LOCK",
-                        "subject": key,
-                        "subject_decl": left["subject_decl"] or right["subject_decl"],
-                        "access_event_ids": pair,
-                        "owners": owners,
-                        "locks": common,
-                    })
-                else:
-                    relations.append({
-                        "relation": "DIFFERENT_LOCK",
-                        "subject": key,
-                        "subject_decl": left["subject_decl"] or right["subject_decl"],
-                        "access_event_ids": pair,
-                        "owners": owners,
-                        "unprotected": not left["held_locks"] or not right["held_locks"],
-                    })
+    if include_relations:
+        for key in sorted(by_subject):
+            group = sorted(
+                by_subject[key],
+                key=lambda rec: (rec["start_line"], rec["access_event_id"] or ""),
+            )
+            for i in range(len(group)):
+                for j in range(i + 1, len(group)):
+                    left, right = group[i], group[j]
+                    common = sorted(set(left["held_locks"]) & set(right["held_locks"]))
+                    pair = [left["access_event_id"], right["access_event_id"]]
+                    owners = sorted({left["owner"], right["owner"]})
+                    if common:
+                        relations.append({
+                            "relation": "SAME_LOCK",
+                            "subject": key,
+                            "subject_decl": left["subject_decl"] or right["subject_decl"],
+                            "access_event_ids": pair,
+                            "owners": owners,
+                            "locks": common,
+                        })
+                    else:
+                        relations.append({
+                            "relation": "DIFFERENT_LOCK",
+                            "subject": key,
+                            "subject_decl": left["subject_decl"] or right["subject_decl"],
+                            "access_event_ids": pair,
+                            "owners": owners,
+                            "unprotected": not left["held_locks"] or not right["held_locks"],
+                        })
 
     access_records.sort(key=lambda rec: (
         rec["owner_symbol_id"], rec["start_line"], rec["access_event_id"] or "",
     ))
-    relations.sort(key=_relation_sort_key)
+    if include_relations:
+        relations.sort(key=_relation_sort_key)
 
     relation_order = ("PROTECTS", "SAME_LOCK", "DIFFERENT_LOCK", "UNLOCK_OMITTED_ON_PATH")
     return {
