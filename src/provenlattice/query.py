@@ -11,6 +11,7 @@ from .evidence import Evidence, EvidenceBundle, QueryBudget, evidence_id, rank_e
 from .graph import StaleGraphError, graph_freshness
 from .orchestrator import AnalysisRequestError as _AnalysisRequestError
 from .overlay import GraphView
+from .resolver import logical_function_group
 from .storage import decode_row
 
 
@@ -19,6 +20,17 @@ CROSS_RELATIONS = {"DESCRIBES", "CONSTRAINS", "IMPLEMENTED_BY", "VERIFIED_BY",
                    "BELONGS_TO", "DOCUMENTS"}
 
 RAW_REFERENCE_MATCH_MODES = ("exact", "prefix", "substring")
+
+
+def _candidate_symbol_ids(row: dict) -> set[str]:
+    """The candidate symbol ids a raw reference records, decoded."""
+    candidates = row.get("candidate_symbols") or []
+    if isinstance(candidates, str):
+        try:
+            candidates = json.loads(candidates)
+        except (TypeError, ValueError):
+            return set()
+    return {str(candidate) for candidate in candidates if candidate}
 
 
 def _raw_name_clause(match: str, value: str) -> tuple[str, tuple]:
@@ -380,12 +392,188 @@ class GraphQuery:
         return self._result(result, started, evidence, query_type=direction, anchor=symbol)
 
     def get_callers(self, symbol: str, *, include_ambiguous: bool = False) -> dict:
-        result = self._neighbors(symbol, "CALLS", True)
+        started = time.perf_counter()
+        anchor, candidates = self._resolve_candidates(symbol)
+        if anchor is None:
+            result = self._result([], started, query_type="callers", anchor=symbol)
+        else:
+            language = str(anchor.get("language") or "")
+            c_family = (anchor.get("kind") in {"Function", "Method"}
+                        and language in {"c", "cpp"})
+            if not c_family:
+                result = self._neighbors(symbol, "CALLS", True)
+            else:
+                group, limitation = self._logical_function_group(anchor, candidates)
+                if len(group) <= 1 and not limitation:
+                    result = self._neighbors(symbol, "CALLS", True)
+                else:
+                    result = self._group_callers(
+                        anchor, group, limitation, started, symbol)
         if include_ambiguous:
             possible, pc_meta = self._possible_callers_strict(symbol)
             result["possible_callers"] = possible
             result["possible_callers_meta"] = pc_meta
         return result
+
+    def _logical_function_group(self, anchor: dict, candidates: list[dict]):
+        """The C/C++ decl/def group the callers anchor belongs to (#189).
+
+        Candidates from the symbol ladder cover the requested name; the
+        qualified-name query adds the declaration/definition siblings that a
+        `symbol:<id>` anchor would otherwise miss.
+        """
+        rows = self.view.query(
+            "Node", "SELECT * FROM nodes WHERE kind=? AND qualified_name=?",
+            (anchor.get("kind"), anchor.get("qualified_name")),
+            lambda row: row.get("kind") == anchor.get("kind")
+            and row.get("qualified_name") == anchor.get("qualified_name"),
+        )
+        return logical_function_group(anchor, [*candidates, *rows])
+
+    def _group_callers(
+        self, anchor: dict, group: list[dict], limitation: str,
+        started: float, symbol: str,
+    ) -> dict:
+        """Callers of every safe declaration/definition member, deduplicated.
+
+        Edge-derived callers keep their resolved provenance. Ambiguous CALLS
+        references are admitted only when *all* their candidates are members
+        of this group -- a call that also names an overload or a different
+        same-name function stays out (counted in the coverage block) instead
+        of being attributed to the wrong target.
+        """
+        group_by_id = {str(node["id"]): node for node in group}
+        group_ids = sorted(group_by_id)
+        edges: dict[str, dict] = {}
+        for target_id in group_ids:
+            for edge in self.view.query(
+                "Edge", "SELECT * FROM edges WHERE dst_id=? AND type='CALLS'",
+                (target_id,),
+                lambda row, target_id=target_id: (
+                    row.get("dst_id") == target_id and row.get("type") == "CALLS"),
+            ):
+                edges[str(edge["id"])] = edge
+        ordered_edges = sorted(
+            edges.values(),
+            key=lambda edge: (str(edge.get("src_id")), str(edge.get("dst_id")),
+                              str(edge.get("id"))),
+        )
+        caller_rows = {
+            str(row["id"]): row for row in self.view.by_ids(
+                "Node", (edge["src_id"] for edge in ordered_edges))
+        }
+        evidence_nodes = {
+            **{node_id: decode_row(row) for node_id, row in caller_rows.items()},
+            **{node_id: decode_row(row) for node_id, row in group_by_id.items()},
+        }
+        callers: dict[str, dict] = {}
+        evidence: list[Evidence] = []
+        evidence_ids: set[str] = set()
+
+        def add_evidence(item: Evidence) -> None:
+            if item.evidence_id not in evidence_ids:
+                evidence_ids.add(item.evidence_id)
+                evidence.append(item)
+
+        def caller_item(node: dict) -> dict:
+            item = callers.get(str(node["id"]))
+            if item is None:
+                item = decode_row(node)
+                item["relation"] = "CALLS"
+                item["caller_targets"] = []
+                item["caller_references"] = []
+                callers[str(node["id"])] = item
+            return item
+
+        for edge in ordered_edges:
+            node = caller_rows.get(str(edge.get("src_id")))
+            if node is None:
+                continue
+            item = caller_item(node)
+            target = str(edge.get("dst_id"))
+            if target not in item["caller_targets"]:
+                item["caller_targets"].append(target)
+                item["caller_targets"].sort()
+            decoded_edge = decode_row(edge)
+            metadata = decoded_edge.get("metadata") or {}
+            item["edge_metadata"] = metadata
+            item["caller_references"].append({
+                "raw_reference_id": metadata.get("raw_reference_id"),
+                "status": "resolved",
+                "resolution": metadata.get("resolution"),
+                "targets": [target],
+            })
+            add_evidence(self._edge_evidence(decoded_edge, evidence_nodes))
+
+        ambiguous = 0
+        skipped = 0
+        for row in self._ambiguous_group_references(group_ids):
+            candidate_ids = _candidate_symbol_ids(row)
+            hits = sorted(candidate_ids & set(group_ids))
+            if not hits:
+                continue
+            if candidate_ids - set(group_ids):
+                skipped += 1
+                continue
+            owners = self.view.by_ids("Node", [row.get("owner_symbol_id")])
+            if not owners:
+                skipped += 1
+                continue
+            owner = owners[0]
+            if owner.get("kind") not in {"Function", "Method"}:
+                skipped += 1
+                continue
+            item = caller_item(owner)
+            for target in hits:
+                if target not in item["caller_targets"]:
+                    item["caller_targets"].append(target)
+            item["caller_targets"].sort()
+            if not item.get("edge_metadata"):
+                item["edge_metadata"] = {
+                    "raw_reference_id": row.get("id"),
+                    "resolution": row.get("resolution_strategy"),
+                    "reference_status": "ambiguous",
+                }
+            item["caller_references"].append({
+                "raw_reference_id": row.get("id"),
+                "status": "ambiguous",
+                "resolution": row.get("resolution_strategy"),
+                "targets": hits,
+            })
+            add_evidence(self._raw_reference_evidence(decode_row(row)))
+            ambiguous += 1
+
+        data = sorted(
+            callers.values(),
+            key=lambda item: (str(item.get("qualified_name") or ""),
+                              str(item.get("id") or "")),
+        )
+        result = self._result(data, started, evidence, query_type="callers",
+                              anchor=symbol)
+        result["caller_group"] = {
+            "anchor": str(anchor["id"]),
+            "members": group_ids,
+            "limitation": limitation or None,
+            "ambiguous_references": ambiguous,
+            "skipped_ambiguous_references": skipped,
+        }
+        return result
+
+    def _ambiguous_group_references(self, group_ids: list[str]) -> list[dict]:
+        if not group_ids:
+            return []
+        clauses = " OR ".join("candidate_symbols LIKE ?" for _ in group_ids)
+        params = tuple(f"%{group_id}%" for group_id in group_ids)
+        wanted = set(group_ids)
+        return self.view.query(
+            "RawReference",
+            "SELECT * FROM raw_references WHERE reference_type='CALLS' "
+            f"AND status='ambiguous' AND ({clauses})",
+            params,
+            lambda row: row.get("reference_type") == "CALLS"
+            and row.get("status") == "ambiguous"
+            and bool(_candidate_symbol_ids(row) & wanted),
+        )
 
     def _possible_callers_strict(
         self, symbol: str, *, max_results: int = 200,

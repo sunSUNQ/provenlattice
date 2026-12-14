@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 import json
 import posixpath
+import re
 
 from .identity import edge_id, raw_reference_id
 from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
@@ -43,6 +44,222 @@ _EMPTY_CANDIDATES: list[str] = []
 _METADATA_CACHE_LIMIT = 2048
 _CANDIDATE_CACHE_LIMIT = 2048
 _SINGLETON_CACHE_LIMIT = 32768
+
+
+# ---------------------------------------------------------------------------
+# C/C++ logical function groups (#189)
+#
+# A prototype and a definition of one function are two graph nodes: their
+# signatures differ whenever the prototype omits a parameter name (`(int)` vs
+# `(int x)`). The resolver may therefore leave a call's raw reference
+# ambiguous across the declaration and the definition, while `callers` anchors
+# on the definition -- the call disappears. These helpers define the safe
+# subset that may be treated as one logical target. They deliberately mirror
+# the signature/linkage rules the cross-function call analysis already uses,
+# but live here so the query layer does not depend on a defect-analysis module.
+# ---------------------------------------------------------------------------
+
+_FUNCTION_KINDS = frozenset({"Function", "Method"})
+_C_FAMILY_LANGUAGES = frozenset({"c", "cpp"})
+_TYPE_WORDS = frozenset({
+    "void", "char", "short", "int", "long", "float", "double", "signed",
+    "unsigned", "bool", "_Bool", "wchar_t", "char8_t", "char16_t",
+    "char32_t", "const", "volatile", "restrict", "__restrict",
+    "struct", "class", "union", "enum", "typename", "auto",
+})
+_TAG_WORDS = frozenset({"struct", "class", "union", "enum"})
+
+
+def _node_value(node, name: str, default=None):
+    if isinstance(node, dict):
+        return node.get(name, default)
+    return getattr(node, name, default)
+
+
+def _node_metadata(node) -> dict:
+    metadata = _node_value(node, "metadata", {}) or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except (TypeError, ValueError):
+            return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _node_is_definition(node) -> bool:
+    return _node_metadata(node).get("definition") is True
+
+
+def _node_linkage(node) -> str:
+    return str(_node_metadata(node).get("linkage") or "")
+
+
+def _node_language(node) -> str:
+    return str(_node_value(node, "language", "") or "")
+
+
+def _split_top_level(text: str, separator: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for char in text:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        if char == separator and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
+def _parameter_type_key(parameter: str) -> str:
+    """A parameter's type spelling, without its name or default value."""
+    text = " ".join(parameter.split())
+    if "=" in text:
+        text = text.split("=", 1)[0].rstrip()
+    if not text:
+        return ""
+    match = re.match(r"^(.*?)([A-Za-z_]\w*)$", text)
+    if match is None:
+        return text
+    prefix, trailing = match.group(1), match.group(2)
+    if trailing in _TYPE_WORDS:
+        return text
+    if not any(re.search(rf"\b{re.escape(word)}\b", prefix) for word in _TYPE_WORDS):
+        return text
+    words = prefix.strip().split()
+    if words and words[-1] in _TAG_WORDS:
+        return text
+    return prefix.rstrip()
+
+
+def signature_compatibility_key(signature) -> str:
+    """Normalize a function signature for declaration/definition matching.
+
+    Parameter names and default values are dropped; types and the suffix
+    (`const`, ref qualifiers) are kept. Template parameter lists and shapes
+    the normalizer cannot prove equal are left as raw text, so they only match
+    an identical spelling and never merge two overloads by accident.
+    """
+    if not signature:
+        return ""
+    text = str(signature).strip()
+    open_index = text.find("(")
+    if open_index < 0:
+        return text
+    depth = 0
+    close_index = -1
+    for index in range(open_index, len(text)):
+        char = text[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                close_index = index
+                break
+    if close_index < 0:
+        return text
+    parameters = text[open_index + 1:close_index]
+    suffix = text[close_index + 1:]
+    if "<" in parameters or ">" in parameters:
+        return text
+    parts = _split_top_level(parameters, ",")
+    if len(parts) == 1 and parts[0].strip() == "void":
+        parts = []
+    normalized = [_parameter_type_key(part) for part in parts if part.strip()]
+    return f"({','.join(normalized)}){suffix.strip()}"
+
+
+def _node_relpath(node) -> str:
+    return str(_node_metadata(node).get("relative_path") or "").lower()
+
+
+def _is_header_node(node) -> bool:
+    return _node_relpath(node).endswith((".h", ".hh", ".hpp", ".hxx", ".inc"))
+
+
+def compatible_function_linkage(left, right) -> bool:
+    """Whether two C/C++ nodes may name the same linked function.
+
+    Same-file nodes always may (a static prototype and its definition).
+    Across files both sides must have external linkage; a missing linkage
+    fact or a `static` candidate keeps the group fail-closed. A `.h` file is
+    parsed under one frontend, so a C header consumed by a C++ file and a
+    declaration consumed by a C file are both language-cpp nodes; a
+    cross-language pair is therefore accepted only when one side is a header
+    -- two same-named source definitions in different languages are not
+    assumed to share a linker symbol.
+    """
+    left_file = _node_value(left, "file_id")
+    right_file = _node_value(right, "file_id")
+    if left_file and left_file == right_file:
+        return True
+    if _node_linkage(left) != "external" or _node_linkage(right) != "external":
+        return False
+    left_language = _node_language(left)
+    right_language = _node_language(right)
+    if not left_language or not right_language:
+        return False
+    if left_language == right_language:
+        return True
+    if {left_language, right_language} != {"c", "cpp"}:
+        return False
+    return _is_header_node(left) or _is_header_node(right)
+
+
+def logical_function_group(anchor, candidates) -> tuple[list, str]:
+    """The safe C/C++ declaration/definition group an anchor belongs to.
+
+    Members share kind, qualified name, a compatible signature and a
+    compatible linkage; overloads, unrelated same-name functions and
+    cross-TU statics are excluded. Returns *(members, limitation)*: the
+    limitation is a `;`-joined reason set for excluded candidates (empty when
+    the whole candidate set grouped cleanly). A group with more than one
+    definition is not safe to merge and falls back to the anchor with a
+    `multiple_definitions` limitation -- callers must fail closed instead of
+    inventing one target.
+    """
+    kind = _node_value(anchor, "kind")
+    if kind not in _FUNCTION_KINDS:
+        return [anchor], "not_function"
+    if _node_language(anchor) not in _C_FAMILY_LANGUAGES:
+        return [anchor], "not_c_family"
+    qualified_name = _node_value(anchor, "qualified_name")
+    expected = signature_compatibility_key(_node_value(anchor, "signature"))
+    if not expected:
+        return [anchor], "signature_unavailable"
+    members: dict[str, object] = {}
+    limitations: set[str] = set()
+    for candidate in (anchor, *candidates):
+        candidate_id = _node_value(candidate, "id")
+        if not candidate_id or candidate_id in members:
+            continue
+        if _node_value(candidate, "kind") != kind:
+            continue
+        if _node_value(candidate, "qualified_name") != qualified_name:
+            continue
+        if _node_language(candidate) not in _C_FAMILY_LANGUAGES:
+            limitations.add("language_incompatible")
+            continue
+        if signature_compatibility_key(
+                _node_value(candidate, "signature")) != expected:
+            limitations.add("signature_incompatible")
+            continue
+        if not compatible_function_linkage(anchor, candidate):
+            limitations.add("linkage_incompatible")
+            continue
+        members[candidate_id] = candidate
+    members.setdefault(_node_value(anchor, "id"), anchor)
+    if len([member for member in members.values()
+            if _node_is_definition(member)]) > 1:
+        return [anchor], "multiple_definitions"
+    ordered = sorted(members.values(), key=lambda node: str(_node_value(node, "id")))
+    return ordered, ";".join(sorted(limitations))
 
 
 @dataclass(slots=True)
