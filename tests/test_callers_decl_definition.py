@@ -1,0 +1,210 @@
+"""C/C++ callers across a declaration/definition pair (#189).
+
+A prototype and its definition are two graph nodes when the prototype omits a
+parameter name (`(int)` vs `(int x)`). The resolver keeps the call's raw
+reference ambiguous across both nodes, so a plain `get_callers` anchored on the
+definition used to lose every caller. These tests freeze the logical-group
+answer:
+
+* callers of a safe C/C++ declaration/definition group are returned once, with
+  the group targets and the ambiguous reference as provenance;
+* overloads, cross-TU statics and unrelated same-name functions are never
+  merged -- they stay fail-closed with a limitation;
+* a function with no sibling node keeps the legacy callers shape.
+"""
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from provenlattice.graph import full_index
+from provenlattice.query import GraphQuery
+
+
+def write(root: Path, relative: str, value: str) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value, encoding="utf-8")
+
+
+class CallersDeclDefinitionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "repo"
+        self.database = Path(self.temp.name) / "graph.db"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def build(self, files: dict[str, str]) -> None:
+        for relative, value in files.items():
+            write(self.root, relative, value)
+        full_index(self.root, self.database)
+
+    def callers(self, symbol: str, **kwargs) -> dict:
+        with GraphQuery(self.database) as query:
+            return query.get_callers(symbol, **kwargs)
+
+    def node_ids(self, name: str) -> list[str]:
+        with closing(sqlite3.connect(self.database)) as connection:
+            return [row[0] for row in connection.execute(
+                "SELECT id FROM nodes WHERE name=? ORDER BY id", (name,))]
+
+    def test_header_declaration_source_definition_third_file_caller(self) -> None:
+        self.build({
+            "src/api.h": "void timer_fn(int);\n",
+            "src/api.c": "void timer_fn(int x) { (void)x; }\n",
+            "src/caller.c": "void callit(void) { timer_fn(1); }\n",
+        })
+        result = self.callers("timer_fn")
+        self.assertEqual([item["qualified_name"] for item in result["data"]],
+                         ["callit"])
+        caller = result["data"][0]
+        self.assertEqual(caller["relation"], "CALLS")
+        group = result["caller_group"]
+        self.assertEqual(len(group["members"]), 2)
+        self.assertIsNone(group["limitation"])
+        self.assertEqual(group["ambiguous_references"], 1)
+        self.assertEqual(caller["caller_targets"], sorted(group["members"]))
+        self.assertEqual(
+            [reference["status"] for reference in caller["caller_references"]],
+            ["ambiguous"])
+        self.assertEqual(set(caller["caller_references"][0]["targets"]),
+                         set(group["members"]))
+        self.assertTrue(any(
+            item.get("relation") == "CALLS"
+            and item.get("metadata", {}).get("resolution_status") == "ambiguous"
+            for item in result["evidence"]))
+
+        # Either end of the group is a valid anchor for the same caller.
+        for symbol_id in self.node_ids("timer_fn"):
+            by_id = self.callers(symbol_id)
+            self.assertEqual(
+                [item["qualified_name"] for item in by_id["data"]], ["callit"])
+            self.assertEqual(len(by_id["data"]), 1)
+
+    def test_same_file_prototype_definition_caller(self) -> None:
+        self.build({
+            "src/a.c": (
+                "void f(int);\n"
+                "void f(int x) { (void)x; }\n"
+                "void use(void) { f(1); }\n"
+            ),
+        })
+        result = self.callers("f")
+        self.assertEqual([item["qualified_name"] for item in result["data"]],
+                         ["use"])
+        self.assertEqual(len(result["caller_group"]["members"]), 2)
+        self.assertEqual(result["caller_group"]["ambiguous_references"], 1)
+
+    def test_pointer_spacing_in_signature_is_equivalent(self) -> None:
+        self.build({
+            "src/ptr.h": "void ptr_fn(const char *name);\n",
+            "src/ptr.c": "void ptr_fn(const char* s) { (void)s; }\n",
+            "src/ptr_caller.c": (
+                "void use_ptr(void) { ptr_fn(\"x\"); }\n"
+            ),
+        })
+        result = self.callers("ptr_fn")
+        self.assertEqual(
+            [item["qualified_name"] for item in result["data"]],
+            ["use_ptr"])
+        self.assertEqual(len(result["caller_group"]["members"]), 2)
+
+    def test_overloads_are_not_merged(self) -> None:
+        self.build({
+            "src/api.cpp": (
+                "int foo(int x) { return x; }\n"
+                "int foo(double y) { return 0; }\n"
+            ),
+            "src/caller.cpp": "void use(void) { foo(1); }\n",
+        })
+        result = self.callers("foo")
+        self.assertEqual(result["data"], [])
+        group = result["caller_group"]
+        self.assertIn("signature_incompatible", group["limitation"])
+        self.assertGreaterEqual(group["skipped_ambiguous_references"], 1)
+
+    def test_static_functions_do_not_merge_across_files(self) -> None:
+        self.build({
+            "src/a.c": (
+                "static void helper(int x) { (void)x; }\n"
+                "void use_a(void) { helper(1); }\n"
+            ),
+            "src/b.c": (
+                "static void helper(int x) { (void)x; }\n"
+                "void use_b(void) { helper(2); }\n"
+            ),
+        })
+        by_name = self.callers("helper")
+        # The name ladder picks one deterministic static anchor; only that
+        # translation unit's caller may be attributed to it.
+        local = [item["qualified_name"] for item in by_name["data"]]
+        self.assertEqual(len(local), 1)
+        self.assertIn(local[0], {"use_a", "use_b"})
+        self.assertIn("linkage_incompatible", by_name["caller_group"]["limitation"])
+        names = set()
+        for symbol_id in self.node_ids("helper"):
+            result = self.callers(symbol_id)
+            names.update(item["qualified_name"] for item in result["data"])
+        self.assertEqual(names, {"use_a", "use_b"})
+
+    def test_c_and_cpp_source_definitions_are_not_merged(self) -> None:
+        # A header is the only cross-language bridge; two same-named source
+        # definitions in .c and .cpp are not assumed to share a linker symbol.
+        self.build({
+            "src/a.c": (
+                "void cross(void) {}\n"
+                "void use_c(void) { cross(); }\n"
+            ),
+            "src/b.cpp": (
+                "void cross(void) {}\n"
+                "void use_cpp(void) { cross(); }\n"
+            ),
+        })
+        result = self.callers("cross")
+        self.assertEqual(len(result["data"]), 1)
+        self.assertIn(result["data"][0]["qualified_name"],
+                      {"use_c", "use_cpp"})
+        self.assertIn("linkage_incompatible",
+                      result["caller_group"]["limitation"])
+
+    def test_single_function_keeps_legacy_callers_shape(self) -> None:
+        self.build({
+            "src/a.c": (
+                "void g(int x) { (void)x; }\n"
+                "void use(void) { g(1); }\n"
+            ),
+        })
+        result = self.callers("g")
+        self.assertEqual([item["qualified_name"] for item in result["data"]],
+                         ["use"])
+        self.assertNotIn("caller_group", result)
+        self.assertIn("edge_metadata", result["data"][0])
+
+    def test_deterministic_group_answer(self) -> None:
+        self.build({
+            "src/api.h": "void timer_fn(int);\n",
+            "src/api.c": "void timer_fn(int x) { (void)x; }\n",
+            "src/caller.c": (
+                "void callit(void) { timer_fn(1); }\n"
+                "void callit2(void) { timer_fn(2); }\n"
+            ),
+        })
+        first = self.callers("timer_fn")
+        second = self.callers("timer_fn")
+        self.assertEqual(
+            json.dumps(first["data"], sort_keys=True),
+            json.dumps(second["data"], sort_keys=True),
+        )
+        self.assertEqual(
+            json.dumps(first["caller_group"], sort_keys=True),
+            json.dumps(second["caller_group"], sort_keys=True),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
