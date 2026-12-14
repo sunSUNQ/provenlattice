@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import json
+import posixpath
 
 from .identity import edge_id, raw_reference_id
 from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
@@ -10,7 +11,7 @@ from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
 # Bump when reference metadata semantics change: cached rows whose metadata
 # lacks the current version are re-resolved so full and incremental index
 # runs converge on identical classification.
-CALL_KIND_VERSION = 4
+CALL_KIND_VERSION = 5
 
 # Reference syntaxes that can only ever bind to a type-shaped target. Emitted
 # by the Java extractor (type usages and `new` constructions); no other
@@ -57,14 +58,21 @@ class ReferenceResolver:
         reused = 0
         cached_references = cached_references or {}
         changed_file_ids = changed_file_ids or set()
-        affected_reference_ids = affected_reference_ids or set()
+        if affected_reference_ids is None:
+            affected_reference_ids = set()
+        symbols = {node.id: node for node in symbol_nodes}
         by_qualified: dict[str, list[Node]] = defaultdict(list)
         by_name: dict[str, list[Node]] = defaultdict(list)
         by_module = {node.qualified_name: node for node in file_nodes.values()}
         by_file_id: dict[str, list[Node]] = defaultdict(list)
         by_include_suffix: dict[str, list[Node]] = defaultdict(list)
         valid_node_ids = {node.id for node in [*symbol_nodes, *file_nodes.values()]}
+        changed_linkage_names: set[str] = set()
         for node in symbol_nodes:
+            # Adding extern "C" need not change the symbol ID. A previously
+            # rejected call has no candidate left to invalidate by ID.
+            if node.file_id in changed_file_ids and node.metadata.get("c_linkage"):
+                changed_linkage_names.add(node.name)
             by_name[node.name].append(node)
             by_qualified[node.qualified_name].append(node)
             if node.file_id:
@@ -76,6 +84,7 @@ class ReferenceResolver:
 
         for relative_path, parsed in parsed_files.items():
             file_node = file_nodes[relative_path]
+            included = self._direct_includes(relative_path, parsed, file_nodes)
             sources = {node.qualified_name: node for node in by_file_id.get(file_node.id, [])}
             for index, imported in enumerate(parsed.imports):
                 source = sources.get(imported.source_qualified_name, file_node)
@@ -152,29 +161,36 @@ class ReferenceResolver:
                     affected_reference_ids=affected_reference_ids,
                     valid_node_ids=valid_node_ids,
                 )
+                if (cached and changed_linkage_names and reference.type == "CALLS"
+                        and source.language == "c"
+                        and reference.target.rsplit(".", 1)[-1] in changed_linkage_names):
+                    affected_reference_ids.add(cached.id)
+                    cached = None
                 if cached:
-                    raw_references.append(cached)
-                    reused += 1
-                    edge = self._edge_from_record(cached, source, generation)
-                    if edge:
-                        edges.append(edge)
-                    continue
-                candidates, selected, strategy, confidence = self._resolve_reference(
-                    reference, source, file_node.qualified_name, parsed, by_qualified, by_name
-                )
-                record, was_reused = self._record(
-                    repo_id=file_node.repo_id, file_node=file_node, source=source,
-                    raw_name=reference.target, reference_type=reference.type,
-                    target_module=reference.target_module,
-                    start_line=reference.start_line, end_line=reference.end_line,
-                    ordinal=ordinal, candidates=candidates,
-                    selected=selected, strategy=strategy, confidence=confidence,
-                    generation=generation, cached_references=cached_references,
-                    changed_file_ids=changed_file_ids,
-                    affected_reference_ids=affected_reference_ids,
-                    valid_node_ids=valid_node_ids,
-                    metadata=reference.metadata,
-                )
+                    record, was_reused = cached, True
+                else:
+                    candidates, selected, strategy, confidence = self._resolve_reference(
+                        reference, source, file_node.qualified_name, parsed, by_qualified, by_name
+                    )
+                    record, was_reused = self._record(
+                        repo_id=file_node.repo_id, file_node=file_node, source=source,
+                        raw_name=reference.target, reference_type=reference.type,
+                        target_module=reference.target_module,
+                        start_line=reference.start_line, end_line=reference.end_line,
+                        ordinal=ordinal, candidates=candidates,
+                        selected=selected, strategy=strategy, confidence=confidence,
+                        generation=generation, cached_references=cached_references,
+                        changed_file_ids=changed_file_ids,
+                        affected_reference_ids=affected_reference_ids,
+                        valid_node_ids=valid_node_ids,
+                        metadata=reference.metadata,
+                    )
+                if reference.type == "CALLS" and self._guard_call(record, source, symbols, included):
+                    if was_reused:
+                        # A linkage change can keep the same symbol ID. Include
+                        # the corrected reference in the incremental write set.
+                        affected_reference_ids.add(record.id)
+                        was_reused = False
                 raw_references.append(record)
                 reused += int(was_reused)
                 reprocessed += int(not was_reused)
@@ -184,6 +200,57 @@ class ReferenceResolver:
         return ResolutionBatch(
             list({edge.id: edge for edge in edges}.values()), raw_references, reprocessed, reused
         )
+
+    @staticmethod
+    def _direct_includes(path: str, parsed: ParsedFile, files: dict[str, Node]) -> set[str]:
+        """Accept only unambiguous source-relative or repository-root includes."""
+        included = set()
+        for item in parsed.imports:
+            if item.metadata.get("syntax") != "preproc_include":
+                continue
+            target = item.target.replace("\\", "/")
+            paths = {
+                posixpath.normpath(target),
+                posixpath.normpath(posixpath.join(posixpath.dirname(path), target)),
+            }
+            matches = [files[p].id for p in paths if p in files]
+            if len(matches) == 1:
+                included.add(matches[0])
+        return included
+
+    @staticmethod
+    def _guard_call(record: RawReference, source: Node, symbols: dict[str, Node],
+                    included: set[str]) -> bool:
+        """Filter after selection, including cache hits. Never promote a survivor."""
+        if not record.candidate_symbols and not record.resolved_symbol_id:
+            return False
+
+        def compatible(symbol_id: str) -> bool:
+            target = symbols.get(symbol_id)
+            if not source.language or not target or not target.language:
+                return False
+            if source.language == target.language:
+                return True
+            if target.kind != "Function" or {source.language, target.language} != {"c", "cpp"}:
+                return False
+            return target.file_id in included or (
+                target.metadata.get("c_linkage") is True
+                and target.metadata.get("linkage") != "internal"
+            )
+
+        allowed = [sid for sid in record.candidate_symbols if compatible(sid)]
+        rejected = record.resolved_symbol_id is not None and not compatible(record.resolved_symbol_id)
+        if not rejected and len(allowed) == len(record.candidate_symbols):
+            return False
+        record.candidate_symbols = allowed
+        if rejected or not record.resolved_symbol_id:
+            record.resolved_symbol_id = None
+            record.status = "ambiguous" if allowed else "unresolved"
+            record.confidence = 0.0
+            record.provenance = "tree_sitter_syntax"
+            record.resolution_strategy = "language_incompatible_demotion"
+            record.metadata.setdefault("demote_reason", "language_incompatible")
+        return True
 
     @staticmethod
     def _cached_metadata(cached: dict | None) -> dict:
