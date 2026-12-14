@@ -28,6 +28,7 @@ from .concurrency_lock_scenarios import build_access_lockset
 from .concurrency_race_scenarios import build_race_scenarios
 from .evidence import DefectEvidenceBundle, assemble_evidence_v2
 from .semantics.vocabulary import load_defect_patterns
+from .graph import graph_freshness
 from .storage import SQLiteStorage
 
 SUPPORTED_DEFECT_QUERIES = tuple(defect.QUERY_NAMES)
@@ -494,6 +495,17 @@ def query_defect_candidates(
             raise AnalysisRequestError(
                 "base_graph_required", "run `provenlattice index` before defect queries")
         repo_id = repository["repo_id"]
+        freshness = graph_freshness(storage)
+        if not freshness["fresh"]:
+            return {
+                "query": defect_type,
+                "status": "stale",
+                "reason": "graph_upgrade_required",
+                "upgrade_required": True,
+                "freshness": freshness,
+                "missing_features": [],
+                "candidates": [],
+            }
         store = AnalysisStore(storage)
         upstream = _upstream_state(store)
         if upstream["missing_features"]:

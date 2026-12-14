@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import time
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
@@ -22,6 +23,102 @@ from .storage import SQLiteStorage
 # 6: A1 follow-up #171 — recovered symbols/references now carry original
 #    source coordinates (byte-preserving directive blanking).
 PARSER_FACTS_VERSION = 6
+
+
+class StaleGraphError(RuntimeError):
+    """Raised when a persisted graph was built with outdated resolutions."""
+
+    def __init__(self, freshness: dict) -> None:
+        self.freshness = freshness
+        observed_ck = freshness.get("observed_call_kind_versions") or []
+        observed_pf = freshness.get("observed_parser_facts_versions") or []
+        super().__init__(
+            "stale graph database: "
+            f"expected call_kind_version={CALL_KIND_VERSION}, "
+            f"parser_facts_version={PARSER_FACTS_VERSION}; "
+            f"found call_kind_version={observed_ck}, "
+            f"parser_facts_version={observed_pf}. "
+            "Run `provenlattice update <repo>` or `provenlattice index <repo>` "
+            "to upgrade the graph before querying."
+        )
+
+
+def _sorted_versions(values: set) -> list[int | None]:
+    return sorted(values, key=lambda value: (value is None, value if value is not None else 0))
+
+
+def graph_freshness(source) -> dict:
+    """Inspect a graph DB's persisted resolver/parser version stamps.
+
+    Accepts a :class:`SQLiteStorage`, a live ``sqlite3.Connection``, or a
+    database path. A graph is fresh only when every File node records both
+    the current ``CALL_KIND_VERSION`` and ``PARSER_FACTS_VERSION``; any
+    missing or mixed stamp fails closed so stale resolved targets cannot be
+    served by read-only queries.
+    """
+    if isinstance(source, SQLiteStorage):
+        connection, own = source.connection, False
+    elif isinstance(source, sqlite3.Connection):
+        connection, own = source, False
+    else:
+        path = Path(source).resolve()
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        own = True
+    try:
+        rows = connection.execute(
+            """SELECT json_extract(metadata, '$.parsed.call_kind_version') AS ck,
+                      json_extract(metadata, '$.parsed.parser_facts_version') AS pf,
+                      COUNT(*) AS n
+               FROM nodes WHERE kind='File' GROUP BY ck, pf"""
+        ).fetchall()
+        files_row = connection.execute("SELECT COUNT(*) FROM files").fetchone()
+        files_count = int(files_row[0]) if files_row else 0
+    except sqlite3.Error:
+        rows = []
+        files_count = 0
+    finally:
+        if own:
+            connection.close()
+    file_count = 0
+    stale_files = 0
+    observed_ck: set = set()
+    observed_pf: set = set()
+    for row in rows:
+        if isinstance(row, sqlite3.Row):
+            ck, pf, count = row["ck"], row["pf"], row["n"]
+        else:
+            ck, pf, count = row
+        file_count += int(count)
+        observed_ck.add(ck)
+        observed_pf.add(pf)
+        if ck != CALL_KIND_VERSION or pf != PARSER_FACTS_VERSION:
+            stale_files += int(count)
+    metadata_missing = file_count != files_count
+    fresh = (file_count == 0 and files_count == 0) or (
+        stale_files == 0 and not metadata_missing
+    )
+    reasons = []
+    if not fresh:
+        if any(ck != CALL_KIND_VERSION for ck in observed_ck):
+            reasons.append("call_kind_version_mismatch")
+        if any(pf != PARSER_FACTS_VERSION for pf in observed_pf):
+            reasons.append("parser_facts_version_mismatch")
+        if metadata_missing:
+            reasons.append("file_metadata_version_missing")
+    return {
+        "fresh": fresh,
+        "upgrade_required": not fresh,
+        "reason": reasons[0] if reasons else None,
+        "reasons": reasons,
+        "expected_call_kind_version": CALL_KIND_VERSION,
+        "expected_parser_facts_version": PARSER_FACTS_VERSION,
+        "observed_call_kind_versions": _sorted_versions(observed_ck),
+        "observed_parser_facts_versions": _sorted_versions(observed_pf),
+        "file_count": file_count,
+        "files_table_count": files_count,
+        "stale_files": stale_files,
+        "action": None if fresh else "run `provenlattice update <repo>` or `provenlattice index <repo>`",
+    }
 
 
 def parsed_to_dict(parsed: ParsedFile) -> dict:

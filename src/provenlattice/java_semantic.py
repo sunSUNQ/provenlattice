@@ -293,6 +293,23 @@ def merge_with_l1(result: SemanticResult, l1_db: str | Path) -> dict:
     bulk: dict[tuple[str, int], list[dict]] = {}
     with closing(sqlite3.connect(str(l1_db))) as conn:
         conn.row_factory = sqlite3.Row
+        from .graph import graph_freshness
+        freshness = graph_freshness(conn)
+        if not freshness["fresh"]:
+            return {
+                "status": "stale",
+                "reason": "l1_graph_stale",
+                "upgrade_required": True,
+                "freshness": freshness,
+                "error": {
+                    "code": "stale_graph",
+                    "detail": "L1 graph was built with outdated resolver/parser versions",
+                    "action": freshness["action"],
+                },
+                "meta": result.meta,
+                "sites": [],
+                "counts": {},
+            }
         for row in conn.execute(
             "SELECT f.path AS file, r.start_line AS line, r.raw_name, r.status, "
             "r.resolution_strategy, r.confidence, n.qualified_name AS target "

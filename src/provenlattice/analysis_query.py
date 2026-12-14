@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from .analysis import ANALYZER_VERSIONS, capability_record, dependency_staleness, selectable_features
 from .orchestrator import AnalysisRequestError
 from .semantics.events import KNOWN_EVENTS
+from .graph import graph_freshness
 from .storage import SQLiteStorage
 
 SUPPORTED_QUERY_FEATURES = frozenset(
@@ -281,6 +282,13 @@ def query_analysis(repo: str | Path, feature: str, *, file_path=None,
             raise AnalysisRequestError(
                 "base_graph_required", "run `provenlattice index` before query")
         repo_id = repository["repo_id"]
+        freshness = graph_freshness(storage)
+        if not freshness["fresh"]:
+            stale = _envelope(feature_key, None, _selector(file_path, symbol_id),
+                              "stale", "graph_upgrade_required", {"type": "none"})
+            stale["freshness"] = freshness
+            stale["upgrade_required"] = True
+            return stale
         if symbol_id is not None:
             return _query_symbol(storage, repo_id, feature_key, symbol_id)
         return _query_file(storage, repo_id, feature_key,

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .analysis_query import ANALYSIS_RESPONSE_NODE_LIMIT, query_analysis
 from .evidence import Evidence, EvidenceBundle, QueryBudget, evidence_id, rank_evidence
+from .graph import StaleGraphError, graph_freshness
 from .orchestrator import AnalysisRequestError as _AnalysisRequestError
 from .overlay import GraphView
 from .storage import decode_row
@@ -97,12 +98,18 @@ class GraphQuery:
     def __init__(
         self, database: str | Path, *, branch_overlay: str | Path | None = None,
         session_overlay: str | Path | None = None, current_base_commit: str | None = None,
+        allow_stale: bool = False,
     ) -> None:
         self.view = GraphView(
             database, branch_overlay, session_overlay,
             current_base_commit=current_base_commit,
+            allow_stale=allow_stale,
         )
         self.storage = self.view.base
+        self.freshness = graph_freshness(self.storage)
+        if not self.freshness["fresh"] and not allow_stale:
+            self.view.close()
+            raise StaleGraphError(self.freshness)
         self._evidence_context: tuple[str, str] | None = None
 
     def close(self) -> None:
@@ -1533,4 +1540,5 @@ class GraphQuery:
                              "counts": counts,
                              "latest_generation": decode_row(latest) if latest else None,
                              "database_size": self.storage.database_size,
-                             "overlay_size": sum(item.database_size for item in self.view.layers)}, started)
+                             "overlay_size": sum(item.database_size for item in self.view.layers),
+                             "freshness": self.freshness}, started)

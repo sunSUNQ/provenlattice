@@ -303,6 +303,7 @@ class GraphView:
         branch_overlay: str | Path | OverlayStore | None = None,
         session_overlay: str | Path | OverlayStore | None = None,
         *, current_base_commit: str | None = None,
+        allow_stale: bool = False,
     ) -> None:
         self.base = SQLiteStorage(base_database)
         self._owned: list[OverlayStore] = []
@@ -311,6 +312,11 @@ class GraphView:
         repository = self.base.repository()
         if repository is None:
             raise RuntimeError("base graph is empty")
+        from .graph import StaleGraphError, graph_freshness
+        self.freshness = graph_freshness(self.base)
+        if not self.freshness["fresh"] and not allow_stale:
+            self.close()
+            raise StaleGraphError(self.freshness)
         for overlay in self.layers:
             metadata = overlay.metadata
             if metadata.repository_id != repository["repo_id"]:
