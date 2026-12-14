@@ -97,6 +97,7 @@
       "required": ["id", "defect_type", "identity", "subject", "primary_anchor"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
+        "candidate_key": { "type": "string", "minLength": 1 },
         "defect_type": { "type": "string" },
         "evidence_id": { "type": "string" },
         "defect_key": { "type": "string" },
@@ -182,6 +183,24 @@
       "required": ["fact_types", "relation_types", "confidence", "not_produced"],
       "properties": {
         "source_location": { "type": "object" },
+        "candidate_binding": {
+          "type": "object",
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "FILE_LEVEL_ONLY",
+                "CANDIDATE_BOUND",
+                "CANDIDATE_REQUESTED_BUT_UNAVAILABLE"
+              ]
+            },
+            "candidate_count": { "type": "integer" },
+            "location_count": { "type": "integer" },
+            "baseline_status": { "type": ["string", "null"] },
+            "reason": { "type": ["string", "null"] }
+          }
+        },
         "fact_types": { "type": "object" },
         "relation_types": { "type": "object" },
         "confidence": { "type": "object" },

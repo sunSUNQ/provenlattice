@@ -1,0 +1,780 @@
+"""P0-DEV-02A: IR V2 candidate binding from an existing FactBundle.
+
+Covers acceptance Cases 01-10:
+01 file-level-only compatibility; 02 single candidate binding; 03 multi-candidate
+isolation; 04 unrelated file-level facts stay file-level; 05 invalid/incomplete
+identity fail-closed; 06 empty candidate bundle; 07 stale/failed/not_built/
+timeout; 08 IR V1 compatibility; 09 call-count invariants; 10 isolation across
+generation/database/query reuse.
+"""
+
+import copy
+import json
+import unittest
+from unittest import mock
+
+from provenlattice.evidence_projection import adapter, ir, ir_v2, ir_v2_source, skill_api
+
+
+def _reader(status="available", payload=None):
+    result = dict(payload or {})
+    result["status"] = status
+    return result
+
+
+def _serialize(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False)
+
+
+def _empty_concurrency_context():
+    return {
+        "thread_entry_points": [], "spawns": [], "joins": [],
+        "spawn_join_pairs": [], "resource_lifetime": [], "may_parallel": [],
+        "missing_evidence": [], "capability_gaps": [],
+    }
+
+
+def _empty_access_lockset():
+    return {"access_locksets": [], "relations": [], "coverage": {}}
+
+
+def _empty_call_relation():
+    return {"call_relations": [], "provenance": {}}
+
+
+def _empty_deref():
+    return {"deref_resolves_to": [], "same_storage": [], "coverage": {}}
+
+
+def _record(**overrides):
+    record = {
+        "defect_type": "race_condition",
+        "file_path": "src/t.c",
+        "status": "available",
+        "reason": None,
+        "missing": {},
+        "concurrency_context": _empty_concurrency_context(),
+        "access_lockset": _empty_access_lockset(),
+        "call_relation": _empty_call_relation(),
+        "deref_resolution": _empty_deref(),
+        "baseline_bundle": None,
+        "enable_deref": False,
+        "error": None,
+    }
+    record.update(overrides)
+    return record
+
+
+def _candidate_entry(key, *, event_id, source_fact_id=None, file="src/t.c",
+                     line=9, span=None, subject="g", identity="global:g",
+                     primary_anchor="default"):
+    source_fact_id = event_id if source_fact_id is None else source_fact_id
+    anchor = primary_anchor
+    if primary_anchor == "default":
+        anchor = {"file": file, "line": line, "line_span": span or [line, line],
+                  "provenance": "candidate.metadata.anchor_span"}
+    return {
+        "candidate_key": key,
+        "evidence_id": "E-" + key,
+        "defect_key": "1.1",
+        "discriminator": "disc|" + key,
+        "identity": identity,
+        "subject": subject,
+        "primary_anchor": anchor,
+        "access_rows": [
+            {
+                "method": "writer", "file": file, "line": line,
+                "kind": "WRITE", "non_atomic": False, "decided": True,
+                "owner": "writer", "method_symbol_id": "sym-w",
+                "owner_symbol_id": "sym-w", "access_type": "WRITE",
+                "line_span": span or [line, line], "event_id": event_id,
+                "source_fact_id": source_fact_id,
+                "provenance": "candidate.evidence_v2.access",
+                "held_locks": [], "candidate_key": key,
+            },
+        ],
+        "release_sites": [],
+    }
+
+
+def _supporting_location(key, *, event_id, source_fact_id=None, file="src/t.c",
+                         line=9, span=None, semantic_role="racing_access",
+                         anchor_class="supporting", role="shared_accesses",
+                         owner="writer", access_type="WRITE"):
+    source_fact_id = event_id if source_fact_id is None else source_fact_id
+    return {
+        "file": file, "line": line, "line_span": span or [line, line],
+        "role": role, "semantic_role": semantic_role,
+        "anchor_class": anchor_class, "owner": owner,
+        "access_type": access_type, "source_fact_id": source_fact_id,
+        "event_id": event_id, "provenance": "candidate.facts",
+        "candidate_key": key, "held_locks": [],
+    }
+
+
+def _baseline(*, candidates=None, supporting_locations=None, status="ok",
+              defect_type="race_condition", request=None,
+              include_location_coverage=True):
+    bundle = {
+        "api_version": "v1.1",
+        "schema_version": "2.1",
+        "contract_version": "skill-graph-factbundle-contract-v2.1",
+        "projection_version": "factbundle-projection-v2.1",
+        "adapter_version": "provenlattice-evidence-projection-v1",
+        "core_adapter_version": "",
+        "status": status,
+        "defect_type": defect_type,
+        "facts": {},
+        "supporting_locations": list(supporting_locations or []),
+        "evidence_locations": list(candidates or []),
+        "request": request,
+    }
+    if include_location_coverage:
+        bundle["location_coverage"] = {
+            "candidates": len(bundle["evidence_locations"]),
+            "with_primary_anchor": len(bundle["evidence_locations"]),
+            "with_access_locations": len(bundle["evidence_locations"]),
+            "with_support_locations": len(bundle["evidence_locations"]),
+            "unlocated_candidates": [],
+            "by_semantic_role": {"candidate_anchor": len(bundle["evidence_locations"])},
+        }
+    return bundle
+
+
+def _assemble_with_readers(record_overrides=None, *, baseline_bundle=None,
+                           include_candidates=False, repo="repo",
+                           database="graph.db", file_path="src/t.c",
+                           cc=None, lockset=None, callrel=None, deref=None):
+    """Run the real source assembler against mocked engine readers."""
+    cc = cc if cc is not None else _reader("available", _empty_concurrency_context())
+    lockset = lockset if lockset is not None else _reader("available", _empty_access_lockset())
+    callrel = callrel if callrel is not None else _reader("available", _empty_call_relation())
+    deref = deref if deref is not None else _reader("available", _empty_deref())
+    with mock.patch.object(ir_v2_source, "query_concurrency_context",
+                           return_value=cc), \
+         mock.patch.object(ir_v2_source, "query_access_lockset",
+                           return_value=lockset), \
+         mock.patch.object(ir_v2_source, "query_call_relation",
+                           return_value=callrel), \
+         mock.patch.object(ir_v2_source, "query_analysis",
+                           return_value=_reader("available")), \
+         mock.patch.object(ir_v2_source, "build_deref_resolution",
+                           return_value=deref):
+        input_record = ir_v2_source.assemble_ir_v2_input(
+            repo, database, file_path=file_path, defect_type="race_condition",
+            baseline_bundle=baseline_bundle,
+            include_candidates=include_candidates)
+        evidence = ir_v2.assemble_ir_v2(input_record)
+    return input_record, evidence
+
+
+class Case01FileLevelOnlyTests(unittest.TestCase):
+    def test_no_baseline_keeps_file_level_behavior(self):
+        cc = _empty_concurrency_context()
+        cc["thread_entry_points"] = ["worker"]
+        cc["may_parallel"] = [{
+            "identity": "global:g", "subject": "g", "storage": "global",
+            "exact": "true", "unresolved": False,
+            "owners": ["main", "worker"], "thread_entry_owners": ["worker"],
+            "accesses": [
+                {"event_id": "a1", "event_type": "READ", "owner": "main",
+                 "start_byte": 1, "end_byte": 2, "exact": "true"},
+                {"event_id": "a2", "event_type": "WRITE", "owner": "worker",
+                 "start_byte": 3, "end_byte": 4, "exact": "true"},
+            ],
+            "evidence_references": ["a1", "a2"],
+            "missing_evidence": [], "candidate_state": "ambiguous",
+        }]
+        record, evidence = _assemble_with_readers(
+            cc=_reader("available", cc))
+        self.assertIsNone(record["baseline_bundle"])
+        self.assertNotIn("include_candidates", record)
+        self.assertNotIn("baseline_unavailable_reason", record)
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual({f["fact_type"] for f in evidence["facts"]},
+                         {"thread_entry_point", "may_parallel"})
+        self.assertTrue(all(f["candidate_id"] is None for f in evidence["facts"]))
+        self.assertEqual({r["relation_type"] for r in evidence["relations"]}, set())
+        binding = evidence["coverage"]["candidate_binding"]
+        self.assertEqual(binding["mode"], "FILE_LEVEL_ONLY")
+        self.assertEqual(binding["candidate_count"], 0)
+        self.assertEqual(binding["location_count"], 0)
+        self.assertIsNone(binding["baseline_status"])
+        self.assertEqual(evidence["limitations"], [])
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_pure_file_level_resolve_evidence_still_works(self):
+        with mock.patch.object(ir_v2_source, "query_concurrency_context",
+                               return_value=_reader("available", _empty_concurrency_context())), \
+             mock.patch.object(ir_v2_source, "query_access_lockset",
+                               return_value=_reader("available", _empty_access_lockset())), \
+             mock.patch.object(ir_v2_source, "query_call_relation",
+                               return_value=_reader("available", _empty_call_relation())), \
+             mock.patch.object(ir_v2_source, "query_analysis",
+                               return_value=_reader("available")), \
+             mock.patch.object(ir_v2_source, "build_deref_resolution",
+                               return_value=_empty_deref()), \
+             mock.patch.object(adapter, "query_defect",
+                               side_effect=AssertionError("V1 adapter called")):
+            evidence = skill_api.resolve_evidence(
+                "repo", "graph.db", defect_type="race_condition",
+                ir_version="2", file_path="src/t.c")
+        self.assertEqual(evidence["ir_schema_version"], "2")
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "FILE_LEVEL_ONLY")
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case02SingleCandidateTests(unittest.TestCase):
+    def _bundle(self):
+        loc_primary = _supporting_location(
+            "ck-1", event_id="e1", semantic_role="candidate_anchor",
+            anchor_class="primary", role="shared_accesses", access_type="")
+        loc_race = _supporting_location("ck-1", event_id="e1",
+                                        source_fact_id="f1", line=10,
+                                        span=[10, 10])
+        return _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1",
+                                         source_fact_id="f1", line=10)],
+            supporting_locations=[loc_primary, loc_race],
+            request={"case_workdir": "repo", "database": "graph.db",
+                     "defect_type": "race_condition",
+                     "entry": "analyze_shared_access", "target_symbols": []},
+        )
+
+    def test_candidate_and_location_fidelity(self):
+        bundle = self._bundle()
+        record, evidence = _assemble_with_readers(baseline_bundle=bundle)
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+        self.assertEqual([c["id"] for c in evidence["candidates"]], ["ck-1"])
+        cand = evidence["candidates"][0]
+        self.assertEqual(cand["candidate_key"], "ck-1")
+        self.assertEqual(cand["evidence_id"], "E-ck-1")
+        self.assertEqual(cand["primary_anchor"], {
+            "file": "src/t.c", "line": 10, "line_span": [10, 10],
+            "provenance": "candidate.metadata.anchor_span"})
+        self.assertEqual(len(evidence["locations"]), 2)
+        by_role = {loc["semantic_role"]: loc for loc in evidence["locations"]}
+        self.assertEqual(by_role["candidate_anchor"]["anchor_class"], "primary")
+        self.assertTrue(by_role["racing_access"]["file"] == "src/t.c")
+        self.assertEqual(by_role["racing_access"]["line"], 10)
+        self.assertEqual(by_role["racing_access"]["event_id"], "e1")
+        self.assertEqual(by_role["racing_access"]["source_fact_id"], "f1")
+        self.assertEqual(by_role["racing_access"]["provenance"],
+                         "candidate.facts")
+        shared = [f for f in evidence["facts"]
+                  if f["fact_type"] == "shared_access"]
+        self.assertEqual(len(shared), 1)
+        self.assertEqual(shared[0]["fact_id"], "f1")
+        self.assertEqual(shared[0]["candidate_id"], "ck-1")
+        self.assertEqual(shared[0]["file"], "src/t.c")
+        self.assertEqual(shared[0]["line"], 10)
+        self.assertEqual(shared[0]["line_span"], [10, 10])
+        self.assertEqual(shared[0]["provenance"],
+                         "candidate.evidence_v2.access")
+        self.assertEqual(evidence["coverage"]["source_location"],
+                         bundle["location_coverage"])
+        self.assertEqual(evidence["run"]["projection_version"],
+                         "factbundle-projection-v2.1")
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_resolve_evidence_v2_with_existing_bundle(self):
+        bundle = self._bundle()
+        with mock.patch.object(ir_v2_source, "query_concurrency_context",
+                               return_value=_reader("available", _empty_concurrency_context())), \
+             mock.patch.object(ir_v2_source, "query_access_lockset",
+                               return_value=_reader("available", _empty_access_lockset())), \
+             mock.patch.object(ir_v2_source, "query_call_relation",
+                               return_value=_reader("available", _empty_call_relation())), \
+             mock.patch.object(ir_v2_source, "query_analysis",
+                               return_value=_reader("available")), \
+             mock.patch.object(ir_v2_source, "build_deref_resolution",
+                               return_value=_empty_deref()), \
+             mock.patch.object(adapter, "query_defect",
+                               side_effect=AssertionError("defect query called")), \
+             mock.patch.object(adapter, "analyze_shared_access",
+                               side_effect=AssertionError("factbundle rebuilt")):
+            evidence = skill_api.resolve_evidence(
+                "repo", "graph.db", defect_type="race_condition",
+                ir_version="2", file_path="src/t.c", baseline_bundle=bundle)
+        self.assertEqual([c["id"] for c in evidence["candidates"]], ["ck-1"])
+        self.assertEqual(len(evidence["locations"]), 2)
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case03MultiCandidateIsolationTests(unittest.TestCase):
+    def test_two_candidates_are_isolated(self):
+        bundle = _baseline(
+            candidates=[
+                _candidate_entry("ck-a", event_id="e-a", source_fact_id="f-a",
+                                 line=9, subject="g", identity="global:g"),
+                _candidate_entry("ck-b", event_id="e-b", source_fact_id="f-b",
+                                 line=20, subject="h", identity="global:h"),
+            ],
+            supporting_locations=[
+                _supporting_location("ck-a", event_id="e-a", line=9),
+                _supporting_location("ck-b", event_id="e-b", line=20),
+            ])
+        record = _record(baseline_bundle=bundle)
+        record["access_lockset"]["access_locksets"] = [
+            {"access_event_id": "e-a", "event_type": "WRITE", "owner": "f",
+             "owner_symbol_id": "sym-f", "subject": "g", "subject_decl": "global:g",
+             "start_line": 9, "end_line": 9, "held_locks": ["lk-a"],
+             "limitation": [], "candidate_state": "ambiguous"},
+            {"access_event_id": "e-b", "event_type": "WRITE", "owner": "g",
+             "owner_symbol_id": "sym-g", "subject": "h", "subject_decl": "global:h",
+             "start_line": 20, "end_line": 20, "held_locks": ["lk-b"],
+             "limitation": [], "candidate_state": "ambiguous"},
+        ]
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual([c["id"] for c in evidence["candidates"]],
+                         ["ck-a", "ck-b"])
+        self.assertEqual(sorted(l["candidate_id"] for l in evidence["locations"]),
+                         ["ck-a", "ck-b"])
+        shared = [f for f in evidence["facts"] if f["fact_type"] == "shared_access"]
+        owners = {f["fact_id"]: f["candidate_id"] for f in shared}
+        self.assertEqual(owners, {"f-a": "ck-a", "f-b": "ck-b"})
+        held = {f["fact_id"]: f["candidate_id"] for f in evidence["facts"]
+                if f["fact_type"] == "held_locks"}
+        self.assertEqual(held, {"e-a": "ck-a", "e-b": "ck-b"})
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_duplicate_candidate_key_fails_closed(self):
+        bundle = _baseline(
+            candidates=[
+                _candidate_entry("ck-dup", event_id="e1"),
+                _candidate_entry("ck-dup", event_id="e2"),
+            ],
+            supporting_locations=[_supporting_location("ck-dup", event_id="e1")])
+        record = _record(baseline_bundle=bundle)
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertTrue(any("duplicate_candidate_key" in lim
+                            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case04UnrelatedFileLevelFactsTests(unittest.TestCase):
+    def test_only_explicit_unique_event_ids_bind(self):
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1")],
+            supporting_locations=[_supporting_location("ck-1", event_id="e1")])
+        record = _record(baseline_bundle=bundle)
+        # A file-level held_locks fact whose access_event_id is the candidate's
+        # cited event -> explicit identity match -> bound.
+        # Another held_locks fact / relation / may_parallel fact with unrelated
+        # ids (even same subject name) stays file-level.
+        record["concurrency_context"]["may_parallel"] = [{
+            "identity": "global:g", "subject": "g", "storage": "global",
+            "exact": "true", "unresolved": False,
+            "owners": ["main", "writer"], "thread_entry_owners": [],
+            "accesses": [
+                {"event_id": "unrelated-a", "event_type": "READ",
+                 "owner": "main", "start_byte": 1, "end_byte": 2, "exact": "true"},
+            ],
+            "evidence_references": ["unrelated-a"],
+            "missing_evidence": [], "candidate_state": "ambiguous",
+        }]
+        record["access_lockset"]["access_locksets"] = [
+            {"access_event_id": "e1", "event_type": "WRITE", "owner": "writer",
+             "owner_symbol_id": "sym-w", "subject": "g",
+             "subject_decl": "global:g", "start_line": 9, "end_line": 9,
+             "held_locks": ["lk1"], "limitation": [],
+             "candidate_state": "ambiguous"},
+            {"access_event_id": "unrelated-b", "event_type": "WRITE",
+             "owner": "other", "owner_symbol_id": "sym-o", "subject": "g",
+             "subject_decl": "global:g", "start_line": 30, "end_line": 30,
+             "held_locks": ["lk2"], "limitation": [],
+             "candidate_state": "ambiguous"},
+        ]
+        record["access_lockset"]["relations"] = [
+            {"relation": "PROTECTS", "lock": "lk1", "access_event_id": "e1",
+             "owner": "writer", "owner_symbol_id": "sym-w"},
+            {"relation": "PROTECTS", "lock": "lk2",
+             "access_event_id": "unrelated-b", "owner": "other",
+             "owner_symbol_id": "sym-o"},
+        ]
+        evidence = ir_v2.assemble_ir_v2(record)
+        shared = [f for f in evidence["facts"] if f["fact_type"] == "shared_access"]
+        self.assertEqual(len(shared), 1)
+        self.assertEqual(shared[0]["candidate_id"], "ck-1")
+        held = {f["fact_id"]: f["candidate_id"] for f in evidence["facts"]
+                if f["fact_type"] == "held_locks"}
+        self.assertEqual(held, {"e1": "ck-1", "unrelated-b": None})
+        may = [f for f in evidence["facts"] if f["fact_type"] == "may_parallel"]
+        self.assertEqual(len(may), 1)
+        self.assertIsNone(may[0]["candidate_id"])
+        protect = {r["payload"].get("access_event_id"): r["candidate_id"]
+                   for r in evidence["relations"]
+                   if r["relation_type"] == "protect"}
+        self.assertEqual(protect, {"e1": "ck-1", "unrelated-b": None})
+        # all facts/relations are preserved
+        self.assertEqual(len(held), 2)
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_shared_event_owner_is_ambiguous_and_stays_null(self):
+        bundle = _baseline(
+            candidates=[
+                _candidate_entry("ck-a", event_id="e-shared"),
+                _candidate_entry("ck-b", event_id="e-shared"),
+            ],
+            supporting_locations=[
+                _supporting_location("ck-a", event_id="e-shared"),
+                _supporting_location("ck-b", event_id="e-shared"),
+            ])
+        record = _record(baseline_bundle=bundle)
+        record["access_lockset"]["access_locksets"] = [
+            {"access_event_id": "e-shared", "event_type": "WRITE",
+             "owner": "writer", "owner_symbol_id": "sym-w", "subject": "g",
+             "subject_decl": "global:g", "start_line": 9, "end_line": 9,
+             "held_locks": ["lk1"], "limitation": [],
+             "candidate_state": "ambiguous"},
+        ]
+        evidence = ir_v2.assemble_ir_v2(record)
+        held = [f for f in evidence["facts"] if f["fact_type"] == "held_locks"]
+        self.assertEqual(len(held), 1)
+        self.assertIsNone(held[0]["candidate_id"])
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case05InvalidOrIncompleteIdentityTests(unittest.TestCase):
+    def test_unresolved_location_preserved_without_fabrication(self):
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1",
+                                         primary_anchor=None)],
+            supporting_locations=[
+                _supporting_location(
+                    "ck-1", event_id="", source_fact_id="",
+                    file="", line=0, span=[0, 0],
+                    semantic_role="unresolved_location",
+                    anchor_class="unresolved", role="shared_accesses",
+                    owner="", access_type="UNKNOWN"),
+            ])
+        record = _record(baseline_bundle=bundle)
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual([c["id"] for c in evidence["candidates"]], ["ck-1"])
+        self.assertIsNone(evidence["candidates"][0]["primary_anchor"])
+        self.assertEqual(len(evidence["locations"]), 1)
+        loc = evidence["locations"][0]
+        self.assertEqual(loc["anchor_class"], "unresolved")
+        self.assertEqual(loc["semantic_role"], "unresolved_location")
+        self.assertEqual(loc["file"], "")
+        self.assertEqual(loc["line"], 0)
+        self.assertEqual(loc["line_span"], [0, 0])
+        self.assertEqual(loc["event_id"], "")
+        self.assertEqual(loc["source_fact_id"], "")
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_missing_access_row_ids_skipped_no_fabrication(self):
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1")],
+            supporting_locations=[_supporting_location("ck-1", event_id="e1")])
+        # second row has no event_id / source_fact_id
+        bundle["evidence_locations"][0]["access_rows"].append({
+            "method": "", "file": "", "line": 0, "kind": "WRITE",
+            "non_atomic": False, "decided": False, "event_id": "",
+            "source_fact_id": "", "provenance": "candidate.metadata.access",
+            "held_locks": [], "candidate_key": "ck-1", "access_type": "WRITE",
+            "line_span": [0, 0], "owner": "", "owner_symbol_id": "",
+        })
+        record = _record(baseline_bundle=bundle)
+        evidence = ir_v2.assemble_ir_v2(record)
+        shared = [f for f in evidence["facts"] if f["fact_type"] == "shared_access"]
+        self.assertEqual([f["fact_id"] for f in shared], ["e1"])
+        self.assertEqual(shared[0]["candidate_id"], "ck-1")
+        self.assertTrue(any("lacks source_fact_id/event_id" in lim
+                            for lim in evidence["limitations"]))
+        self.assertEqual([c["id"] for c in evidence["candidates"]], ["ck-1"])
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_location_without_candidate_key_is_skipped(self):
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1")],
+            supporting_locations=[
+                _supporting_location("ck-1", event_id="e1"),
+                {"file": "src/x.c", "line": 2, "role": "r",
+                 "semantic_role": "racing_access", "anchor_class": "supporting",
+                 "owner": "o", "access_type": "WRITE", "source_fact_id": "x",
+                 "event_id": "x", "provenance": "p"},
+            ])
+        evidence = ir_v2.assemble_ir_v2(_record(baseline_bundle=bundle))
+        self.assertEqual(len(evidence["locations"]), 1)
+        self.assertEqual(evidence["locations"][0]["candidate_id"], "ck-1")
+        self.assertTrue(any("candidate_key unbound; skipped" in lim
+                            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_supporting_location_missing_ids_preserved_with_limitation(self):
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1")],
+            supporting_locations=[
+                _supporting_location(
+                    "ck-1", event_id="", source_fact_id="", line=11,
+                    span=[11, 11], semantic_role="racing_access",
+                    anchor_class="supporting")])
+        evidence = ir_v2.assemble_ir_v2(_record(baseline_bundle=bundle))
+        self.assertEqual(len(evidence["locations"]), 1)
+        loc = evidence["locations"][0]
+        self.assertEqual(loc["event_id"], "")
+        self.assertEqual(loc["source_fact_id"], "")
+        self.assertEqual(loc["line"], 11)
+        self.assertFalse(loc.get("id_fabricated", False))
+        self.assertTrue(any("lacks event_id/source_fact_id" in lim
+                            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_candidate_without_key_fails_closed(self):
+        bad_candidate = _candidate_entry("ck-1", event_id="e1")
+        bad_candidate["candidate_key"] = ""
+        bundle = _baseline(
+            candidates=[bad_candidate],
+            supporting_locations=[_supporting_location("ck-1", event_id="e1")])
+        record = _record(baseline_bundle=bundle)
+        record["concurrency_context"]["thread_entry_points"] = ["worker"]
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertTrue(any("missing_candidate_key" in lim
+                            for lim in evidence["limitations"]))
+        # file-level facts are still preserved
+        self.assertEqual({f["fact_type"] for f in evidence["facts"]},
+                         {"thread_entry_point"})
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case06EmptyCandidateBundleTests(unittest.TestCase):
+    def test_empty_bundle_returns_no_candidates_and_keeps_file_level_facts(self):
+        bundle = _baseline(candidates=[], supporting_locations=[], status="empty")
+        record = _record(baseline_bundle=bundle)
+        record["concurrency_context"]["thread_entry_points"] = ["worker"]
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["baseline_status"],
+                         "empty")
+        self.assertEqual({f["fact_type"] for f in evidence["facts"]},
+                         {"thread_entry_point"})
+        self.assertEqual(evidence["bundle_status"], "ok")
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case07TerminalBaselineStatusTests(unittest.TestCase):
+    def test_abnormal_baseline_statuses_never_bind_candidates(self):
+        for status in ("stale", "failed", "not_built", "timeout"):
+            with self.subTest(status=status):
+                bundle = _baseline(
+                    candidates=[_candidate_entry("ck-1", event_id="e1")],
+                    supporting_locations=[_supporting_location("ck-1", event_id="e1")],
+                    status=status)
+                record = _record(baseline_bundle=bundle)
+                record["concurrency_context"]["thread_entry_points"] = ["worker"]
+                evidence = ir_v2.assemble_ir_v2(record)
+                self.assertEqual(evidence["candidates"], [])
+                self.assertEqual(evidence["locations"], [])
+                self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                                 "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+                self.assertEqual(
+                    evidence["coverage"]["candidate_binding"]["baseline_status"],
+                    status)
+                self.assertTrue(any(
+                    "CANDIDATE_REQUESTED_BUT_UNAVAILABLE" in lim
+                    and status in lim for lim in evidence["limitations"]))
+                self.assertEqual({f["fact_type"] for f in evidence["facts"]},
+                                 {"thread_entry_point"})
+                self.assertIsNone(evidence["facts"][0]["candidate_id"])
+                self.assertNotEqual(evidence["bundle_status"], "empty")
+                self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_explicit_request_without_bundle_is_unavailable(self):
+        record = _record(include_candidates=True)
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertIn("CANDIDATE_REQUESTED_BUT_UNAVAILABLE",
+                      evidence["limitations"][0])
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_explicit_include_candidates_via_api_without_bundle(self):
+        with mock.patch.object(ir_v2_source, "query_concurrency_context",
+                               return_value=_reader("available", _empty_concurrency_context())), \
+             mock.patch.object(ir_v2_source, "query_access_lockset",
+                               return_value=_reader("available", _empty_access_lockset())), \
+             mock.patch.object(ir_v2_source, "query_call_relation",
+                               return_value=_reader("available", _empty_call_relation())), \
+             mock.patch.object(ir_v2_source, "query_analysis",
+                               return_value=_reader("available")), \
+             mock.patch.object(ir_v2_source, "build_deref_resolution",
+                               return_value=_empty_deref()), \
+             mock.patch.object(adapter, "query_defect",
+                               side_effect=AssertionError("defect query called")):
+            evidence = skill_api.resolve_evidence(
+                "repo", "graph.db", defect_type="race_condition",
+                ir_version="2", file_path="src/t.c", include_candidates=True)
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertTrue(any(
+            "CANDIDATE_REQUESTED_BUT_UNAVAILABLE" in lim
+            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_stale_file_level_input_status_is_not_ok(self):
+        record = _record(status="stale")
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual(evidence["bundle_status"], "stale")
+        self.assertEqual(evidence["candidates"], [])
+        self.assertTrue(any("bundle status=stale" in lim
+                            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case08IRV1CompatibilityTests(unittest.TestCase):
+    def test_ir_v1_default_path_unchanged(self):
+        fixture_root = (ir_v2.__file__).rsplit("provenlattice", 1)[0]
+        # Load the captured race candidate through a stubbed adapter source,
+        # exactly like the pre-existing V1 compatibility tests.
+        from pathlib import Path
+        fixtures = Path(ir_v2.__file__).with_name("fixtures")
+        candidate = json.loads(
+            (fixtures / "race_candidate.json").read_text(encoding="utf-8"))
+        src = {"status": "ok", "result": {"candidates": [candidate]},
+               "error": None, "reason": None}
+        with mock.patch.object(adapter, "query_defect",
+                               side_effect=lambda *a, **k: copy.deepcopy(src)):
+            evidence = skill_api.resolve_evidence(
+                "repo", "graph.db", defect_type="race_condition")
+        self.assertEqual(evidence["ir_schema_version"], ir.IR_SCHEMA_VERSION)
+        self.assertEqual(evidence["run"]["projector_version"], "NOT_APPLICABLE")
+        self.assertEqual(ir.validate_evidence_ir_v1(evidence), [])
+        self.assertEqual(evidence["relations"], [])
+        self.assertEqual(evidence["claims"], [])
+        self.assertNotIn("candidate_binding", evidence["coverage"])
+        # V1 rejects IR V2-only options instead of silently changing behavior.
+        with self.assertRaises(ValueError):
+            skill_api.resolve_evidence(
+                "repo", "graph.db", defect_type="race_condition",
+                baseline_bundle=_baseline())
+
+
+class Case09CallCountTests(unittest.TestCase):
+    def test_no_extra_queries_or_defect_builds(self):
+        counts = {"cc": 0, "ql": 0, "qc": 0, "qd": 0, "deref": 0}
+
+        def cc(*a, **k):
+            counts["cc"] += 1
+            return _reader("available", _empty_concurrency_context())
+
+        def ql(*a, **k):
+            counts["ql"] += 1
+            return _reader("available", _empty_access_lockset())
+
+        def qc(*a, **k):
+            counts["qc"] += 1
+            return _reader("available", _empty_call_relation())
+
+        def qd(*a, **k):
+            counts["qd"] += 1
+            return _reader("available")
+
+        def deref(*a, **k):
+            counts["deref"] += 1
+            return _empty_deref()
+
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1")],
+            supporting_locations=[_supporting_location("ck-1", event_id="e1")])
+        with mock.patch.object(ir_v2_source, "query_concurrency_context",
+                               side_effect=cc), \
+             mock.patch.object(ir_v2_source, "query_access_lockset",
+                               side_effect=ql), \
+             mock.patch.object(ir_v2_source, "query_call_relation",
+                               side_effect=qc), \
+             mock.patch.object(ir_v2_source, "query_analysis",
+                               side_effect=qd), \
+             mock.patch.object(ir_v2_source, "build_deref_resolution",
+                               side_effect=deref), \
+             mock.patch.object(adapter, "query_defect",
+                               side_effect=AssertionError("defect query called")), \
+             mock.patch.object(adapter, "analyze_shared_access",
+                               side_effect=AssertionError("FactBundle rebuilt")):
+            evidence = skill_api.resolve_evidence(
+                "repo", "graph.db", defect_type="race_condition",
+                ir_version="2", file_path="src/t.c", baseline_bundle=bundle)
+        self.assertEqual(counts, {"cc": 1, "ql": 1, "qc": 1, "qd": 1, "deref": 1})
+        self.assertEqual([c["id"] for c in evidence["candidates"]], ["ck-1"])
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class Case10IsolationTests(unittest.TestCase):
+    def test_cross_database_and_workspace_bundle_reuse_is_rejected(self):
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1")],
+            supporting_locations=[_supporting_location("ck-1", event_id="e1")],
+            request={"case_workdir": "/path/repo-a",
+                     "database": "/path/db-a/codegraph.db",
+                     "defect_type": "race_condition"})
+        record, evidence = _assemble_with_readers(
+            baseline_bundle=bundle, repo="/path/repo-b", database="/path/db-b/codegraph.db")
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertTrue(any("baseline_case_workdir_mismatch" in lim
+                            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_cross_defect_type_bundle_reuse_is_rejected(self):
+        bundle = _baseline(
+            candidates=[_candidate_entry("ck-1", event_id="e1")],
+            supporting_locations=[_supporting_location("ck-1", event_id="e1")],
+            defect_type="race_condition")
+        record = _record(defect_type="double_free", baseline_bundle=bundle)
+        evidence = ir_v2.assemble_ir_v2(record)
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertTrue(any("baseline_defect_type_mismatch" in lim
+                            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_repeated_calls_do_not_leak_or_mutate_bundle(self):
+        bundle_a = _baseline(
+            candidates=[_candidate_entry("ck-a", event_id="e-a")],
+            supporting_locations=[_supporting_location("ck-a", event_id="e-a")])
+        bundle_b = _baseline(
+            candidates=[_candidate_entry("ck-b", event_id="e-b")],
+            supporting_locations=[_supporting_location("ck-b", event_id="e-b")])
+        snapshot_a = copy.deepcopy(bundle_a)
+        first = ir_v2.assemble_ir_v2(_record(baseline_bundle=bundle_a))
+        second = ir_v2.assemble_ir_v2(_record(baseline_bundle=bundle_b))
+        third = ir_v2.assemble_ir_v2(_record())
+        self.assertEqual([c["id"] for c in first["candidates"]], ["ck-a"])
+        self.assertEqual([c["id"] for c in second["candidates"]], ["ck-b"])
+        self.assertEqual(third["candidates"], [])
+        self.assertEqual(third["coverage"]["candidate_binding"]["mode"],
+                         "FILE_LEVEL_ONLY")
+        self.assertEqual(_serialize(snapshot_a), _serialize(bundle_a))
+        self.assertEqual(_serialize(first), _serialize(
+            ir_v2.assemble_ir_v2(_record(baseline_bundle=bundle_a))))
+
+
+if __name__ == "__main__":
+    unittest.main()

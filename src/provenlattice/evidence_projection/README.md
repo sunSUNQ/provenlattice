@@ -289,6 +289,32 @@ explicitly selects IR V2; any other value raises `UnknownIRVersionError`
 (fail-closed, no consumer-capability guessing). The two chains are independent
 and separately validated; IR V2 never mutates an IR V1 return object.
 
+### IR V2 candidate binding from an existing FactBundle (additive)
+
+`resolve_evidence(..., ir_version="2", file_path=...)` stays pure file-level by
+default. An already-built FactBundle v2.1 can be supplied as optional keyword
+`baseline_bundle=...` (or candidate binding can be explicitly requested with
+`include_candidates=True`). The bundle is passed through verbatim to
+`ir_v2_source.assemble_ir_v2_input`; the API never rebuilds a FactBundle and
+never runs a defect query. `coverage.candidate_binding.mode` reports one of:
+
+* `FILE_LEVEL_ONLY` — neither requested nor supplied; prior file-level output
+  (facts/relations, empty candidates/locations) is unchanged;
+* `CANDIDATE_BOUND` — a usable FactBundle supplied; candidates, locations and
+  candidate-bound `shared_access` facts are projected faithfully (candidate_key
+  -> candidate.id/candidate_key, source_fact_id/event_id/file/line/line_span/
+  semantic_role/anchor_class/provenance preserved; unresolved stays unresolved,
+  supporting never promoted to primary);
+* `CANDIDATE_REQUESTED_BUT_UNAVAILABLE` — requested but no usable bundle
+  (absent, invalid identity, terminal status `stale`/`failed`/`not_built`/
+  `timeout`, or reuse mismatch vs request workspace/database/defect_type);
+  no candidate/location is fabricated and a matching limitation token is added.
+
+File-level concurrency facts/relations are bound to a candidate only when every
+explicit engine event id they reference belongs uniquely to that candidate's
+FactBundle evidence; otherwise `candidate_id` stays `null` (no Cartesian
+product, no filename/symbol/text matching).
+
 ### IR V2 facts + relations (6F + 8R)
 
 | Class | Types |

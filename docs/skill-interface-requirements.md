@@ -175,3 +175,25 @@ IR V1 并行，二者均不互相改写返回对象。它打通「候选识别�
 IR V2 仅经显式 `ir_version="2"` + `file_path` 到达，缺省仍是 IR V1（§0）。新增事实只落在 IR V2
 的 `facts`/`relations`/`coverage`/`limitations`，不改写、不删除 IR V1 任何字段；旧 IR V1 消费者
 （不改 `ir_version`）不受影响。
+
+### 6.4 已有 FactBundle 的候选绑定（additive，可选）
+
+`resolve_evidence(..., ir_version="2", file_path=...)` 默认保持纯文件级模式。
+调用方可经可选关键字 `baseline_bundle=<FactBundle v2.1>` 传入已生成的候选证据
+（或 `include_candidates=True` 显式请求候选绑定）。`resolve_evidence` 不会重新
+构建 FactBundle、不会执行 defect query、不会增加图谱查询次数；FactBundle 必须由
+上游生成并显式传入（Fact Slice 的 evidence file selector 仍只处理文件级输入）。
+
+`coverage.candidate_binding.mode` 明确区分三种状态：
+
+| mode | 条件 | 行为 |
+|---|---|---|
+| `FILE_LEVEL_ONLY` | 未请求且未提供 baseline | 保持原文件级 facts/relations；candidates/locations 可为空 |
+| `CANDIDATE_BOUND` | 提供可用 FactBundle（`ok`/`partial`/`empty`） | 投影 candidates/locations/shared_access facts；保留 candidate_key、file/line/line_span、primary/supporting/unresolved、source_fact_id、event_id、provenance；不猜行号、不升级 anchor_class |
+| `CANDIDATE_REQUESTED_BUT_UNAVAILABLE` | 请求但无可用 bundle（缺失、身份无效/重复、状态 stale/failed/not_built/timeout、或与 request 的 workspace/database/defect_type 不匹配） | 不伪造候选/位置；在 limitations 写入对应 token；保留合法文件级事实/状态 |
+
+文件级并发事实/关系仅在其引用的**全部**真实 event_id 唯一归属同一候选时才绑定
+`candidate_id`；否则保持 `candidate_id=null`，禁止全量笛卡尔积、文件名/同名符号/
+文本相似度猜测。`unresolved` 位置原样保留（`anchor_class=unresolved`，不伪造
+file/line）；缺失 `source_fact_id`/`event_id` 的访问行不生成伪造 fact（记录 limitation）。
+
