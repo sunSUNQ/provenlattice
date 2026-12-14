@@ -100,6 +100,20 @@ class CallersDeclDefinitionTests(unittest.TestCase):
         self.assertEqual(len(result["caller_group"]["members"]), 2)
         self.assertEqual(result["caller_group"]["ambiguous_references"], 1)
 
+    def test_pointer_spacing_in_signature_is_equivalent(self) -> None:
+        self.build({
+            "src/ptr.h": "void ptr_fn(const char *name);\n",
+            "src/ptr.c": "void ptr_fn(const char* s) { (void)s; }\n",
+            "src/ptr_caller.c": (
+                "void use_ptr(void) { ptr_fn(\"x\"); }\n"
+            ),
+        })
+        result = self.callers("ptr_fn")
+        self.assertEqual(
+            [item["qualified_name"] for item in result["data"]],
+            ["use_ptr"])
+        self.assertEqual(len(result["caller_group"]["members"]), 2)
+
     def test_overloads_are_not_merged(self) -> None:
         self.build({
             "src/api.cpp": (

@@ -100,10 +100,16 @@ def _split_top_level(text: str, separator: str) -> list[str]:
 
 
 def _parameter_type_key(parameter: str) -> str:
-    """A parameter's type spelling, without its name or default value."""
+    """A parameter's type spelling, without its name or default value.
+
+    Pointer/reference punctuation is re-spaced before the trailing identifier
+    is dropped, so `char* name`, `char *name` and `char *` compare equal
+    without guessing at any other punctuation.
+    """
     text = " ".join(parameter.split())
     if "=" in text:
         text = text.split("=", 1)[0].rstrip()
+    text = " ".join(re.sub(r"\s*([*&]+)\s*", r" \1 ", text).split())
     if not text:
         return ""
     match = re.match(r"^(.*?)([A-Za-z_]\w*)$", text)
