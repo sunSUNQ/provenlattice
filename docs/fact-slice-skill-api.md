@@ -25,6 +25,13 @@ result = resolve_fact_slice(
 )
 ```
 
+Passing `selector={"kind": "file", "path": ..., "include_execution": true}`
+adds an additive top-level `execution` block (the canonical
+`execution-query-v1` envelope) and execution call-site facts; it is default
+off and leaves default slices unchanged (the frozen signature is unchanged).
+The Agent/Skill facade also exposes `resolve_execution_query(...)` returning
+the same envelope directly.  See [execution-query.md](execution-query.md).
+
 Two mutually exclusive modes:
 
 | Mode | Inputs | Behaviour |

@@ -191,6 +191,24 @@ def _fact_slice_manifest() -> dict[str, Any]:
             "requires_slice_token": True,
             "validates": list(FACT_SLICE_REUSE_VALIDATES),
         },
+        "execution_query": {
+            "version": "execution-query-v1",
+            "option": "include_execution",
+            "selector_key": "selector.include_execution",
+            "default": False,
+            "statuses": [
+                "disabled", "not_built", "stale", "unavailable",
+                "built_empty", "ready", "failed",
+            ],
+            "target_statuses": ["resolved", "candidate", "unresolved"],
+            "filters": ["file", "path_prefix", "line", "status", "site"],
+            "entrypoints": [
+                "cli:execution", "GraphQuery.get_execution",
+                "fact_slice.build_fact_slice", "fact_slice.slice_to_ir_v1",
+                "fact_slice.slice_to_ir_v2", "skill_api.resolve_fact_slice",
+                "skill_api.resolve_execution_query",
+            ],
+        },
     }
 
 
@@ -1138,6 +1156,36 @@ def resolve_fact_slice(
         return _fact_slice_invalid(exc.code, exc.detail)
 
 
+def resolve_execution_query(
+    case_workdir,
+    database=None,
+    *,
+    include_execution: bool = False,
+    file: str | None = None,
+    path_prefix: str | None = None,
+    line: int | None = None,
+    status: str | None = None,
+    site: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Agent/Skill facade for the canonical execution-query envelope.
+
+    Thin pass-through to :func:`provenlattice.execution_query.query_execution`;
+    ``include_execution=False`` is the default-off compatibility switch.
+    """
+    from ..execution_query import invalid_execution_envelope, query_execution
+
+    try:
+        _case, database_path = _fact_slice_paths(case_workdir, database)
+    except _FactSliceAPIError as exc:
+        return invalid_execution_envelope(exc.code)
+    return query_execution(
+        database_path, enabled=include_execution, file=file,
+        path_prefix=path_prefix, line=line, status=status, site=site,
+        limit=limit, offset=offset)
+
+
 class _CandidateSuggestAPIError(Exception):
     def __init__(
         self,
@@ -1561,4 +1609,5 @@ __all__ = [
     "resolve_evidence",
     "resolve_fact_slice",
     "resolve_candidate_suggestion",
+    "resolve_execution_query",
 ]

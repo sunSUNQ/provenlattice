@@ -1527,6 +1527,20 @@ class GraphQuery:
         )
         return self._bundle_result(bundle, started)
 
+    def get_execution(
+        self, *, include_execution: bool = False, file: str | None = None,
+        path_prefix: str | None = None, line: int | None = None,
+        status: str | None = None, site: str | None = None,
+        limit: int | None = None, offset: int = 0,
+    ) -> dict:
+        """Read-only execution-extension view (opt-in, default disabled)."""
+        from .execution_query import query_execution
+
+        return query_execution(
+            self.storage.path, enabled=include_execution, file=file,
+            path_prefix=path_prefix, line=line, status=status, site=site,
+            limit=limit, offset=offset)
+
     def status(self) -> dict:
         started = time.perf_counter()
         repository = self.storage.repository()

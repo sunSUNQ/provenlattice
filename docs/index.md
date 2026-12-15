@@ -7,6 +7,7 @@
 | [graph-data-model.md](graph-data-model.md) | 数据模型与三态引用 |
 | [incremental-update.md](incremental-update.md) | 增量流程 / Generation / 降级 / 可观测 |
 | [query-api.md](query-api.md) | CLI 与 GraphQuery 接口 |
+| [execution-query.md](execution-query.md) | B4 执行扩展读取：五接口开关、状态/三态与证据合同 |
 | [configuration.md](configuration.md) | 配置面与冻结常量 |
 | [migration-1.8.0.md](migration-1.8.0.md) | 版本门历史与迁移 |
 | [performance.md](performance.md) | 性能数据（含条件口径） |
