@@ -139,6 +139,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-ambiguous", action="store_true",
         help="also return ambiguous candidate callers from raw_references "
              "(evidence_level=candidate; default off)")
+    callers.add_argument(
+        "--include-test", action="store_true",
+        help="include callers classified as test code (default: production only)")
     callees = command("callees")
     callees.add_argument("symbol")
     references = command("references")
@@ -311,8 +314,10 @@ def run(args: argparse.Namespace) -> dict:
             if args.command == "definition":
                 return query.get_definition(args.symbol)
             if args.command == "callers":
-                return query.get_callers(args.symbol,
-                                         include_ambiguous=getattr(args, "include_ambiguous", False))
+                return query.get_callers(
+                    args.symbol,
+                    include_ambiguous=getattr(args, "include_ambiguous", False),
+                    include_test=getattr(args, "include_test", False))
             if args.command == "callees":
                 return query.get_callees(args.symbol)
             if args.command == "references":

@@ -9,7 +9,7 @@ from .identity import edge_id, path_id, repository_id, symbol_id
 from .models import Edge, Metrics, Node, ParsedFile, ParsedImport, ParsedReference, ParsedSymbol
 from .parser import parse_file_with_diagnostics
 from .resolver import CALL_KIND_VERSION, ReferenceResolver
-from .scanner import SourceFile, scan_repository
+from .scanner import SourceFile, classify_test_role, scan_repository
 from .shard import DirectoryShardStrategy, ShardStrategy, assign_shard, build_shards
 from .storage import SQLiteStorage
 
@@ -22,7 +22,10 @@ from .storage import SQLiteStorage
 #    and their initializer calls keep the enclosing scope (parse-time change).
 # 6: A1 follow-up #171 — recovered symbols/references now carry original
 #    source coordinates (byte-preserving directive blanking).
-PARSER_FACTS_VERSION = 6
+# 7: S2 #190 — File/symbol metadata now carries is_test/test_role/
+#    test_pattern (test-code classification); forces a rebuild so existing
+#    graphs stop silently lacking the marker.
+PARSER_FACTS_VERSION = 7
 
 
 class StaleGraphError(RuntimeError):
@@ -232,6 +235,8 @@ def build_graph(
             file_id, "File", repo_id, sid, file_id, PurePosixPath(source.relative_path).name,
             module, source.language, 1, None, None, source.source_hash, generation,
             {"relative_path": source.relative_path, "shard_path": shard_path,
+             "is_test": source.is_test, "test_pattern": source.test_pattern,
+             "test_role": "test_file" if source.is_test else "production",
              "parsed": parsed_to_dict(parsed)},
         )
         file_nodes[source.relative_path] = file_node
@@ -242,13 +247,17 @@ def build_graph(
             )
         )
         for draft in parsed.symbols:
+            test_role, test_role_source = classify_test_role(
+                draft.name, draft.qualified_name, draft.kind, source.is_test)
             node = Node(
                 symbol_id(repo_id, source.relative_path, draft.kind, draft.qualified_name, draft.signature),
                 draft.kind, repo_id, sid, file_id, draft.name, draft.qualified_name,
                 source.language, draft.start_line, draft.end_line, draft.signature,
                 source.source_hash, generation,
                 {**draft.metadata, "public": draft.public, "relative_path": source.relative_path,
-                 "shard_path": shard_path},
+                 "shard_path": shard_path, "is_test": source.is_test,
+                 "test_role": test_role, "test_role_source": test_role_source,
+                 "test_pattern": source.test_pattern},
             )
             existing = symbol_nodes_by_id.get(node.id)
             if existing is not None:
