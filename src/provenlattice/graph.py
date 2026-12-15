@@ -6,6 +6,10 @@ from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
 from .identity import edge_id, path_id, repository_id, symbol_id
+from .execution_assets import (
+    EXECUTION_INPUT_VERSION,
+    build_execution_assets,
+)
 from .models import Edge, Metrics, Node, ParsedFile, ParsedImport, ParsedReference, ParsedSymbol
 from .parser import parse_file_with_diagnostics
 from .resolver import CALL_KIND_VERSION, ReferenceResolver
@@ -288,6 +292,9 @@ def build_graph(
 def full_index(
     repo: str | Path, database: str | Path | None = None, *, strategy: ShardStrategy | None = None,
     repository_id_override: str | None = None,
+    build_execution: bool = False,
+    execution_provider=None,
+    execution_input_version: int = EXECUTION_INPUT_VERSION,
 ) -> dict:
     started = time.perf_counter()
     root = Path(repo).resolve()
@@ -340,4 +347,21 @@ def full_index(
             (__import__("json").dumps(metrics.to_dict(), sort_keys=True), repo_id, generation),
         )
         storage.connection.commit()
-    return {"repo_id": repo_id, "graph_generation": generation, "metrics": metrics.to_dict(), "database": str(database)}
+        result = {"repo_id": repo_id, "graph_generation": generation,
+                  "metrics": metrics.to_dict(), "database": str(database)}
+        if build_execution:
+            try:
+                result["execution"] = build_execution_assets(
+                    storage, repo_id=repo_id, root=root, generation=generation,
+                    provider=execution_provider, sources=sources,
+                    parsed_files=parsed_files,
+                    input_version=execution_input_version,
+                    update_mode="full_rebuild",
+                )
+            except Exception as error:  # extension failure must not block base graph
+                result["execution"] = {
+                    "status": "failed",
+                    "reason": f"{type(error).__name__}: {error}",
+                    "update_mode": "full_rebuild",
+                }
+    return result
