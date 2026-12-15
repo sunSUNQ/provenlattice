@@ -64,9 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
     index = command("index")
     index.add_argument("repo")
     index.add_argument("--shard-strategy", choices=("directory", "build-aware", "structural"), default="directory")
+    index.add_argument(
+        "--build-execution", action="store_true",
+        help="build the isolated execution-extension assets after the base graph (default off)")
     update = command("update")
     update.add_argument("repo", nargs="?", default=".")
     update.add_argument("--shard-strategy", choices=("directory", "build-aware", "structural"), default="directory")
+    update.add_argument(
+        "--build-execution", action="store_true",
+        help="build/refresh the isolated execution-extension assets (default off)")
     knowledge = command("knowledge")
     knowledge.add_argument("repo", nargs="?", default=".")
     knowledge.add_argument("--full", action="store_true", help="rebuild all knowledge documents")
@@ -221,9 +227,11 @@ def run(args: argparse.Namespace) -> dict:
         "structural": StructuralShardStrategy,
     }[strategy_name]()
     if args.command == "index":
-        return full_index(args.repo, database, strategy=strategy)
+        return full_index(args.repo, database, strategy=strategy,
+                          build_execution=getattr(args, "build_execution", False))
     if args.command == "update":
-        return incremental_update(args.repo, database, strategy=strategy)
+        return incremental_update(args.repo, database, strategy=strategy,
+                                  build_execution=getattr(args, "build_execution", False))
     if args.command == "knowledge":
         return index_knowledge(args.repo, database, incremental=not args.full)
     if args.command == "analyze":

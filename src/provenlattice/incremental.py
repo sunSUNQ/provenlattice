@@ -6,6 +6,15 @@ import time
 from pathlib import Path
 
 from .graph import PARSER_FACTS_VERSION, build_graph, parsed_from_dict
+from .execution_assets import (
+    EXECUTION_INPUT_VERSION,
+    STATUS_BUILT_EMPTY,
+    STATUS_READY,
+    build_execution_assets,
+    collect_execution_assets,
+    execution_assets_status,
+    publish_execution_assets,
+)
 from .identity import path_id, repository_id, symbol_id
 from .impact import compute_impact_frontier
 from .models import Delta, Edge, Metrics, Node, ParsedFile, RawReference, Shard
@@ -291,9 +300,53 @@ def _parser_facts_current(storage: SQLiteStorage, repo_id: str) -> bool:
     )
 
 
+def _execution_reuse_or_build(
+    storage: SQLiteStorage, *, database: Path, repo_id: str, root: Path,
+    generation: int, sources, provider, input_version: int,
+) -> dict:
+    """Build switch on, no base change: reuse fresh assets or build once."""
+    status = execution_assets_status(
+        database, enabled=True, expected_input_version=input_version)
+    if status["status"] in (STATUS_READY, STATUS_BUILT_EMPTY):
+        return {
+            "status": status["status"],
+            "reused": True,
+            "reason": "reused_fresh_assets",
+            "fact_count": status["counts"]["facts"],
+            "relation_count": status["counts"]["relations"],
+            "manifest": status.get("manifest"),
+            "cost_ms": 0.0,
+        }
+    parsed_files = {}
+    if provider is not None:
+        cache = storage.parser_cache(repo_id)
+        parsed_files = {path: parsed_from_dict(value) for path, value in cache.items()}
+    started = time.perf_counter()
+    try:
+        result = build_execution_assets(
+            storage, repo_id=repo_id, root=root, generation=generation,
+            provider=provider, sources=sources, parsed_files=parsed_files,
+            input_version=input_version, update_mode="full_rebuild",
+        )
+        result["reused"] = False
+        result["reason"] = "assets_missing_or_stale"
+        return result
+    except Exception as error:
+        return {
+            "status": "failed",
+            "reason": f"{type(error).__name__}: {error}",
+            "update_mode": "full_rebuild",
+            "reused": False,
+            "cost_ms": round((time.perf_counter() - started) * 1000, 3),
+        }
+
+
 def incremental_update(
     repo: str | Path, database: str | Path | None = None, *, strategy: ShardStrategy | None = None,
     repository_id_override: str | None = None,
+    build_execution: bool = False,
+    execution_provider=None,
+    execution_input_version: int = EXECUTION_INPUT_VERSION,
 ) -> dict:
     started = time.perf_counter()
     # TI-08 (W2): phase timings + peak RSS. Samples are taken at phase
@@ -338,7 +391,7 @@ def incremental_update(
                 )
             _sample_rss()
             elapsed_ms = (time.perf_counter() - started) * 1000
-            return {
+            fast_result = {
                 "repo_id": repo_id,
                 "graph_generation": generation,
                 "changed": False,
@@ -357,6 +410,13 @@ def incremental_update(
                 "fallback_reason": None,
                 "peak_rss_mb": round(max(rss_samples), 3) if rss_samples else None,
             }
+            if build_execution:
+                fast_result["execution"] = _execution_reuse_or_build(
+                    storage, database=database, repo_id=repo_id, root=root,
+                    generation=generation, sources=sources,
+                    provider=execution_provider, input_version=execution_input_version,
+                )
+            return fast_result
 
         old_cache = storage.parser_cache(repo_id)
         stale_parser: set[str] = set()
@@ -455,6 +515,21 @@ def incremental_update(
             repository_id_override=repo_id,
         )
         build_phase_ended = time.perf_counter()
+        execution_payload = None
+        execution_collect_error = None
+        execution_collect_started = None
+        execution_provider_cost = None
+        if build_execution:
+            execution_collect_started = time.perf_counter()
+            provider_started = time.perf_counter()
+            try:
+                facts, relations = collect_execution_assets(
+                    execution_provider, root, sources, parsed_files, new_generation)
+                execution_provider_cost = (
+                    time.perf_counter() - provider_started) * 1000
+                execution_payload = (facts, relations)
+            except Exception as error:
+                execution_collect_error = f"{type(error).__name__}: {error}"
         # TI-05 O3: unchanged files' parsed facts have no consumer after
         # build_graph — release them before the write path.
         for path in current_paths & old_paths - reparsed:
@@ -625,6 +700,37 @@ def incremental_update(
             (json.dumps(metrics.to_dict(), sort_keys=True), repo_id, new_generation),
         )
         storage.connection.commit()
+        if build_execution:
+            execution_result = None
+            if execution_collect_error is not None:
+                execution_result = {
+                    "status": "failed",
+                    "reason": execution_collect_error,
+                    "update_mode": "full_rebuild",
+                    "cost_ms": round(
+                        (time.perf_counter() - execution_collect_started) * 1000, 3),
+                }
+            else:
+                facts, relations = execution_payload
+                try:
+                    execution_result = publish_execution_assets(
+                        storage, repo_id=repo_id, generation=new_generation,
+                        facts=facts, relations=relations,
+                        input_version=execution_input_version,
+                        update_mode="full_rebuild",
+                        provider_cost_ms=execution_provider_cost,
+                        started_at=execution_collect_started,
+                    )
+                    execution_result["reused"] = False
+                    execution_result["reason"] = "base_generation_changed"
+                except Exception as error:
+                    execution_result = {
+                        "status": "failed",
+                        "reason": f"{type(error).__name__}: {error}",
+                        "update_mode": "full_rebuild",
+                        "cost_ms": round(
+                            (time.perf_counter() - execution_collect_started) * 1000, 3),
+                    }
         _sample_rss()
         write_phase_ended = time.perf_counter()
         phases = {
@@ -634,7 +740,7 @@ def incremental_update(
             "write_ms": round((write_phase_ended - write_phase_started) * 1000, 3),
             "total_ms": round(metrics.incremental_time_ms, 3),
         }
-    return {
+    result = {
         "repo_id": repo_id, "graph_generation": new_generation, "changed": True,
         "changes": {"added": sorted(added), "modified": sorted(modified), "deleted": sorted(deleted)},
         "delta": delta.to_dict(), "metrics": metrics.to_dict(), "database": str(database),
@@ -644,3 +750,6 @@ def incremental_update(
         "peak_rss_mb": round(max(rss_samples), 3) if rss_samples else None,
         "write_ratio": round(write_ratio, 4),
     }
+    if build_execution:
+        result["execution"] = execution_result
+    return result
