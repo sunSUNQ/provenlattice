@@ -210,7 +210,11 @@ class ExecutionAssetTests(unittest.TestCase):
             expected_input_version=EXECUTION_INPUT_VERSION + 1)
         self.assertEqual(ready["status"], "ready")
         with closing(sqlite3.connect(self.database)) as conn:
-            conn.execute("UPDATE repositories SET repo_id='repo:other'")
+            row = conn.execute("SELECT repo_id, metadata FROM repositories LIMIT 1").fetchone()
+            metadata = json.loads(row[1] or "{}")
+            metadata[execution_assets.MANIFEST_KEY]["repo_id"] = "repo:other"
+            conn.execute("UPDATE repositories SET metadata=? WHERE repo_id=?",
+                         (json.dumps(metadata), row[0]))
             conn.commit()
         mismatch = query_execution_assets(self.database, enabled=True)
         self.assertEqual(mismatch["status"], "unavailable")
@@ -366,6 +370,118 @@ class ExecutionAssetTests(unittest.TestCase):
                          "not_built")
         self.assertEqual(base_snapshot(self.database)["calls"],
                          self.clean_base("clean-invalid.db")["calls"])
+
+    def test_switching_repo_never_reads_previous_repo_assets(self) -> None:
+        repo_a = Path(self.temp.name) / "repo_a"
+        repo_b = Path(self.temp.name) / "repo_b"
+        write(repo_a / "python/a.py", "def alpha():\n    return beta()\n")
+        write(repo_b / "python/b.py", "def beta():\n    return 1\n")
+        shared = Path(self.temp.name) / "shared.db"
+        full_index(repo_a, shared, build_execution=True,
+                   execution_provider=make_provider("A"))
+        first = query_execution_assets(shared, enabled=True)
+        self.assertEqual(first["status"], "ready")
+        self.assertEqual(first["manifest"]["repo_id"],
+                         base_snapshot(shared)["metadata"]["execution_extension"]["repo_id"])
+        self.assertTrue(all(f["file"] == "python/a.py" for f in first["facts"]))
+
+        # Index repo B into the same database with build OFF: the stale repo A
+        # manifest row must not answer for B.
+        full_index(repo_b, shared)
+        clean_b = Path(self.temp.name) / "clean-b.db"
+        full_index(repo_b, clean_b)
+        self.assertEqual(base_snapshot(shared)["calls"],
+                         base_snapshot(clean_b)["calls"])
+        between = query_execution_assets(shared, enabled=True)
+        self.assertEqual(between["status"], "not_built")
+        self.assertEqual(between["facts"], [])
+
+        # A no-change update on B with build ON must rebuild, not reuse A.
+        update = incremental_update(
+            repo_b, shared, build_execution=True,
+            execution_provider=make_provider("B"))
+        self.assertFalse(update["changed"])
+        self.assertFalse(update["execution"]["reused"])
+        self.assertEqual(update["execution"]["status"], "ready")
+        after = query_execution_assets(shared, enabled=True)
+        self.assertEqual(after["status"], "ready")
+        self.assertTrue(after["facts"])
+        self.assertTrue(all(f["file"] != "python/a.py" for f in after["facts"]))
+        self.assertTrue(any(f["file"] == "python/b.py" for f in after["facts"]))
+        self.assertNotEqual(after["manifest"]["repo_id"], first["manifest"]["repo_id"])
+        with closing(sqlite3.connect(shared)) as conn:
+            current_repo_id = conn.execute("SELECT DISTINCT repo_id FROM files").fetchone()[0]
+        self.assertEqual(after["manifest"]["repo_id"], current_repo_id)
+        # Base graph still has only B's calls and no A node/edge leakage.
+        with GraphQuery(shared) as query:
+            self.assertEqual(query.find_symbol("alpha")["data"], [])
+            self.assertEqual(len(query.find_symbol("beta")["data"]), 1)
+
+    def _corrupt_ready_copy(self, name: str):
+        ready = Path(self.temp.name) / "ready.db"
+        full_index(self.root, ready, build_execution=True,
+                   execution_provider=self.providers())
+        copy = Path(self.temp.name) / name
+        copy.write_bytes(ready.read_bytes())
+        return copy
+
+    def _set_manifest(self, database: Path, mutate) -> None:
+        with closing(sqlite3.connect(database)) as conn:
+            row = conn.execute(
+                "SELECT repo_id, metadata FROM repositories LIMIT 1").fetchone()
+            metadata = json.loads(row[1] or "{}")
+            mutate(metadata[execution_assets.MANIFEST_KEY])
+            conn.execute("UPDATE repositories SET metadata=? WHERE repo_id=?",
+                         (json.dumps(metadata), row[0]))
+            conn.commit()
+
+    def test_corrupted_assets_fail_closed_and_update_recovers(self) -> None:
+        cases = {}
+
+        payload_db = self._corrupt_ready_copy("corrupt-payload.db")
+        with closing(sqlite3.connect(payload_db)) as conn:
+            conn.execute(
+                "UPDATE analysis_nodes SET payload='[]' WHERE feature=? AND "
+                "analysis_node_id=(SELECT analysis_node_id FROM analysis_nodes "
+                "WHERE feature=? ORDER BY analysis_node_id LIMIT 1)",
+                (execution_assets.EXECUTION_FEATURE, execution_assets.EXECUTION_FEATURE),
+            )
+            conn.commit()
+        cases["payload"] = (payload_db, "asset_payload_corrupt")
+
+        generation_db = self._corrupt_ready_copy("corrupt-generation.db")
+        self._set_manifest(generation_db,
+                           lambda manifest: manifest.__setitem__("base_generation", "broken"))
+        cases["generation"] = (generation_db, "manifest_invalid")
+
+        status_db = self._corrupt_ready_copy("corrupt-status.db")
+        self._set_manifest(status_db,
+                           lambda manifest: manifest.__setitem__("status", "building"))
+        cases["status"] = (status_db, "manifest_not_ready")
+
+        base_calls = self.clean_base("clean-corrupt-base.db")["calls"]
+        for name, (database, reason) in cases.items():
+            with self.subTest(name=name):
+                result = query_execution_assets(database, enabled=True)
+                self.assertEqual(result["status"], "unavailable")
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(result["facts"], [])
+                self.assertEqual(result["relations"], [])
+                # Closing the build switch keeps the base update healthy.
+                off = incremental_update(self.root, database, build_execution=False)
+                self.assertFalse(off["changed"])
+                self.assertEqual(base_snapshot(database)["calls"], base_calls)
+                # Re-enabling build on the no-change path repairs the assets.
+                retry = incremental_update(
+                    self.root, database, build_execution=True,
+                    execution_provider=self.providers())
+                self.assertFalse(retry["changed"])
+                self.assertFalse(retry["execution"]["reused"])
+                self.assertEqual(retry["execution"]["status"], "ready")
+                recovered = query_execution_assets(database, enabled=True)
+                self.assertEqual(recovered["status"], "ready")
+                self.assertTrue(recovered["facts"])
+                self.assertEqual(base_snapshot(database)["calls"], base_calls)
 
 
 if __name__ == "__main__":

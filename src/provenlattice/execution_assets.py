@@ -155,6 +155,67 @@ def _decode_metadata(raw) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _current_repository_id(connection: sqlite3.Connection) -> tuple[str | None, str | None]:
+    """Resolve the repository that owns the *current* base snapshot.
+
+    A single database can contain stale ``repositories`` rows from an earlier
+    full_index of another path. The base tables are replaced atomically, so
+    their non-knowledge rows identify the current owner; ambiguity fails
+    closed instead of picking an arbitrary manifest row.
+    """
+    ids: set[str] = set()
+    queries = (
+        "SELECT DISTINCT repo_id FROM files",
+        "SELECT DISTINCT repo_id FROM nodes "
+        "WHERE COALESCE(json_extract(metadata, '$.layer'), 'code') != 'knowledge'",
+        "SELECT DISTINCT repo_id FROM edges "
+        "WHERE COALESCE(json_extract(metadata, '$.layer'), 'code') != 'knowledge'",
+        "SELECT DISTINCT repo_id FROM raw_references",
+    )
+    for sql in queries:
+        try:
+            ids.update(row[0] for row in connection.execute(sql) if row and row[0])
+        except sqlite3.Error:
+            continue
+    if len(ids) == 1:
+        return next(iter(ids)), None
+    if len(ids) > 1:
+        return None, "ambiguous_repository"
+    try:
+        rows = connection.execute("SELECT repo_id FROM repositories").fetchall()
+    except sqlite3.Error:
+        rows = []
+    ids = {row[0] for row in rows if row and row[0]}
+    if len(ids) == 1:
+        return next(iter(ids)), None
+    if len(ids) > 1:
+        return None, "ambiguous_repository"
+    return None, "repository_missing"
+
+
+def _validate_manifest(manifest) -> tuple[bool, str | None]:
+    if not isinstance(manifest, dict):
+        return False, "manifest_invalid"
+    int_fields = ("schema_version", "input_version", "base_generation",
+                  "fact_count", "relation_count")
+    for field in int_fields:
+        value = manifest.get(field)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False, "manifest_invalid"
+    for field in ("extension", "repo_id", "asset_digest", "status"):
+        if not isinstance(manifest.get(field), str) or not manifest.get(field):
+            return False, "manifest_invalid"
+    if manifest.get("extension") != EXECUTION_EXTENSION:
+        return False, "manifest_incompatible"
+    if manifest.get("schema_version") != EXECUTION_SCHEMA_VERSION:
+        return False, "manifest_incompatible"
+    if manifest.get("status") != "built":
+        return False, "manifest_not_ready"
+    if manifest.get("fact_count", -1) < 0 or manifest.get("relation_count", -1) < 0:
+        return False, "manifest_invalid"
+    return True, None
+
+
 def _file_ids(connection: sqlite3.Connection) -> dict[str, str]:
     try:
         return {
@@ -183,6 +244,12 @@ def publish_execution_assets(
     connection = storage.connection
     connection.executescript(ANALYSIS_SCHEMA)
     connection.commit()
+    current_repo_id, repo_reason = _current_repository_id(connection)
+    if current_repo_id != repo_id:
+        raise ExecutionAssetError(
+            f"cannot publish execution assets for {repo_id!r}: current base snapshot "
+            f"belongs to {current_repo_id!r} ({repo_reason or 'repository_mismatch'})"
+        )
     file_ids = _file_ids(connection)
     total_cost = (time.perf_counter() - started_at) * 1000 if started_at is not None else None
     manifest = {
@@ -281,20 +348,24 @@ def build_execution_assets(
     )
 
 
-def _read_manifest(connection: sqlite3.Connection) -> tuple[dict | None, dict | None]:
+def _read_manifest(connection: sqlite3.Connection) -> tuple[dict | None, dict | None, str | None]:
+    repo_id, reason = _current_repository_id(connection)
+    if repo_id is None:
+        return None, None, reason
     try:
         row = connection.execute(
-            "SELECT repo_id, current_generation, metadata FROM repositories LIMIT 1"
+            "SELECT repo_id, current_generation, metadata FROM repositories WHERE repo_id=?",
+            (repo_id,),
         ).fetchone()
     except sqlite3.Error:
-        return None, None
+        return None, None, "repository_unreadable"
     if row is None:
-        return None, None
+        return None, None, "repository_missing"
     metadata = _decode_metadata(row[2])
     manifest = metadata.get(MANIFEST_KEY)
-    if not isinstance(manifest, dict):
-        manifest = None
-    return dict(row), manifest
+    if manifest is not None and not isinstance(manifest, dict):
+        manifest = {"__invalid__": True}
+    return dict(row), manifest, None
 
 
 def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
@@ -342,16 +413,28 @@ def query_execution_assets(
         return base
     try:
         connection.row_factory = sqlite3.Row
-        repository, manifest = _read_manifest(connection)
+        repository, manifest, problem = _read_manifest(connection)
         if repository is None:
-            base.update(status=STATUS_NOT_BUILT, reason="repository_missing")
+            status = STATUS_UNAVAILABLE if problem == "ambiguous_repository" else STATUS_NOT_BUILT
+            base.update(status=status, reason=problem or "repository_missing")
             return base
-        current_generation = int(repository["current_generation"])
+        current_generation = repository["current_generation"]
+        if isinstance(current_generation, bool) or not isinstance(current_generation, int):
+            base.update(status=STATUS_UNAVAILABLE, reason="repository_invalid")
+            return base
         base["freshness"]["current_generation"] = current_generation
         if manifest is None:
-            base.update(status=STATUS_NOT_BUILT, reason="manifest_missing")
+            base.update(status=STATUS_NOT_BUILT,
+                        reason=problem if problem else "manifest_missing")
+            return base
+        if problem:
+            base.update(status=STATUS_UNAVAILABLE, reason=problem)
             return base
         base["manifest"] = manifest
+        valid, manifest_problem = _validate_manifest(manifest)
+        if not valid:
+            base.update(status=STATUS_UNAVAILABLE, reason=manifest_problem)
+            return base
         base["freshness"].update(
             input_version=manifest.get("input_version"),
             base_generation=manifest.get("base_generation"),
@@ -359,14 +442,10 @@ def query_execution_assets(
         if manifest.get("repo_id") != repository["repo_id"]:
             base.update(status=STATUS_UNAVAILABLE, reason="repository_mismatch")
             return base
-        if manifest.get("extension") != EXECUTION_EXTENSION or \
-                manifest.get("schema_version") != EXECUTION_SCHEMA_VERSION:
-            base.update(status=STATUS_UNAVAILABLE, reason="manifest_incompatible")
-            return base
-        if int(manifest.get("input_version") or 0) != int(expected_input_version):
+        if manifest.get("input_version") != int(expected_input_version):
             base.update(status=STATUS_STALE, reason="input_version_mismatch")
             return base
-        if int(manifest.get("base_generation") or 0) != current_generation:
+        if manifest.get("base_generation") != current_generation:
             base.update(status=STATUS_STALE, reason="generation_mismatch")
             return base
         if not (_table_exists(connection, "analysis_nodes")
@@ -375,36 +454,43 @@ def query_execution_assets(
             return base
         facts = []
         relations = []
-        for row in connection.execute(
-            "SELECT payload FROM analysis_nodes WHERE feature=? ORDER BY analysis_node_id",
-            (EXECUTION_FEATURE,),
-        ):
-            try:
+        try:
+            for row in connection.execute(
+                "SELECT payload FROM analysis_nodes WHERE feature=? ORDER BY analysis_node_id",
+                (EXECUTION_FEATURE,),
+            ):
                 stored = json.loads(row[0])
-            except (TypeError, ValueError):
-                base.update(status=STATUS_UNAVAILABLE, reason="asset_payload_corrupt")
-                return base
-            if stored.get("repo_id") != repository["repo_id"]:
-                base.update(status=STATUS_UNAVAILABLE, reason="asset_repository_mismatch")
-                return base
-            facts.append({key: stored.get(key) for key in ("id", "kind", "file", "line", "payload")})
-        for row in connection.execute(
-            "SELECT payload FROM analysis_edges WHERE feature=? ORDER BY analysis_edge_id",
-            (EXECUTION_FEATURE,),
-        ):
-            try:
+                if not isinstance(stored, dict) or not isinstance(stored.get("id"), str) or \
+                        not isinstance(stored.get("kind"), str):
+                    base.update(status=STATUS_UNAVAILABLE, reason="asset_payload_corrupt")
+                    return base
+                if stored.get("repo_id") != repository["repo_id"]:
+                    base.update(status=STATUS_UNAVAILABLE, reason="asset_repository_mismatch")
+                    return base
+                facts.append({
+                    key: stored.get(key) for key in ("id", "kind", "file", "line", "payload")
+                })
+            for row in connection.execute(
+                "SELECT payload FROM analysis_edges WHERE feature=? ORDER BY analysis_edge_id",
+                (EXECUTION_FEATURE,),
+            ):
                 stored = json.loads(row[0])
-            except (TypeError, ValueError):
-                base.update(status=STATUS_UNAVAILABLE, reason="asset_payload_corrupt")
-                return base
-            if stored.get("repo_id") != repository["repo_id"]:
-                base.update(status=STATUS_UNAVAILABLE, reason="asset_repository_mismatch")
-                return base
-            relations.append({
-                key: stored.get(key) for key in ("id", "kind", "src", "dst", "file", "payload")
-            })
-        if (len(facts) != int(manifest.get("fact_count", -1))
-                or len(relations) != int(manifest.get("relation_count", -1))
+                if not isinstance(stored, dict) or not all(
+                        isinstance(stored.get(key), str) for key in ("id", "kind", "src", "dst")):
+                    base.update(status=STATUS_UNAVAILABLE, reason="asset_payload_corrupt")
+                    return base
+                if stored.get("repo_id") != repository["repo_id"]:
+                    base.update(status=STATUS_UNAVAILABLE, reason="asset_repository_mismatch")
+                    return base
+                relations.append({
+                    key: stored.get(key)
+                    for key in ("id", "kind", "src", "dst", "file", "payload")
+                })
+        except (TypeError, ValueError, sqlite3.Error):
+            base.update(status=STATUS_UNAVAILABLE, reason="asset_payload_corrupt")
+            return base
+        if (len(facts) != manifest.get("fact_count")
+                or len(relations) != manifest.get("relation_count")
                 or asset_digest(facts, relations) != manifest.get("asset_digest")):
             base.update(status=STATUS_UNAVAILABLE, reason="asset_integrity_mismatch")
             return base

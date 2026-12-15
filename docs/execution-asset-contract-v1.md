@@ -76,9 +76,15 @@
   before extension build, and extension failure is returned as
   `result["execution"] = {"status": "failed", ...}` without raising.
 - Partial/corrupt assets are detected by count + digest verification and
-  return `unavailable` with no facts.
+  return `unavailable` with no facts. Non-dict payloads, malformed JSON,
+  non-integer manifest fields and non-`built` manifest status all fail
+  closed (`asset_payload_corrupt` / `manifest_invalid` /
+  `manifest_not_ready`) and never raise out of a query or base update.
 - Other-repo or wrong-generation manifests return `unavailable`/`stale`
-  with no facts.
+  with no facts. The owning repository is resolved from the current base
+  snapshot tables (not an arbitrary `repositories` row), so a database that
+  was later re-indexed from another path cannot serve the previous repo's
+  assets; publish also verifies the current base owner.
 
 ## 5. Incremental invalidation and recovery
 
