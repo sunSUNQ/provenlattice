@@ -307,8 +307,25 @@ never runs a defect query. `coverage.candidate_binding.mode` reports one of:
   supporting never promoted to primary);
 * `CANDIDATE_REQUESTED_BUT_UNAVAILABLE` — requested but no usable bundle
   (absent, invalid identity, terminal status `stale`/`failed`/`not_built`/
-  `timeout`, or reuse mismatch vs request workspace/database/defect_type);
-  no candidate/location is fabricated and a matching limitation token is added.
+  `timeout`, or reuse mismatch vs effective request workspace/database,
+  defect_type/entry/target_symbols, child-row candidate_key conflict, or the
+  current sparse_cfg event snapshot); no candidate/location is fabricated and
+  a matching limitation token is added.
+
+Snapshot and reuse identity are verified against the existing readers only:
+the effective database comparison treats an omitted database and its explicit
+`<repo>/.provenlattice/codegraph.db` path as equivalent in both directions, and
+baseline-cited event ids/files/lines must still exist in the current sparse_cfg
+events for the same file. Anything missing or conflicting fails closed.
+FactBundle v2.1 carries no generation/source_hash field, so the provable
+snapshot identity is the cited sparse_cfg event identity; strict generation
+verification would require an Owner interface extension (out of scope).
+
+Projected `fact_id` values are deterministic and globally unique: source ids
+stay untouched inside payloads (`source_fact_id` / `event_id` /
+`access_event_id`); colliding facts keep `shared_access` at the preferred id
+and receive a stable `<preferred>~<fact_type>[@<candidate_id>]` suffix (with a
+`#N` tail only if needed). Every input fact is preserved.
 
 File-level concurrency facts/relations are bound to a candidate only when every
 explicit engine event id they reference belongs uniquely to that candidate's

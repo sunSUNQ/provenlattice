@@ -28,14 +28,15 @@ Contract honoured (Owner decision #87, R2):
 * **existing FactBundle reuse** -- an optional already-built ``baseline_bundle``
   is passed through to the input record without rebuilding it or running a
   defect query; mismatch information already in the bundle (defect_type,
-  request workspace/database) is checked fail-closed.
+  request entry/target_symbols/effective workspace+database) and the current
+  sparse_cfg event snapshot are checked fail-closed.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from provenlattice.analysis_call_relation import query_call_relation
 from provenlattice.analysis_concurrency_context import (
@@ -78,18 +79,22 @@ def _qc(repo, database, file_path) -> tuple[str, Any, str | None]:
         return "failed", None, "%s: %s" % (type(exc).__name__, exc)
 
 
-def _qd(repo, database, file_path, enable_deref) -> tuple[str, Any, str | None]:
+def _qd(repo, database, file_path, enable_deref):
     try:
         env = query_analysis(repo, "sparse_cfg", file_path=file_path,
                              database=database)
         if env.get("status") != "available":
             return (str(env.get("status") or "failed"), None,
-                    env.get("reason"))
+                    env.get("reason"), None)
         events = env.get("events") or []
         result = build_deref_resolution(events, enable=enable_deref)
-        return "available", result, None
+        # A real sparse_cfg envelope always carries "events" (possibly []).
+        # It is the existing current-snapshot ledger used to verify a baseline
+        # bundle without issuing any additional query.
+        snapshot = list(events) if "events" in env else None
+        return "available", result, None, snapshot
     except Exception as exc:  # noqa: BLE001
-        return "failed", None, "%s: %s" % (type(exc).__name__, exc)
+        return "failed", None, "%s: %s" % (type(exc).__name__, exc), None
 
 
 def _aggregate(statuses: list[str]) -> str:
@@ -118,18 +123,39 @@ def _normalized_path(value: Any) -> str | None:
         return None
 
 
+def _effective_database(repo: str | Path, database: str | Path | None):
+    if database is not None and str(database).strip():
+        return database
+    try:
+        return Path(repo) / ".provenlattice" / "codegraph.db"
+    except (TypeError, ValueError):
+        return None
+
+
 def _baseline_origin_error(
     baseline: Mapping[str, Any],
     repo: str | Path,
     database: str | Path | None,
     defect_type: str,
+    target_symbols: Any = (),
 ) -> str | None:
     """Fail-closed reuse check for an existing FactBundle.
 
     Only identity fields already published in the bundle are compared:
-    ``defect_type`` and, when present, ``request.case_workdir`` /
-    ``request.database``.  No engine or database query is issued.
+    ``defect_type``, ``request.entry`` / ``request.defect_type`` /
+    ``request.target_symbols`` and the **effective** workspace/database paths
+    (a default database path and its explicit spelling are equivalent in both
+    directions).  No engine or database query is issued.
     """
+    def symbols(value: Any) -> list[str]:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value]
+        return [str(value)]
+
     baseline_type = str(baseline.get("defect_type") or "")
     if baseline_type and defect_type and baseline_type != defect_type:
         return "baseline_defect_type_mismatch:%s!=%s" % (
@@ -137,21 +163,144 @@ def _baseline_origin_error(
     request = baseline.get("request")
     if not isinstance(request, Mapping):
         return None
+    request_type = str(request.get("defect_type") or "")
+    if request_type and defect_type and request_type != defect_type:
+        return "baseline_request_defect_type_mismatch:%s!=%s" % (
+            request_type, defect_type)
+    expected_entry = {
+        "race_condition": "analyze_shared_access",
+        "double_free": "analyze_double_free",
+        "lock_order": "analyze_lock_order",
+        "resource_lifetime": "analyze_resource_lifetime",
+        "use_after_free": "analyze_use_after_free",
+        "null_flow": "analyze_null_flow",
+        "mismatched_free": "analyze_mismatched_free",
+    }.get(defect_type)
+    request_entry = str(request.get("entry") or "")
+    if request_entry and expected_entry and request_entry != expected_entry:
+        return "baseline_query_entry_mismatch:%s!=%s" % (
+            request_entry, expected_entry)
+    if "target_symbols" in request:
+        if symbols(request.get("target_symbols")) != symbols(target_symbols):
+            return "baseline_target_symbols_mismatch"
     expected_repo = _normalized_path(request.get("case_workdir"))
     actual_repo = _normalized_path(repo)
     if expected_repo and actual_repo and expected_repo != actual_repo:
         return "baseline_case_workdir_mismatch"
-    expected_database = _normalized_path(request.get("database"))
-    if expected_database:
-        actual_database = database
-        if actual_database is None:
-            try:
-                actual_database = Path(repo) / ".provenlattice" / "codegraph.db"
-            except (TypeError, ValueError):
-                actual_database = None
-        if _normalized_path(actual_database) != expected_database:
-            return "baseline_database_mismatch"
+    request_database = request.get("database")
+    if request_database is not None and str(request_database).strip():
+        base_database = request_database
+    else:
+        base_root = (request.get("case_workdir")
+                     or repo)
+        base_database = _effective_database(base_root, None)
+    actual_database = _effective_database(repo, database)
+    expected_db_key = _normalized_path(base_database)
+    actual_db_key = _normalized_path(actual_database)
+    if expected_db_key and actual_db_key and expected_db_key != actual_db_key:
+        return "baseline_database_mismatch"
     return None
+
+
+def _path_key(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return os.path.normcase(text)
+
+
+def _baseline_snapshot_error(
+    baseline: Mapping[str, Any],
+    file_path: str,
+    events: Iterable[Mapping[str, Any]],
+) -> str | None:
+    """Verify a baseline's cited engine events still belong to the current
+    sparse_cfg snapshot of ``file_path``.
+
+    The check consumes only the already-issued sparse_cfg query (event ids,
+    file, line).  Anything that cannot be proven against this snapshot — a
+    different file, an event missing now, or a moved line — fails closed.
+    """
+    current: dict[str, Mapping[str, Any]] = {}
+    for event in events:
+        if isinstance(event, Mapping) and event.get("event_id"):
+            current[str(event["event_id"])] = event
+    target_file = _path_key(file_path)
+    verified_events = 0
+    has_candidates = bool(baseline.get("evidence_locations"))
+
+    def check_ref(file_value: Any, line_value: Any,
+                  event_id: Any, source_fact_id: Any) -> str | None:
+        nonlocal verified_events
+        file_key = _path_key(file_value)
+        if file_key and target_file and file_key != target_file:
+            return "baseline_snapshot_file_unverifiable:%s" % file_key
+        event_ids: list[str] = []
+        eid = str(event_id or "").strip()
+        sid = str(source_fact_id or "").strip()
+        if eid:
+            event_ids.append(eid)
+        if sid and sid != eid and (sid.startswith("event:") or sid in current):
+            event_ids.append(sid)
+        for item in event_ids:
+            event = current.get(item)
+            if event is None:
+                return "baseline_snapshot_event_missing:%s" % item
+            event_file = _path_key(
+                event.get("file") or event.get("relative_path"))
+            if event_file and target_file and event_file != target_file:
+                return "baseline_snapshot_file_unverifiable:%s" % event_file
+            verified_events += 1
+            line = _as_int_line(line_value)
+            event_line = _as_int_line(event.get("start_line"))
+            if line > 0 and event_line > 0 and line != event_line:
+                return "baseline_snapshot_line_mismatch:%s" % item
+        return None
+
+    bundle_entries = baseline.get("evidence_locations")
+    if isinstance(bundle_entries, list):
+        for pc in bundle_entries:
+            if not isinstance(pc, Mapping):
+                continue
+            anchor = pc.get("primary_anchor")
+            if isinstance(anchor, Mapping):
+                error = check_ref(anchor.get("file"), anchor.get("line"),
+                                  "", "")
+                if error:
+                    return error
+            for row in pc.get("access_rows") or ():
+                if isinstance(row, Mapping):
+                    error = check_ref(
+                        row.get("file"), row.get("line"),
+                        row.get("event_id"), row.get("source_fact_id"))
+                    if error:
+                        return error
+            for site in pc.get("release_sites") or ():
+                if isinstance(site, Mapping):
+                    error = check_ref(
+                        site.get("file"), site.get("line"),
+                        site.get("event_id"), site.get("source_fact_id"))
+                    if error:
+                        return error
+    supporting = baseline.get("supporting_locations")
+    if isinstance(supporting, list):
+        for loc in supporting:
+            if isinstance(loc, Mapping):
+                error = check_ref(
+                    loc.get("file"), loc.get("line"),
+                    loc.get("event_id"), loc.get("source_fact_id"))
+                if error:
+                    return error
+    if has_candidates and verified_events == 0:
+        return "baseline_snapshot_unverifiable:no_cited_engine_event"
+    return None
+
+
+def _as_int_line(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def assemble_ir_v2_input(
@@ -163,6 +312,7 @@ def assemble_ir_v2_input(
     defect_type: str = "race_condition",
     baseline_bundle: Mapping[str, Any] | None = None,
     include_candidates: bool = False,
+    target_symbols: Any = (),
 ) -> dict[str, Any]:
     """Assemble the IR V2 input record for one file.
 
@@ -175,8 +325,10 @@ def assemble_ir_v2_input(
     defect query.  ``include_candidates`` explicitly requests candidate binding
     even when no bundle is available (a request that cannot be satisfied is
     reported as ``CANDIDATE_REQUESTED_BUT_UNAVAILABLE`` by ``ir_v2``).
-    Information already inside the bundle (defect_type / request workspace /
-    database) is checked for reuse mismatches without extra queries.
+    Information already inside the bundle (defect_type / query entry /
+    target_symbols / effective workspace & database) and the current
+    sparse_cfg event snapshot are checked for reuse mismatches without extra
+    queries.
     """
     requested = bool(include_candidates or baseline_bundle is not None)
     unavailable_reason: str | None = None
@@ -187,7 +339,8 @@ def assemble_ir_v2_input(
         else:
             kept_baseline = baseline_bundle
             origin_error = _baseline_origin_error(
-                baseline_bundle, repo, database, defect_type)
+                baseline_bundle, repo, database, defect_type,
+                target_symbols=target_symbols)
             if origin_error:
                 unavailable_reason = origin_error
     if not file_path:
@@ -214,8 +367,19 @@ def assemble_ir_v2_input(
     cc_status, cc, cc_reason = _q(repo, database, file_path)
     lockset_status, lockset, lockset_reason = _ql(repo, database, file_path)
     callrel_status, callrel, callrel_reason = _qc(repo, database, file_path)
-    deref_status, deref, deref_reason = _qd(repo, database, file_path,
-                                           enable_deref)
+    deref_status, deref, deref_reason, sparse_snapshot = _qd(
+        repo, database, file_path, enable_deref)
+
+    if (kept_baseline is not None and unavailable_reason is None):
+        if deref_status != "available":
+            unavailable_reason = "baseline_snapshot_unavailable:%s" % deref_status
+        elif sparse_snapshot is None:
+            unavailable_reason = "baseline_snapshot_unavailable:events_missing"
+        else:
+            snapshot_error = _baseline_snapshot_error(
+                kept_baseline, file_path, sparse_snapshot)
+            if snapshot_error:
+                unavailable_reason = snapshot_error
 
     statuses = [cc_status, lockset_status, callrel_status, deref_status]
     missing: dict[str, str] = {}

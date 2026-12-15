@@ -190,7 +190,17 @@ IR V2 仅经显式 `ir_version="2"` + `file_path` 到达，缺省仍是 IR V1（
 |---|---|---|
 | `FILE_LEVEL_ONLY` | 未请求且未提供 baseline | 保持原文件级 facts/relations；candidates/locations 可为空 |
 | `CANDIDATE_BOUND` | 提供可用 FactBundle（`ok`/`partial`/`empty`） | 投影 candidates/locations/shared_access facts；保留 candidate_key、file/line/line_span、primary/supporting/unresolved、source_fact_id、event_id、provenance；不猜行号、不升级 anchor_class |
-| `CANDIDATE_REQUESTED_BUT_UNAVAILABLE` | 请求但无可用 bundle（缺失、身份无效/重复、状态 stale/failed/not_built/timeout、或与 request 的 workspace/database/defect_type 不匹配） | 不伪造候选/位置；在 limitations 写入对应 token；保留合法文件级事实/状态 |
+| `CANDIDATE_REQUESTED_BUT_UNAVAILABLE` | 请求但无可用 bundle（缺失、身份无效/重复、状态 stale/failed/not_built/timeout、与 request 的有效 workspace/database、defect_type/entry/target_symbols 不匹配、显式子行 candidate_key 冲突、或当前 sparse_cfg 事件快照无法证实） | 不伪造候选/位置；在 limitations 写入对应 token；保留合法文件级事实/状态 |
+
+复用核验不新增查询：默认库与显式 `<repo>/.provenlattice/codegraph.db` 双向等价，
+其他库不匹配；基线引用的事件 id/file/line 必须仍存在于同一文件当前 sparse_cfg
+事件快照，缺失或冲突一律 fail-closed。FactBundle v2.1 现有字段不含 generation/
+source_hash，因此当前可证明的快照身份限于同一文件 sparse_cfg 事件身份；严格
+generation 校验需 Owner 另行扩展接口，不在此范围内自增字段或查询。投影 `fact_id`
+确定性且全局唯一：来源 id 保留在 payload 中（`source_fact_id`/`event_id`/
+`access_event_id` 等）；冲突时
+`shared_access` 优先保留原 id，其余按 `<preferred>~<fact_type>[@<candidate_id>]`
+（必要时 `#N`）稳定消歧，不丢弃任何事实。
 
 文件级并发事实/关系仅在其引用的**全部**真实 event_id 唯一归属同一候选时才绑定
 `candidate_id`；否则保持 `candidate_id=null`，禁止全量笛卡尔积、文件名/同名符号/

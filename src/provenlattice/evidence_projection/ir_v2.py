@@ -48,6 +48,7 @@ mutates its inputs.
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any, Mapping
 
 from . import ir
@@ -594,6 +595,25 @@ def _baseline_binding_info(record: Mapping[str, Any]) -> dict[str, Any]:
         candidates.append(_baseline_candidate_entry(baseline, pc))
     candidates.sort(key=lambda c: c["id"])
 
+    # Explicit child identity must agree with its owning candidate before any
+    # location/fact/event ownership is registered or projected.
+    for pc in candidate_entries:
+        ckey = _pstr(pc.get("candidate_key"))
+        for field, label in (("access_rows", "access_row"),
+                             ("release_sites", "release_site")):
+            children = pc.get(field)
+            if not isinstance(children, list):
+                continue
+            for child in children:
+                if not isinstance(child, Mapping) or "candidate_key" not in child:
+                    continue
+                child_key = _pstr(child.get("candidate_key"))
+                if child_key != ckey:
+                    return _unavailable_binding_info(
+                        "baseline_%s_candidate_key_conflict:%s!=%s"
+                        % (label, ckey, child_key),
+                        baseline_status=status or None)
+
     event_owners: dict[str, set[str]] = {}
     locations: list[dict[str, Any]] = []
     for index, loc in enumerate(supporting_locations):
@@ -682,6 +702,59 @@ def _baseline_binding_info(record: Mapping[str, Any]) -> dict[str, Any]:
         "source_location": copy.deepcopy(baseline.get("location_coverage")),
         "has_source_location": True,
     }
+
+
+def _fact_identity_sort_key(fact: Mapping[str, Any]) -> tuple:
+    candidate = _pstr(fact.get("candidate_id"))
+    payload = fact.get("payload")
+    try:
+        payload_key = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        payload_key = repr(payload)
+    return (
+        0 if fact.get("fact_type") == "shared_access" else 1,
+        _pstr(fact.get("fact_type")),
+        candidate,
+        _pstr(fact.get("file")),
+        int(fact.get("line") or 0),
+        list(fact.get("line_span") or ()),
+        payload_key,
+        _pstr(fact.get("provenance")),
+    )
+
+
+def _ensure_unique_fact_ids(facts: list[dict[str, Any]]) -> None:
+    """Make projected fact ids deterministic and globally unique.
+
+    Source identity stays untouched inside every payload (``source_fact_id`` /
+    ``event_id`` / ``access_event_id`` / ...); only the projection-level
+    ``fact_id`` of colliding facts is disambiguated.  A ``shared_access`` fact
+    keeps the preferred id when present; remaining colliding facts receive a
+    stable ``<preferred>~<fact_type>[@<candidate_id>]`` suffix (with a numeric
+    ``#N`` tail only if that name is already taken).  No fact is dropped.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for fact in facts:
+        groups.setdefault(_pstr(fact.get("fact_id")), []).append(fact)
+    reserved = set(groups)
+    for preferred in sorted(groups):
+        group = groups[preferred]
+        if len(group) == 1:
+            continue
+        group.sort(key=_fact_identity_sort_key)
+        for fact in group[1:]:
+            base = "%s~%s" % (preferred, _pstr(fact.get("fact_type")))
+            candidate = _pstr(fact.get("candidate_id"))
+            if candidate:
+                base = "%s@%s" % (base, candidate)
+            name = base
+            tail = 2
+            while name in reserved:
+                name = "%s#%d" % (base, tail)
+                tail += 1
+            fact["fact_id"] = name
+            reserved.add(name)
 
 
 def _fact_event_ids(fact: Mapping[str, Any]) -> list[str]:
@@ -916,6 +989,7 @@ def assemble_ir_v2(
     facts.extend(copy.deepcopy(binding_info["facts"]))
     _bind_explicit_identity(
         facts, binding_info["unique_event_owner"], event_ids_of=_fact_event_ids)
+    _ensure_unique_fact_ids(facts)
     facts.sort(key=lambda f: (f["fact_type"], f["fact_id"],
                               f["candidate_id"] or ""))
 
@@ -1139,6 +1213,7 @@ def _validate_facts(facts: Any) -> list[str]:
     probs: list[str] = []
     if not isinstance(facts, list):
         return ["facts is not a list"]
+    seen_ids: set[str] = set()
     for i, f in enumerate(facts):
         if not isinstance(f, Mapping):
             probs.append("facts[%d] is not a mapping" % i)
@@ -1157,8 +1232,13 @@ def _validate_facts(facts: Any) -> list[str]:
         if confidence not in allowed:
             probs.append("facts[%d] bad confidence %r for %s (allowed %r)"
                          % (i, confidence, fact_type, allowed))
-        if not str(f.get("fact_id") or ""):
+        fact_id = str(f.get("fact_id") or "")
+        if not fact_id:
             probs.append("facts[%d] empty fact_id" % i)
+        elif fact_id in seen_ids:
+            probs.append("duplicate fact_id: %s" % fact_id)
+        else:
+            seen_ids.add(fact_id)
         if not isinstance(f.get("payload"), Mapping):
             probs.append("facts[%d] payload is not a mapping" % i)
     return probs

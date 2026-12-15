@@ -641,6 +641,7 @@ def resolve_evidence(
     if ir_version == "2":
         return _resolve_evidence_v2(
             case_workdir, database, defect_type=defect_type,
+            target_symbols=target_symbols,
             file_path=file_path, enable_deref=enable_deref,
             run_context=run_context, baseline_bundle=baseline_bundle,
             include_candidates=include_candidates)
@@ -1524,6 +1525,7 @@ def _resolve_evidence_v2(
     file_path: str | None,
     enable_deref: bool,
     run_context: Mapping[str, Any] | None,
+    target_symbols: Any = (),
     baseline_bundle: Mapping[str, Any] | None = None,
     include_candidates: bool = False,
 ) -> dict[str, Any]:
@@ -1536,6 +1538,7 @@ def _resolve_evidence_v2(
     input_record = ir_v2_source.assemble_ir_v2_input(
         case_workdir, database, file_path=file_path,
         enable_deref=enable_deref, defect_type=defect_type,
+        target_symbols=target_symbols,
         baseline_bundle=baseline_bundle,
         include_candidates=include_candidates)
     evidence = ir_v2.assemble_ir_v2(input_record, run_context=run_context)
