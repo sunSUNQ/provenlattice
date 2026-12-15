@@ -154,34 +154,59 @@ def _baseline(*, candidates=None, supporting_locations=None, status="ok",
 
 def _baseline_events(bundle):
     events = []
+    identities = {}
 
-    def add(container):
+    def add(container, identity="", subject=""):
         if not isinstance(container, dict):
             return
         event_id = container.get("event_id") or container.get("source_fact_id")
         if not event_id:
             return
+        annotations = {}
+        if subject not in (None, ""):
+            annotations["subject"] = str(subject)
+        if identity not in (None, ""):
+            annotations["subject_decl"] = str(identity)
+        kind = container.get("access_type") or container.get("kind")
+        if kind:
+            annotations["access_kind"] = str(kind)
         events.append({
             "event_id": event_id,
             "start_line": container.get("line"),
             "file": container.get("file"),
+            "annotations": annotations,
         })
 
     if isinstance(bundle, dict):
         for pc in bundle.get("evidence_locations") or []:
             if not isinstance(pc, dict):
                 continue
+            key = pc.get("candidate_key")
+            identity = pc.get("identity", "")
+            subject = pc.get("subject", "")
+            if key:
+                identities[key] = (identity, subject)
             anchor = pc.get("primary_anchor")
             if isinstance(anchor, dict) and anchor.get("event_id"):
-                add(anchor)
+                add(anchor, identity, subject)
             for field in ("access_rows", "release_sites"):
                 for row in pc.get(field) or []:
-                    add(row)
+                    add(row, identity, subject)
         for loc in bundle.get("supporting_locations") or []:
-            add(loc)
+            if not isinstance(loc, dict):
+                continue
+            identity, subject = identities.get(
+                loc.get("candidate_key"), ("", ""))
+            add(loc, identity, subject)
     unique = {}
     for event in events:
-        unique.setdefault(event["event_id"], event)
+        existing = unique.get(event["event_id"])
+        if existing is None:
+            unique[event["event_id"]] = event
+        else:
+            for key, value in event["annotations"].items():
+                if value:
+                    existing["annotations"].setdefault(key, value)
     return list(unique.values())
 
 
@@ -956,7 +981,10 @@ class Case11ReviewIdentityRegressionTests(unittest.TestCase):
         _, evidence = _assemble_with_readers(
             baseline_bundle=bundle,
             analysis=_reader("available", {"events": [
-                {"event_id": "e1", "start_line": 9, "file": "src/t.c"}]}))
+                {"event_id": "e1", "start_line": 9, "file": "src/t.c",
+                 "annotations": {"subject": "g",
+                                 "subject_decl": "global:g",
+                                 "access_kind": "WRITE"}}]}))
         self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
                          "CANDIDATE_BOUND")
         self.assertEqual([c["id"] for c in evidence["candidates"]], ["ck-1"])
@@ -1062,6 +1090,76 @@ class Case11ReviewIdentityRegressionTests(unittest.TestCase):
         problems = ir_v2.validate_evidence_ir_v2(evidence)
         self.assertTrue(any("duplicate fact_id" in p for p in problems))
 
+    def test_scoped_symbol_identity_matches_subject_declaration(self):
+        bundle = self._bundle()
+        bundle["evidence_locations"][0]["identity"] = "symbol:abc#global:g"
+        _, evidence = _assemble_with_readers(
+            baseline_bundle=bundle,
+            analysis=_reader("available", {"events": [{
+                "event_id": "e1", "start_line": 9, "file": "src/t.c",
+                "annotations": {"subject": "g",
+                                "subject_decl": "global:g",
+                                "access_kind": "WRITE"},
+            }]}))
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+        self.assertEqual([c["id"] for c in evidence["candidates"]], ["ck-1"])
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_snapshot_subject_and_semantics_mismatch_rejects_baseline(self):
+        bundle = self._bundle()
+        base_event = {"event_id": "e1", "start_line": 9,
+                      "file": "src/t.c"}
+        cases = [
+            ("baseline_snapshot_subject_mismatch",
+             {"annotations": {"subject": "h", "subject_decl": "global:h",
+                              "access_kind": "WRITE"}}),
+            ("baseline_snapshot_event_semantics_missing", {}),
+            ("baseline_snapshot_access_kind_mismatch",
+             {"annotations": {"subject": "g", "subject_decl": "global:g",
+                              "access_kind": "READ"}}),
+        ]
+        for reason, extra in cases:
+            with self.subTest(reason=reason, extra=extra):
+                event = dict(base_event)
+                event.update(extra)
+                _, evidence = _assemble_with_readers(
+                    baseline_bundle=bundle,
+                    analysis=_reader("available", {"events": [event]}))
+                self.assertEqual(evidence["candidates"], [])
+                self.assertEqual(evidence["locations"], [])
+                self.assertEqual(
+                    evidence["coverage"]["candidate_binding"]["mode"],
+                    "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+                self.assertTrue(any(reason in lim
+                                    for lim in evidence["limitations"]))
+                self.assertFalse(any(f["fact_type"] == "shared_access"
+                                     for f in evidence["facts"]))
+                self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_malformed_child_lists_fail_closed_in_projector(self):
+        for field in ("access_rows", "release_sites"):
+            with self.subTest(field=field):
+                bundle = self._bundle()
+                bundle["evidence_locations"][0][field] = 7
+                record = _record(baseline_bundle=bundle)
+                record["concurrency_context"]["thread_entry_points"] = ["worker"]
+                evidence = ir_v2.assemble_ir_v2(record)
+                self.assertEqual(evidence["candidates"], [])
+                self.assertEqual(evidence["locations"], [])
+                self.assertEqual(
+                    evidence["coverage"]["candidate_binding"]["mode"],
+                    "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+                self.assertTrue(any(
+                    "baseline_candidate_0_%s_not_list" % field in lim
+                    for lim in evidence["limitations"]))
+                self.assertFalse(any(f["fact_type"] == "shared_access"
+                                     for f in evidence["facts"]))
+                self.assertEqual({f["fact_type"] for f in evidence["facts"]},
+                                 {"thread_entry_point"})
+                self.assertIsNone(evidence["facts"][0]["candidate_id"])
+                self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
 
 RACE_POSITIVE_E2E = """#include <pthread.h>
 int shared = 0;
@@ -1074,6 +1172,18 @@ RACE_NEGATIVE_E2E = """void independent(void) {
     int local_b = 2;
     local_a += local_b;
 }
+"""
+
+RACE_SECOND_READ_E2E = """#include <pthread.h>
+int shared = 0; int second = 0;
+void *writer(void *arg) { shared = 42; return NULL; }
+void *reader(void *arg) { return (void *)(long)second; }
+"""
+
+RACE_ALL_SECOND_E2E = """#include <pthread.h>
+int shared = 0; int second = 0;
+void *writer(void *arg) { second = 42; return NULL; }
+void *reader(void *arg) { return (void *)(long)second; }
 """
 
 
@@ -1093,7 +1203,10 @@ class CandidateBindingE2EBase(unittest.TestCase):
         full_index(self.root, database)
         analyze_scope(self.root, "src", ("defect",), database=database)
 
-    def resolve_v2(self, database, baseline_bundle: dict) -> dict:
+    def resolve_v2(self, database, baseline_bundle=None) -> dict:
+        kwargs = {}
+        if baseline_bundle is not None:
+            kwargs["baseline_bundle"] = baseline_bundle
         with mock.patch.object(
                 adapter, "query_defect",
                 side_effect=AssertionError("extra defect query")), \
@@ -1102,8 +1215,7 @@ class CandidateBindingE2EBase(unittest.TestCase):
                  side_effect=AssertionError("FactBundle rebuilt")):
             return skill_api.resolve_evidence(
                 str(self.root), database, defect_type="race_condition",
-                ir_version="2", file_path="src/t.c",
-                baseline_bundle=baseline_bundle)
+                ir_version="2", file_path="src/t.c", **kwargs)
 
     def assert_unavailable(self, evidence: dict, reason: str) -> None:
         self.assertEqual(evidence["candidates"], [])
@@ -1177,6 +1289,59 @@ class DefaultAndExplicitDatabaseE2ETests(CandidateBindingE2EBase):
         self.index(RACE_NEGATIVE_E2E, second_db)
         evidence = self.resolve_v2(second_db, default_bundle)
         self.assert_unavailable(evidence, "baseline_database_mismatch")
+
+
+class SubjectSnapshotE2ETests(CandidateBindingE2EBase):
+    def test_subject_change_with_same_event_ids_and_lines_rejects_baseline(self) -> None:
+        database = Path(self.temp.name) / "graph.db"
+        self.index(RACE_POSITIVE_E2E, database)
+        old_bundle = analyze_shared_access(str(self.root), database)
+        self.assertEqual(old_bundle["status"], "ok")
+
+        self.index(RACE_SECOND_READ_E2E, database)
+        new_bundle = analyze_shared_access(str(self.root), database)
+        self.assertEqual(new_bundle["status"], "empty")
+        pure = self.resolve_v2(database)
+        self.assertEqual(pure["coverage"]["candidate_binding"]["mode"],
+                         "FILE_LEVEL_ONLY")
+
+        evidence = self.resolve_v2(database, old_bundle)
+        self.assert_unavailable(evidence, "baseline_snapshot_subject_mismatch")
+        self.assertEqual(evidence["facts"], pure["facts"])
+        self.assertEqual(evidence["relations"], pure["relations"])
+        self.assertTrue(evidence["facts"])
+        self.assertTrue(all(f["candidate_id"] is None
+                            for f in evidence["facts"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+        # Renaming the shared object in both accesses also keeps event ids and
+        # lines stable; the stale baseline must still be rejected.
+        self.index(RACE_ALL_SECOND_E2E, database)
+        evidence = self.resolve_v2(database, old_bundle)
+        self.assert_unavailable(evidence, "baseline_snapshot_subject_mismatch")
+        self.assertTrue(all(f["candidate_id"] is None
+                            for f in evidence["facts"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class MalformedChildListE2ETests(CandidateBindingE2EBase):
+    def test_malformed_child_lists_return_unavailable_without_type_error(self) -> None:
+        database = Path(self.temp.name) / "graph.db"
+        self.index(RACE_POSITIVE_E2E, database)
+        bundle = analyze_shared_access(str(self.root), database)
+        self.assertEqual(bundle["status"], "ok")
+        pure = self.resolve_v2(database)
+        for field in ("access_rows", "release_sites"):
+            with self.subTest(field=field):
+                mutated = copy.deepcopy(bundle)
+                mutated["evidence_locations"][0][field] = 7
+                evidence = self.resolve_v2(database, mutated)
+                self.assert_unavailable(
+                    evidence, "baseline_candidate_0_%s_not_list" % field)
+                self.assertEqual(evidence["facts"], pure["facts"])
+                self.assertTrue(all(f["candidate_id"] is None
+                                    for f in evidence["facts"]))
+                self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
 
 
 if __name__ == "__main__":

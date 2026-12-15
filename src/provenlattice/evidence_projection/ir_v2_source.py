@@ -202,6 +202,13 @@ def _baseline_origin_error(
     return None
 
 
+def _snapshot_identity_matches(identity: str, declaration: str) -> bool:
+    if identity == declaration:
+        return True
+    # Non-race candidate identities may be scoped with ``symbol:<id>#<decl>``.
+    return identity.endswith("#" + declaration)
+
+
 def _path_key(value: Any) -> str:
     text = str(value or "").strip().replace("\\", "/")
     while text.startswith("./"):
@@ -218,8 +225,9 @@ def _baseline_snapshot_error(
     sparse_cfg snapshot of ``file_path``.
 
     The check consumes only the already-issued sparse_cfg query (event ids,
-    file, line).  Anything that cannot be proven against this snapshot — a
-    different file, an event missing now, or a moved line — fails closed.
+    file, line, annotations).  Anything that cannot be proven against this
+    snapshot — different file, missing event, moved line, changed access
+    subject/declaration/kind, or malformed identity containers — fails closed.
     """
     current: dict[str, Mapping[str, Any]] = {}
     for event in events:
@@ -227,10 +235,28 @@ def _baseline_snapshot_error(
             current[str(event["event_id"])] = event
     target_file = _path_key(file_path)
     verified_events = 0
-    has_candidates = bool(baseline.get("evidence_locations"))
+    bundle_entries = baseline.get("evidence_locations")
+    has_candidates = isinstance(bundle_entries, list) and bool(bundle_entries)
+
+    candidate_identities: dict[str, tuple[str, str]] = {}
+    if isinstance(bundle_entries, list):
+        for index, pc in enumerate(bundle_entries):
+            if not isinstance(pc, Mapping):
+                continue
+            key = str(pc.get("candidate_key") or "").strip()
+            if key and key not in candidate_identities:
+                candidate_identities[key] = (
+                    str(pc.get("identity") or "").strip(),
+                    str(pc.get("subject") or "").strip())
+            for field in ("access_rows", "release_sites"):
+                children = pc.get(field)
+                if children is not None and not isinstance(children, list):
+                    return "baseline_candidate_%d_%s_not_list" % (index, field)
 
     def check_ref(file_value: Any, line_value: Any,
-                  event_id: Any, source_fact_id: Any) -> str | None:
+                  event_id: Any, source_fact_id: Any,
+                  cand_identity: str = "", cand_subject: str = "",
+                  kind_value: Any = "") -> str | None:
         nonlocal verified_events
         file_key = _path_key(file_value)
         if file_key and target_file and file_key != target_file:
@@ -250,18 +276,52 @@ def _baseline_snapshot_error(
                 event.get("file") or event.get("relative_path"))
             if event_file and target_file and event_file != target_file:
                 return "baseline_snapshot_file_unverifiable:%s" % event_file
-            verified_events += 1
             line = _as_int_line(line_value)
             event_line = _as_int_line(event.get("start_line"))
             if line > 0 and event_line > 0 and line != event_line:
                 return "baseline_snapshot_line_mismatch:%s" % item
+            annotations = event.get("annotations")
+            if cand_identity or cand_subject:
+                if not isinstance(annotations, Mapping):
+                    return "baseline_snapshot_event_semantics_missing:%s" % item
+                ann_decl = str(annotations.get("subject_decl") or "").strip()
+                ann_subject = str(annotations.get("subject") or "").strip()
+                if cand_identity:
+                    if not ann_decl:
+                        return ("baseline_snapshot_event_semantics_missing:%s"
+                                % item)
+                    if not _snapshot_identity_matches(cand_identity, ann_decl):
+                        return "baseline_snapshot_subject_mismatch:%s!=%s" % (
+                            cand_identity, ann_decl)
+                if cand_subject:
+                    if not ann_subject:
+                        return ("baseline_snapshot_event_semantics_missing:%s"
+                                % item)
+                    if cand_subject != ann_subject:
+                        return "baseline_snapshot_subject_mismatch:%s!=%s" % (
+                            cand_subject, ann_subject)
+            kind = str(kind_value or "").strip().upper()
+            if kind:
+                event_kind = str(event.get("event_type") or "").strip().upper()
+                ann_kind = ""
+                if isinstance(annotations, Mapping):
+                    ann_kind = str(
+                        annotations.get("access_kind") or "").strip().upper()
+                if event_kind and kind != event_kind:
+                    return "baseline_snapshot_access_kind_mismatch:%s!=%s" % (
+                        kind, event_kind)
+                if ann_kind and kind != ann_kind:
+                    return "baseline_snapshot_access_kind_mismatch:%s!=%s" % (
+                        kind, ann_kind)
+            verified_events += 1
         return None
 
-    bundle_entries = baseline.get("evidence_locations")
     if isinstance(bundle_entries, list):
         for pc in bundle_entries:
             if not isinstance(pc, Mapping):
                 continue
+            cand_identity = str(pc.get("identity") or "").strip()
+            cand_subject = str(pc.get("subject") or "").strip()
             anchor = pc.get("primary_anchor")
             if isinstance(anchor, Mapping):
                 error = check_ref(anchor.get("file"), anchor.get("line"),
@@ -272,23 +332,32 @@ def _baseline_snapshot_error(
                 if isinstance(row, Mapping):
                     error = check_ref(
                         row.get("file"), row.get("line"),
-                        row.get("event_id"), row.get("source_fact_id"))
+                        row.get("event_id"), row.get("source_fact_id"),
+                        cand_identity, cand_subject,
+                        row.get("access_type") or row.get("kind"))
                     if error:
                         return error
             for site in pc.get("release_sites") or ():
                 if isinstance(site, Mapping):
                     error = check_ref(
                         site.get("file"), site.get("line"),
-                        site.get("event_id"), site.get("source_fact_id"))
+                        site.get("event_id"), site.get("source_fact_id"),
+                        cand_identity, cand_subject,
+                        site.get("access_type") or site.get("kind"))
                     if error:
                         return error
     supporting = baseline.get("supporting_locations")
     if isinstance(supporting, list):
         for loc in supporting:
             if isinstance(loc, Mapping):
+                ckey = str(loc.get("candidate_key") or "").strip()
+                cand_identity, cand_subject = candidate_identities.get(
+                    ckey, ("", ""))
                 error = check_ref(
                     loc.get("file"), loc.get("line"),
-                    loc.get("event_id"), loc.get("source_fact_id"))
+                    loc.get("event_id"), loc.get("source_fact_id"),
+                    cand_identity, cand_subject,
+                    loc.get("access_type") or loc.get("kind"))
                 if error:
                     return error
     if has_candidates and verified_events == 0:

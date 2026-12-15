@@ -590,6 +590,12 @@ def _baseline_binding_info(record: Mapping[str, Any]) -> dict[str, Any]:
             return _unavailable_binding_info(
                 "baseline_duplicate_candidate_key:%s" % raw_key,
                 baseline_status=status or None)
+        for field in ("access_rows", "release_sites"):
+            children = pc.get(field)
+            if children is not None and not isinstance(children, list):
+                return _unavailable_binding_info(
+                    "baseline_candidate_%d_%s_not_list" % (index, field),
+                    baseline_status=status or None)
         candidate_ids.add(raw_key)
         candidate_entries.append(pc)
         candidates.append(_baseline_candidate_entry(baseline, pc))
