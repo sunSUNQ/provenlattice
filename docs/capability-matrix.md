@@ -67,6 +67,7 @@
 |---|---|---|---|---|---|---|---|
 | task-context-v0 | V1.3 | All | 按需 | ✅ | D9-C10 | Agent 上下文 | — |
 | Defect Query 入口 | V1.4 | C/C++ | 按需 | ✅ diagnostic | I2-A | 缺陷候选查询 | 需上游链 |
+| Graph Explorer + CodeGraph Skill (S3 #191) | S3 V1 | C/C++/Java/Python | 按需 | ✅ diagnostic | issue-pilot#191 | Agent 只读图查询（符号/调用/引用/影响/子图/证据/计数） | 固定 operation，无任意 SQL/写操作；参数化 + limit/cursor/depth/max_nodes/max_edges + 确定性 + 显式截断；`callers` 默认排除 test caller（`--include-test` 显式包含，依赖 S2 标记）；S1 decl/def 组经 GraphQuery 消费；未构建/过期/损坏 fail-closed；Skill 见 `skills/codegraph-explorer/SKILL.md` |
 
 ## L4 Evidence & Results
 
