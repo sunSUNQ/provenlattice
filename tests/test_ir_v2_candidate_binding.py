@@ -210,6 +210,41 @@ def _baseline_events(bundle):
     return list(unique.values())
 
 
+def _baseline_locksets(bundle):
+    records = {}
+
+    def add(container):
+        if not isinstance(container, dict):
+            return
+        event_id = container.get("event_id") or container.get("source_fact_id")
+        if not event_id:
+            return
+        if "held_locks" not in container or container.get("held_locks") is None:
+            return
+        locks = container.get("held_locks")
+        if not isinstance(locks, list):
+            return
+        entry = records.setdefault(event_id, {
+            "access_event_id": event_id,
+            "held_locks": list(locks),
+            "event_type": container.get("access_type")
+            or container.get("kind") or "",
+        })
+        if not entry["held_locks"] and locks:
+            entry["held_locks"] = list(locks)
+
+    if isinstance(bundle, dict):
+        for pc in bundle.get("evidence_locations") or []:
+            if not isinstance(pc, dict):
+                continue
+            for field in ("access_rows", "release_sites"):
+                for row in pc.get(field) or []:
+                    add(row)
+        for loc in bundle.get("supporting_locations") or []:
+            add(loc)
+    return list(records.values())
+
+
 def _assemble_with_readers(record_overrides=None, *, baseline_bundle=None,
                            include_candidates=False, repo="repo",
                            database="graph.db", file_path="src/t.c",
@@ -217,7 +252,10 @@ def _assemble_with_readers(record_overrides=None, *, baseline_bundle=None,
                            analysis=None, target_symbols=()):
     """Run the real source assembler against mocked engine readers."""
     cc = cc if cc is not None else _reader("available", _empty_concurrency_context())
-    lockset = lockset if lockset is not None else _reader("available", _empty_access_lockset())
+    if lockset is None:
+        lockset_payload = _empty_access_lockset()
+        lockset_payload["access_locksets"] = _baseline_locksets(baseline_bundle)
+        lockset = _reader("available", lockset_payload)
     callrel = callrel if callrel is not None else _reader("available", _empty_call_relation())
     deref = deref if deref is not None else _reader("available", _empty_deref())
     if analysis is None:
@@ -359,10 +397,12 @@ class Case02SingleCandidateTests(unittest.TestCase):
 
     def test_resolve_evidence_v2_with_existing_bundle(self):
         bundle = self._bundle()
+        lock_payload = _empty_access_lockset()
+        lock_payload["access_locksets"] = _baseline_locksets(bundle)
         with mock.patch.object(ir_v2_source, "query_concurrency_context",
                                return_value=_reader("available", _empty_concurrency_context())), \
              mock.patch.object(ir_v2_source, "query_access_lockset",
-                               return_value=_reader("available", _empty_access_lockset())), \
+                               return_value=_reader("available", lock_payload)), \
              mock.patch.object(ir_v2_source, "query_call_relation",
                                return_value=_reader("available", _empty_call_relation())), \
              mock.patch.object(ir_v2_source, "query_analysis",
@@ -767,7 +807,9 @@ class Case09CallCountTests(unittest.TestCase):
 
         def ql(*a, **k):
             counts["ql"] += 1
-            return _reader("available", _empty_access_lockset())
+            payload = _empty_access_lockset()
+            payload["access_locksets"] = list(locksets)
+            return _reader("available", payload)
 
         def qc(*a, **k):
             counts["qc"] += 1
@@ -785,6 +827,7 @@ class Case09CallCountTests(unittest.TestCase):
             candidates=[_candidate_entry("ck-1", event_id="e1")],
             supporting_locations=[_supporting_location("ck-1", event_id="e1")])
         events = _baseline_events(bundle)
+        locksets = _baseline_locksets(bundle)
         with mock.patch.object(ir_v2_source, "query_concurrency_context",
                                side_effect=cc), \
              mock.patch.object(ir_v2_source, "query_access_lockset",
@@ -1090,6 +1133,92 @@ class Case11ReviewIdentityRegressionTests(unittest.TestCase):
         problems = ir_v2.validate_evidence_ir_v2(evidence)
         self.assertTrue(any("duplicate fact_id" in p for p in problems))
 
+    def test_lockset_consistency_order_insensitive_and_missing_vs_empty(self):
+        def with_locks(bundle, locks):
+            bundle["evidence_locations"][0]["access_rows"][0]["held_locks"] = list(locks)
+            for loc in bundle["supporting_locations"]:
+                if loc.get("event_id"):
+                    loc["held_locks"] = list(locks)
+            return bundle
+
+        def lockset_payload(records):
+            payload = _empty_access_lockset()
+            payload["access_locksets"] = records
+            return _reader("available", payload)
+
+        # Known empty baseline set matches a known empty current record.
+        bundle = self._bundle()
+        _, evidence = _assemble_with_readers(
+            baseline_bundle=bundle,
+            lockset=lockset_payload([
+                {"access_event_id": "e1", "held_locks": []}]))
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+
+        # Order-independent set equality for non-empty lock sets.
+        bundle = with_locks(self._bundle(), ["global:a", "global:b"])
+        _, evidence = _assemble_with_readers(
+            baseline_bundle=bundle,
+            lockset=lockset_payload([
+                {"access_event_id": "e1",
+                 "held_locks": ["global:b", "global:a"]}]))
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+        # Different lock set -> unavailable with explicit mismatch reason.
+        bundle = with_locks(self._bundle(), ["global:other"])
+        _, evidence = _assemble_with_readers(
+            baseline_bundle=bundle,
+            lockset=lockset_payload([
+                {"access_event_id": "e1", "held_locks": ["global:guard"]}]))
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["locations"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertTrue(any(
+            "baseline_snapshot_lockset_mismatch:e1" in lim
+            and "global:other" in lim and "global:guard" in lim
+            for lim in evidence["limitations"]))
+        self.assertFalse(any(f["fact_type"] == "shared_access"
+                             for f in evidence["facts"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+        # Missing current record / missing held_locks field is not known empty.
+        bundle = with_locks(self._bundle(), [])
+        for records in ([], [{"access_event_id": "e1"}],
+                        [{"access_event_id": "e1", "held_locks": None}]):
+            with self.subTest(records=records):
+                _, evidence = _assemble_with_readers(
+                    baseline_bundle=bundle,
+                    lockset=lockset_payload(records))
+                self.assertEqual(evidence["candidates"], [])
+                self.assertEqual(
+                    evidence["coverage"]["candidate_binding"]["mode"],
+                    "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+                self.assertTrue(any(
+                    "baseline_snapshot_lockset_missing:e1" in lim
+                    for lim in evidence["limitations"]))
+                self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+        # Missing baseline held_locks field is not treated as known empty.
+        bundle = self._bundle()
+        bundle["evidence_locations"][0]["access_rows"][0].pop("held_locks")
+        for loc in bundle["supporting_locations"]:
+            if loc.get("event_id"):
+                loc.pop("held_locks", None)
+        _, evidence = _assemble_with_readers(
+            baseline_bundle=bundle,
+            lockset=lockset_payload([
+                {"access_event_id": "e1", "held_locks": []}]))
+        self.assertEqual(evidence["candidates"], [])
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+        self.assertTrue(any(
+            "baseline_snapshot_lockset_missing_in_baseline:e1" in lim
+            for lim in evidence["limitations"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
     def test_scoped_symbol_identity_matches_subject_declaration(self):
         bundle = self._bundle()
         bundle["evidence_locations"][0]["identity"] = "symbol:abc#global:g"
@@ -1185,6 +1314,16 @@ int shared = 0; int second = 0;
 void *writer(void *arg) { second = 42; return NULL; }
 void *reader(void *arg) { return (void *)(long)second; }
 """
+
+RACE_LOCK_OTHER_E2E = """#include <pthread.h>
+int shared = 0; pthread_mutex_t other = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+void *writer(void *arg) { pthread_mutex_lock(&other); shared = 42; pthread_mutex_unlock(&other); return NULL; }
+void *reader(void *arg) { pthread_mutex_lock(&guard); int tmp = shared; pthread_mutex_unlock(&guard); return (void *)tmp; }
+"""
+
+RACE_LOCK_GUARD_E2E = RACE_LOCK_OTHER_E2E.replace(
+    "pthread_mutex_lock(&other)", "pthread_mutex_lock(&guard)").replace(
+    "pthread_mutex_unlock(&other)", "pthread_mutex_unlock(&guard)")
 
 
 class CandidateBindingE2EBase(unittest.TestCase):
@@ -1342,6 +1481,46 @@ class MalformedChildListE2ETests(CandidateBindingE2EBase):
                 self.assertTrue(all(f["candidate_id"] is None
                                     for f in evidence["facts"]))
                 self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+
+class LocksetSnapshotE2ETests(CandidateBindingE2EBase):
+    def test_same_generation_locked_positive_binds(self) -> None:
+        database = Path(self.temp.name) / "graph.db"
+        self.index(RACE_LOCK_OTHER_E2E, database)
+        bundle = analyze_shared_access(str(self.root), database)
+        self.assertEqual(bundle["status"], "ok")
+        evidence = self.resolve_v2(database, bundle)
+        self.assertEqual(evidence["coverage"]["candidate_binding"]["mode"],
+                         "CANDIDATE_BOUND")
+        self.assertEqual(len(evidence["candidates"]), 1)
+        self.assertEqual(len(evidence["locations"]), 3)
+        shared = [f for f in evidence["facts"]
+                  if f["fact_type"] == "shared_access"]
+        self.assertEqual(len(shared), 2)
+        self.assertGreaterEqual(len(evidence["facts"]), 9)
+        self.assertGreaterEqual(len(evidence["relations"]), 1)
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
+
+    def test_lock_set_change_on_same_access_event_rejects_baseline(self) -> None:
+        database = Path(self.temp.name) / "graph.db"
+        self.index(RACE_LOCK_OTHER_E2E, database)
+        old_bundle = analyze_shared_access(str(self.root), database)
+        self.assertEqual(old_bundle["status"], "ok")
+
+        self.index(RACE_LOCK_GUARD_E2E, database)
+        new_bundle = analyze_shared_access(str(self.root), database)
+        self.assertEqual(new_bundle["status"], "empty")
+        pure = self.resolve_v2(database)
+
+        evidence = self.resolve_v2(database, old_bundle)
+        self.assert_unavailable(evidence, "baseline_snapshot_lockset_mismatch")
+        self.assertEqual(evidence["facts"], pure["facts"])
+        self.assertEqual(evidence["relations"], pure["relations"])
+        self.assertEqual(len(evidence["facts"]), 8)
+        self.assertEqual(len(evidence["relations"]), 11)
+        self.assertTrue(all(f["candidate_id"] is None
+                            for f in evidence["facts"]))
+        self.assertEqual(ir_v2.validate_evidence_ir_v2(evidence), [])
 
 
 if __name__ == "__main__":

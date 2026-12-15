@@ -317,12 +317,17 @@ the effective database comparison treats an omitted database and its explicit
 `<repo>/.provenlattice/codegraph.db` path as equivalent in both directions, and
 baseline-cited event ids/files/lines must still exist in the current sparse_cfg
 events for the same file with matching access semantics (`annotations.subject`,
-`annotations.subject_decl`, `access_kind`). Malformed child containers (e.g.
+`annotations.subject_decl`, `access_kind`). For cited access events, the
+baseline's explicit `held_locks` is compared as an order-independent set
+against the already-fetched `query_access_lockset` result; a missing record or
+`held_locks` field is distinct from a known empty set `[]`, and mismatch,
+missing or malformed data fails closed. Malformed child containers (e.g.
 non-list `access_rows`/`release_sites`) also fail closed with a diagnostic
 reason instead of raising. Anything missing or conflicting fails closed.
 FactBundle v2.1 carries no generation/source_hash field, so the provable
-snapshot identity is the cited sparse_cfg event identity and semantics; strict
-generation verification would require an Owner interface extension (out of scope).
+snapshot identity is the cited sparse_cfg event identity, semantics and lock
+set; strict generation verification would require an Owner interface extension
+(out of scope).
 
 Projected `fact_id` values are deterministic and globally unique: source ids
 stay untouched inside payloads (`source_fact_id` / `event_id` /

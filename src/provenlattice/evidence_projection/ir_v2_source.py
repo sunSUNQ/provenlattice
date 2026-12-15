@@ -202,6 +202,133 @@ def _baseline_origin_error(
     return None
 
 
+_LOCKSET_ABSENT = object()
+_LOCKSET_INVALID = object()
+
+
+def _lockset_signature(value: Any):
+    if value is None:
+        return _LOCKSET_ABSENT
+    if not isinstance(value, (list, tuple)):
+        return _LOCKSET_INVALID
+    if any(not isinstance(item, str) for item in value):
+        return _LOCKSET_INVALID
+    return tuple(sorted(set(value)))
+
+
+def _format_lockset(signature: Any) -> str:
+    if signature is _LOCKSET_ABSENT:
+        return "<missing>"
+    if signature is _LOCKSET_INVALID:
+        return "<invalid>"
+    return "[" + ",".join(signature) + "]"
+
+
+def _baseline_lockset_error(
+    baseline: Mapping[str, Any],
+    lockset: Mapping[str, Any],
+) -> str | None:
+    """Verify a baseline's explicit held-lock sets against the current
+    ``query_access_lockset`` result already fetched for this assembly.
+
+    A missing lockset record / missing ``held_locks`` field is distinct from a
+    known empty set ``[]``; comparison is order-independent set equality.
+    """
+    if not isinstance(lockset, Mapping):
+        return "baseline_snapshot_lockset_unavailable:invalid"
+    records = lockset.get("access_locksets")
+    if not isinstance(records, list):
+        return "baseline_snapshot_lockset_unavailable:invalid"
+    current: dict[str, set] = {}
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        event_id = str(record.get("access_event_id") or "").strip()
+        if not event_id:
+            continue
+        if "held_locks" not in record or record.get("held_locks") is None:
+            signature = _LOCKSET_ABSENT
+        else:
+            signature = _lockset_signature(record.get("held_locks"))
+        current.setdefault(event_id, set()).add(signature)
+
+    def check_item(item: Mapping[str, Any],
+                   event_id_value: Any = None,
+                   source_id_value: Any = None) -> str | None:
+        eid = str(event_id_value if event_id_value is not None
+                  else item.get("event_id") or "").strip()
+        sid = str(source_id_value if source_id_value is not None
+                  else item.get("source_fact_id") or "").strip()
+        event_ids: list[str] = []
+        if eid:
+            event_ids.append(eid)
+        if sid and sid != eid and (sid.startswith("event:") or sid in current):
+            event_ids.append(sid)
+        if not event_ids:
+            return None
+        has_baseline_locks = ("held_locks" in item
+                              and item.get("held_locks") is not None)
+        baseline_sig = (_lockset_signature(item.get("held_locks"))
+                        if has_baseline_locks else _LOCKSET_ABSENT)
+        kind = str(item.get("access_type") or item.get("kind") or "").strip().upper()
+        baseline_nonempty = isinstance(baseline_sig, tuple) and bool(baseline_sig)
+        for event_id in event_ids:
+            current_sigs = current.get(event_id)
+            requires_check = (
+                kind in ("READ", "WRITE")
+                or baseline_nonempty
+                or current_sigs is not None
+            )
+            if not requires_check:
+                continue
+            if baseline_sig is _LOCKSET_INVALID:
+                return ("baseline_snapshot_lockset_malformed_in_baseline:%s"
+                        % event_id)
+            if baseline_sig is _LOCKSET_ABSENT:
+                return ("baseline_snapshot_lockset_missing_in_baseline:%s"
+                        % event_id)
+            if not current_sigs:
+                return "baseline_snapshot_lockset_missing:%s" % event_id
+            if len(current_sigs) != 1:
+                return "baseline_snapshot_lockset_ambiguous:%s" % event_id
+            current_sig = next(iter(current_sigs))
+            if current_sig is _LOCKSET_ABSENT:
+                return "baseline_snapshot_lockset_missing:%s" % event_id
+            if current_sig is _LOCKSET_INVALID:
+                return "baseline_snapshot_lockset_malformed:%s" % event_id
+            if baseline_sig != current_sig:
+                return "baseline_snapshot_lockset_mismatch:%s:%s!=%s" % (
+                    event_id, _format_lockset(baseline_sig),
+                    _format_lockset(current_sig))
+        return None
+
+    bundle_entries = baseline.get("evidence_locations")
+    if isinstance(bundle_entries, list):
+        for pc in bundle_entries:
+            if not isinstance(pc, Mapping):
+                continue
+            for field in ("access_rows", "release_sites"):
+                children = pc.get(field)
+                if not isinstance(children, list):
+                    continue
+                for item in children:
+                    if isinstance(item, Mapping):
+                        error = check_item(
+                            item, item.get("event_id"),
+                            item.get("source_fact_id"))
+                        if error:
+                            return error
+    supporting = baseline.get("supporting_locations")
+    if isinstance(supporting, list):
+        for item in supporting:
+            if isinstance(item, Mapping):
+                error = check_item(
+                    item, item.get("event_id"), item.get("source_fact_id"))
+                if error:
+                    return error
+    return None
+
+
 def _snapshot_identity_matches(identity: str, declaration: str) -> bool:
     if identity == declaration:
         return True
@@ -442,6 +569,9 @@ def assemble_ir_v2_input(
     if (kept_baseline is not None and unavailable_reason is None):
         if deref_status != "available":
             unavailable_reason = "baseline_snapshot_unavailable:%s" % deref_status
+        elif lockset_status != "available":
+            unavailable_reason = (
+                "baseline_snapshot_lockset_unavailable:%s" % lockset_status)
         elif sparse_snapshot is None:
             unavailable_reason = "baseline_snapshot_unavailable:events_missing"
         else:
@@ -449,6 +579,11 @@ def assemble_ir_v2_input(
                 kept_baseline, file_path, sparse_snapshot)
             if snapshot_error:
                 unavailable_reason = snapshot_error
+            else:
+                lockset_error = _baseline_lockset_error(
+                    kept_baseline, lockset)
+                if lockset_error:
+                    unavailable_reason = lockset_error
 
     statuses = [cc_status, lockset_status, callrel_status, deref_status]
     missing: dict[str, str] = {}

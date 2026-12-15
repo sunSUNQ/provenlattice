@@ -195,10 +195,12 @@ IR V2 仅经显式 `ir_version="2"` + `file_path` 到达，缺省仍是 IR V1（
 复用核验不新增查询：默认库与显式 `<repo>/.provenlattice/codegraph.db` 双向等价，
 其他库不匹配；基线引用的事件 id/file/line 必须仍存在于同一文件当前 sparse_cfg
 事件快照，且当前事件 `annotations.subject` / `annotations.subject_decl` /
-`access_kind` 与基线候选身份/访问语义一致；缺失、变化或冲突一律 fail-closed。
+`access_kind` 与基线候选身份/访问语义一致。对基线引用的访问事件，还需将基线
+显式 `held_locks` 与已取回的 `query_access_lockset` 锁集合做顺序无关集合比对；
+缺失记录/缺失字段与已知空集 `[]` 严格区分，冲突、缺失或畸形一律 fail-closed。
 损坏的子容器（如 `access_rows`/`release_sites` 非列表）同样返回带诊断原因
 unavailable，不抛 TypeError。FactBundle v2.1 现有字段不含 generation/
-source_hash，因此当前可证明的快照身份限于同一文件 sparse_cfg 事件身份与语义；严格
+source_hash，因此当前可证明的快照身份限于同一文件 sparse_cfg 事件身份、语义与锁集合；严格
 generation 校验需 Owner 另行扩展接口，不在此范围内自增字段或查询。投影 `fact_id`
 确定性且全局唯一：来源 id 保留在 payload 中（`source_fact_id`/`event_id`/
 `access_event_id` 等）；冲突时
