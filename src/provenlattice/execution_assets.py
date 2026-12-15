@@ -29,7 +29,7 @@ from .storage import SQLiteStorage
 EXECUTION_EXTENSION = "execution"
 EXECUTION_FEATURE = "execution"
 EXECUTION_SCHEMA_VERSION = 1
-EXECUTION_INPUT_VERSION = 2
+EXECUTION_INPUT_VERSION = 3
 MANIFEST_KEY = "execution_extension"
 SYNTHETIC_FILE_ID = "__execution__"
 
@@ -135,8 +135,8 @@ def collect_execution_assets(provider, root: Path, sources, parsed_files,
                              generation: int) -> tuple[list, list]:
     """Use the opt-in command extractor unless a custom provider was supplied."""
     if provider is None:
-        from .execution_arguments import extract_execution_arguments
-        return extract_execution_arguments(sources), []
+        from .execution_targets import extract_execution_targets
+        return extract_execution_targets(root, sources)
     result = provider(root, sources, parsed_files, generation)
     if isinstance(result, dict):
         return result.get("facts") or [], result.get("relations") or []

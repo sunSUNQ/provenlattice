@@ -59,3 +59,6 @@ with the same access controls as source files.
   It verifies each scanned content hash and rejects changed inputs. A base
   generation change uses the B1 full-extension rebuild. Base CALLS and their
   resolution are unchanged. Disable both switches to stop use.
+
+See `docs/execution-targets.md` for the B3 script target resolution
+(`target_resolution` facts) layered on top of these call sites.
