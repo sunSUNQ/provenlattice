@@ -281,6 +281,10 @@ def _parser_facts_current(storage: SQLiteStorage, repo_id: str) -> bool:
         (PARSER_FACTS_VERSION, CALL_KIND_VERSION, repo_id),
     )
     total = int(row["total"] or 0)
+    files_row = storage.row("SELECT COUNT(*) AS count FROM files")
+    files_count = int(files_row["count"] or 0) if files_row else 0
+    if files_count > 0 and total == 0:
+        return False
     return (
         total == int(row["parser_current"] or 0)
         == int(row["call_current"] or 0)
@@ -330,7 +334,7 @@ def incremental_update(
             if not _quick_index_ok(storage, old_states, old_fingerprints):
                 raise RuntimeError(
                     "index integrity check failed (files/shards/file_state mismatch); "
-                    "run `provenlattice index` to rebuild"
+                    "run `provenlattice index <repo>` to rebuild"
                 )
             _sample_rss()
             elapsed_ms = (time.perf_counter() - started) * 1000
@@ -404,7 +408,10 @@ def incremental_update(
             else:
                 cached = old_cache.get(path)
                 if cached is None:
-                    raise RuntimeError(f"missing parser cache for unchanged file: {path}")
+                    raise RuntimeError(
+                        f"missing parser cache for unchanged file: {path}; "
+                        "run `provenlattice index <repo>` to rebuild"
+                    )
                 parsed_files[path] = parsed_from_dict(cached)
 
         changed_file_ids = {path_id(repo_id, "File", path) for path in changed}

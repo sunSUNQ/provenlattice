@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from pprint import pprint
 
-from .graph import full_index
+from .graph import StaleGraphError, full_index
 from .incremental import incremental_update
 from .knowledge import index_knowledge
 from .analysis_query import query_analysis
@@ -291,6 +291,10 @@ def run(args: argparse.Namespace) -> dict:
         try:
             with GraphQuery(database) as query:
                 result = query.task_context(args.symbol)
+        except StaleGraphError as error:
+            return {"version": "task-context-v0", "status": "stale", "anchor": args.symbol,
+                    "error": {"code": "stale_graph", "detail": str(error),
+                              "freshness": error.freshness}}
         except sqlite3.DatabaseError:
             return {"version": "task-context-v0", "status": "corrupt", "anchor": args.symbol}
         expected = args.expected_base_commit
@@ -298,76 +302,79 @@ def run(args: argparse.Namespace) -> dict:
             return {"version": "task-context-v0", "status": "stale", "anchor": args.symbol,
                     "expected_base_commit": expected, "actual_base_commit": result.get("base_commit")}
         return result
-    with GraphQuery(database) as query:
-        if args.command == "status":
-            return query.status()
-        if args.command == "symbol":
-            return query.find_symbol(args.name)
-        if args.command == "definition":
-            return query.get_definition(args.symbol)
-        if args.command == "callers":
-            return query.get_callers(args.symbol,
-                                     include_ambiguous=getattr(args, "include_ambiguous", False))
-        if args.command == "callees":
-            return query.get_callees(args.symbol)
-        if args.command == "references":
-            return query.get_references(args.symbol)
-        if args.command == "raw-references":
-            return query.get_raw_references(
-                raw_name=args.raw_name, match=args.match,
-                file_id=args.file_id, owner_symbol_id=args.owner_symbol_id,
-                resolved_symbol_id=args.resolved_symbol_id, status=args.status,
-                limit=args.limit, max_bytes=args.max_bytes,
-            )
-        if args.command == "dependencies":
-            return query.get_dependencies(args.shard)
-        if args.command == "dependents":
-            return query.get_dependents(args.shard)
-        if args.command == "document":
-            return query.get_document_targets(args.anchor)
-        if args.command == "implemented":
-            return query.get_implemented_code(args.requirement)
-        if args.command == "requirements":
-            return query.get_requirements(args.symbol)
-        if args.command == "evidence":
-            return query.get_evidence_links(status=args.status)
-        if args.command == "shard":
-            return {
-                "graph_generation": query.graph_generation,
-                "shard": query.storage.row(
-                    "SELECT * FROM shards WHERE shard_id = ? OR path = ? LIMIT 1",
-                    (args.name, args.name),
-                ),
-                "dependencies": query.get_dependencies(args.name)["data"],
-                "dependents": query.get_dependents(args.name)["data"],
-            }
-        if args.command == "subgraph":
-            return query.get_subgraph(args.anchor, args.max_hops, args.max_nodes)
-        budget = {"max_evidence": args.max_evidence, "max_symbols": args.max_symbols,
-                  "max_edges": args.max_edges, "max_sections": args.max_sections}
-        def configured(name: str, explicit):
-            return explicit if explicit is not None else os.environ.get(name)
-        bundle_options = {"max_primary": configured("PL_R2_4_MAX_PRIMARY", args.max_primary),
-                          "max_supporting": configured("PL_R2_4_MAX_SUPPORTING", args.max_supporting),
-                          "max_total": configured("PL_R2_4_MAX_TOTAL", args.max_total),
-                          "bundle_profile": configured("PL_R2_4_BUNDLE_PROFILE", args.bundle_profile) or "generic",
-                          "focus_terms": tuple(args.focus_term) or tuple(filter(None, os.environ.get("PL_R2_4_FOCUS_TERMS", "").split("\x1f")))}
-        for key in ("max_primary", "max_supporting", "max_total"):
-            if isinstance(bundle_options[key], str): bundle_options[key] = int(bundle_options[key])
-        if args.command in {"explain-symbol", "explain_symbol"}:
-            return query.explain_symbol(args.anchor, **budget, **bundle_options,
-                                        analysis=args.analysis)
-        if args.command in {"explain-module", "explain_module"}:
-            return query.explain_module(args.anchor, **budget, **bundle_options)
-        if args.command in {"find-related-code", "find_related_code"}:
-            return query.find_related_code(
-                args.anchor, **budget, **bundle_options, analysis=args.analysis,
-                analysis_symbol_id=args.analysis_symbol_id)
-        if args.command in {"find-related-documents", "find_related_documents"}:
-            return query.find_related_documents(args.anchor, **budget, **bundle_options,
-                                                analysis=args.analysis)
-        if args.command in {"trace-evidence", "trace_evidence"}:
-            return query.trace_evidence(args.anchor, **budget)
+    try:
+        with GraphQuery(database, allow_stale=args.command == "status") as query:
+            if args.command == "status":
+                return query.status()
+            if args.command == "symbol":
+                return query.find_symbol(args.name)
+            if args.command == "definition":
+                return query.get_definition(args.symbol)
+            if args.command == "callers":
+                return query.get_callers(args.symbol,
+                                         include_ambiguous=getattr(args, "include_ambiguous", False))
+            if args.command == "callees":
+                return query.get_callees(args.symbol)
+            if args.command == "references":
+                return query.get_references(args.symbol)
+            if args.command == "raw-references":
+                return query.get_raw_references(
+                    raw_name=args.raw_name, match=args.match,
+                    file_id=args.file_id, owner_symbol_id=args.owner_symbol_id,
+                    resolved_symbol_id=args.resolved_symbol_id, status=args.status,
+                    limit=args.limit, max_bytes=args.max_bytes,
+                )
+            if args.command == "dependencies":
+                return query.get_dependencies(args.shard)
+            if args.command == "dependents":
+                return query.get_dependents(args.shard)
+            if args.command == "document":
+                return query.get_document_targets(args.anchor)
+            if args.command == "implemented":
+                return query.get_implemented_code(args.requirement)
+            if args.command == "requirements":
+                return query.get_requirements(args.symbol)
+            if args.command == "evidence":
+                return query.get_evidence_links(status=args.status)
+            if args.command == "shard":
+                return {
+                    "graph_generation": query.graph_generation,
+                    "shard": query.storage.row(
+                        "SELECT * FROM shards WHERE shard_id = ? OR path = ? LIMIT 1",
+                        (args.name, args.name),
+                    ),
+                    "dependencies": query.get_dependencies(args.name)["data"],
+                    "dependents": query.get_dependents(args.name)["data"],
+                }
+            if args.command == "subgraph":
+                return query.get_subgraph(args.anchor, args.max_hops, args.max_nodes)
+            budget = {"max_evidence": args.max_evidence, "max_symbols": args.max_symbols,
+                      "max_edges": args.max_edges, "max_sections": args.max_sections}
+            def configured(name: str, explicit):
+                return explicit if explicit is not None else os.environ.get(name)
+            bundle_options = {"max_primary": configured("PL_R2_4_MAX_PRIMARY", args.max_primary),
+                              "max_supporting": configured("PL_R2_4_MAX_SUPPORTING", args.max_supporting),
+                              "max_total": configured("PL_R2_4_MAX_TOTAL", args.max_total),
+                              "bundle_profile": configured("PL_R2_4_BUNDLE_PROFILE", args.bundle_profile) or "generic",
+                              "focus_terms": tuple(args.focus_term) or tuple(filter(None, os.environ.get("PL_R2_4_FOCUS_TERMS", "").split("\x1f")))}
+            for key in ("max_primary", "max_supporting", "max_total"):
+                if isinstance(bundle_options[key], str): bundle_options[key] = int(bundle_options[key])
+            if args.command in {"explain-symbol", "explain_symbol"}:
+                return query.explain_symbol(args.anchor, **budget, **bundle_options,
+                                            analysis=args.analysis)
+            if args.command in {"explain-module", "explain_module"}:
+                return query.explain_module(args.anchor, **budget, **bundle_options)
+            if args.command in {"find-related-code", "find_related_code"}:
+                return query.find_related_code(
+                    args.anchor, **budget, **bundle_options, analysis=args.analysis,
+                    analysis_symbol_id=args.analysis_symbol_id)
+            if args.command in {"find-related-documents", "find_related_documents"}:
+                return query.find_related_documents(args.anchor, **budget, **bundle_options,
+                                                    analysis=args.analysis)
+            if args.command in {"trace-evidence", "trace_evidence"}:
+                return query.trace_evidence(args.anchor, **budget)
+    except StaleGraphError as error:
+        return {"status": "failed", "error": {"code": "stale_graph", "detail": str(error), "freshness": error.freshness}}
     raise ValueError(f"unknown command: {args.command}")
 
 
