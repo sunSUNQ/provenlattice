@@ -611,22 +611,40 @@ def resolve_evidence(
     The two version chains are independent and separately validated: IR V2 never
     mutates an IR V1 return object, and IR V1 behaviour is byte-for-byte
     unchanged. ``target_symbols`` and ``**kwargs`` are forwarded verbatim to the
-    IR V1 ``Projector.analyze`` (they do not participate in the IR V2 path).
+    IR V1 ``Projector.analyze`` (apart from the IR V2-only candidate-binding
+    keywords documented below).
+
+    Candidate binding (additive, IR V2 only; passed through ``**kwargs`` to
+    keep the frozen V1/V2 signature unchanged): ``baseline_bundle`` is an
+    already-built FactBundle v2.1; it is forwarded to
+    ``ir_v2_source.assemble_ir_v2_input`` verbatim and never rebuilt here (no
+    defect query / model round-trip). ``include_candidates=True`` explicitly
+    requests candidate binding; without a usable bundle the IR V2 coverage
+    reports ``CANDIDATE_REQUESTED_BUT_UNAVAILABLE`` and no candidate is
+    fabricated. Without either argument the pure file-level behavior is
+    unchanged (``FILE_LEVEL_ONLY``).
 
     Fail-closed behaviour (both paths): unknown ``defect_type`` ->
     ``registry.UnknownDefectTypeError``; an exception inside ``Projector.analyze``
     -> re-raised verbatim; an IR that fails its version validator ->
     :class:`EvidenceIRValidationError` (never returned to the skill).
     """
+    baseline_bundle = kwargs.pop("baseline_bundle", None)
+    include_candidates = bool(kwargs.pop("include_candidates", False))
     if ir_version == "1":
+        if baseline_bundle is not None or include_candidates:
+            raise ValueError(
+                "baseline_bundle/include_candidates require ir_version='2'")
         return _resolve_evidence_v1(
             case_workdir, database, defect_type=defect_type,
             target_symbols=target_symbols, run_context=run_context, **kwargs)
     if ir_version == "2":
         return _resolve_evidence_v2(
             case_workdir, database, defect_type=defect_type,
+            target_symbols=target_symbols,
             file_path=file_path, enable_deref=enable_deref,
-            run_context=run_context)
+            run_context=run_context, baseline_bundle=baseline_bundle,
+            include_candidates=include_candidates)
     raise UnknownIRVersionError(
         "unknown ir_version: %r (supported: %r)"
         % (ir_version, IR_VERSIONS_SUPPORTED))
@@ -1507,6 +1525,9 @@ def _resolve_evidence_v2(
     file_path: str | None,
     enable_deref: bool,
     run_context: Mapping[str, Any] | None,
+    target_symbols: Any = (),
+    baseline_bundle: Mapping[str, Any] | None = None,
+    include_candidates: bool = False,
 ) -> dict[str, Any]:
     """IR V2 path (additive concurrency facts; independent of the V1 chain)."""
     # Fail-closed on an unknown defect_type (same gate as V1); the V2 path then
@@ -1516,7 +1537,10 @@ def _resolve_evidence_v2(
 
     input_record = ir_v2_source.assemble_ir_v2_input(
         case_workdir, database, file_path=file_path,
-        enable_deref=enable_deref, defect_type=defect_type)
+        enable_deref=enable_deref, defect_type=defect_type,
+        target_symbols=target_symbols,
+        baseline_bundle=baseline_bundle,
+        include_candidates=include_candidates)
     evidence = ir_v2.assemble_ir_v2(input_record, run_context=run_context)
 
     problems = ir_v2.validate_evidence_ir_v2(evidence)

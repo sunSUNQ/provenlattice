@@ -175,3 +175,40 @@ IR V1 并行，二者均不互相改写返回对象。它打通「候选识别�
 IR V2 仅经显式 `ir_version="2"` + `file_path` 到达，缺省仍是 IR V1（§0）。新增事实只落在 IR V2
 的 `facts`/`relations`/`coverage`/`limitations`，不改写、不删除 IR V1 任何字段；旧 IR V1 消费者
 （不改 `ir_version`）不受影响。
+
+### 6.4 已有 FactBundle 的候选绑定（additive，可选）
+
+`resolve_evidence(..., ir_version="2", file_path=...)` 默认保持纯文件级模式。
+调用方可经可选关键字 `baseline_bundle=<FactBundle v2.1>` 传入已生成的候选证据
+（或 `include_candidates=True` 显式请求候选绑定）。`resolve_evidence` 不会重新
+构建 FactBundle、不会执行 defect query、不会增加图谱查询次数；FactBundle 必须由
+上游生成并显式传入（Fact Slice 的 evidence file selector 仍只处理文件级输入）。
+
+`coverage.candidate_binding.mode` 明确区分三种状态：
+
+| mode | 条件 | 行为 |
+|---|---|---|
+| `FILE_LEVEL_ONLY` | 未请求且未提供 baseline | 保持原文件级 facts/relations；candidates/locations 可为空 |
+| `CANDIDATE_BOUND` | 提供可用 FactBundle（`ok`/`partial`/`empty`） | 投影 candidates/locations/shared_access facts；保留 candidate_key、file/line/line_span、primary/supporting/unresolved、source_fact_id、event_id、provenance；不猜行号、不升级 anchor_class |
+| `CANDIDATE_REQUESTED_BUT_UNAVAILABLE` | 请求但无可用 bundle（缺失、身份无效/重复、状态 stale/failed/not_built/timeout、与 request 的有效 workspace/database、defect_type/entry/target_symbols 不匹配、显式子行 candidate_key 冲突、或当前 sparse_cfg 事件快照无法证实） | 不伪造候选/位置；在 limitations 写入对应 token；保留合法文件级事实/状态 |
+
+复用核验不新增查询：默认库与显式 `<repo>/.provenlattice/codegraph.db` 双向等价，
+其他库不匹配；基线引用的事件 id/file/line 必须仍存在于同一文件当前 sparse_cfg
+事件快照，且当前事件 `annotations.subject` / `annotations.subject_decl` /
+`access_kind` 与基线候选身份/访问语义一致。对基线引用的访问事件，还需将基线
+显式 `held_locks` 与已取回的 `query_access_lockset` 锁集合做顺序无关集合比对；
+缺失记录/缺失字段与已知空集 `[]` 严格区分，冲突、缺失或畸形一律 fail-closed。
+损坏的子容器（如 `access_rows`/`release_sites` 非列表）同样返回带诊断原因
+unavailable，不抛 TypeError。FactBundle v2.1 现有字段不含 generation/
+source_hash，因此当前可证明的快照身份限于同一文件 sparse_cfg 事件身份、语义与锁集合；严格
+generation 校验需 Owner 另行扩展接口，不在此范围内自增字段或查询。投影 `fact_id`
+确定性且全局唯一：来源 id 保留在 payload 中（`source_fact_id`/`event_id`/
+`access_event_id` 等）；冲突时
+`shared_access` 优先保留原 id，其余按 `<preferred>~<fact_type>[@<candidate_id>]`
+（必要时 `#N`）稳定消歧，不丢弃任何事实。
+
+文件级并发事实/关系仅在其引用的**全部**真实 event_id 唯一归属同一候选时才绑定
+`candidate_id`；否则保持 `candidate_id=null`，禁止全量笛卡尔积、文件名/同名符号/
+文本相似度猜测。`unresolved` 位置原样保留（`anchor_class=unresolved`，不伪造
+file/line）；缺失 `source_fact_id`/`event_id` 的访问行不生成伪造 fact（记录 limitation）。
+

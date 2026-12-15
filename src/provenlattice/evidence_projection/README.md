@@ -289,6 +289,57 @@ explicitly selects IR V2; any other value raises `UnknownIRVersionError`
 (fail-closed, no consumer-capability guessing). The two chains are independent
 and separately validated; IR V2 never mutates an IR V1 return object.
 
+### IR V2 candidate binding from an existing FactBundle (additive)
+
+`resolve_evidence(..., ir_version="2", file_path=...)` stays pure file-level by
+default. An already-built FactBundle v2.1 can be supplied as optional keyword
+`baseline_bundle=...` (or candidate binding can be explicitly requested with
+`include_candidates=True`). The bundle is passed through verbatim to
+`ir_v2_source.assemble_ir_v2_input`; the API never rebuilds a FactBundle and
+never runs a defect query. `coverage.candidate_binding.mode` reports one of:
+
+* `FILE_LEVEL_ONLY` — neither requested nor supplied; prior file-level output
+  (facts/relations, empty candidates/locations) is unchanged;
+* `CANDIDATE_BOUND` — a usable FactBundle supplied; candidates, locations and
+  candidate-bound `shared_access` facts are projected faithfully (candidate_key
+  -> candidate.id/candidate_key, source_fact_id/event_id/file/line/line_span/
+  semantic_role/anchor_class/provenance preserved; unresolved stays unresolved,
+  supporting never promoted to primary);
+* `CANDIDATE_REQUESTED_BUT_UNAVAILABLE` — requested but no usable bundle
+  (absent, invalid identity, terminal status `stale`/`failed`/`not_built`/
+  `timeout`, or reuse mismatch vs effective request workspace/database,
+  defect_type/entry/target_symbols, child-row candidate_key conflict, or the
+  current sparse_cfg event snapshot); no candidate/location is fabricated and
+  a matching limitation token is added.
+
+Snapshot and reuse identity are verified against the existing readers only:
+the effective database comparison treats an omitted database and its explicit
+`<repo>/.provenlattice/codegraph.db` path as equivalent in both directions, and
+baseline-cited event ids/files/lines must still exist in the current sparse_cfg
+events for the same file with matching access semantics (`annotations.subject`,
+`annotations.subject_decl`, `access_kind`). For cited access events, the
+baseline's explicit `held_locks` is compared as an order-independent set
+against the already-fetched `query_access_lockset` result; a missing record or
+`held_locks` field is distinct from a known empty set `[]`, and mismatch,
+missing or malformed data fails closed. Malformed child containers (e.g.
+non-list `access_rows`/`release_sites`) also fail closed with a diagnostic
+reason instead of raising. Anything missing or conflicting fails closed.
+FactBundle v2.1 carries no generation/source_hash field, so the provable
+snapshot identity is the cited sparse_cfg event identity, semantics and lock
+set; strict generation verification would require an Owner interface extension
+(out of scope).
+
+Projected `fact_id` values are deterministic and globally unique: source ids
+stay untouched inside payloads (`source_fact_id` / `event_id` /
+`access_event_id`); colliding facts keep `shared_access` at the preferred id
+and receive a stable `<preferred>~<fact_type>[@<candidate_id>]` suffix (with a
+`#N` tail only if needed). Every input fact is preserved.
+
+File-level concurrency facts/relations are bound to a candidate only when every
+explicit engine event id they reference belongs uniquely to that candidate's
+FactBundle evidence; otherwise `candidate_id` stays `null` (no Cartesian
+product, no filename/symbol/text matching).
+
 ### IR V2 facts + relations (6F + 8R)
 
 | Class | Types |

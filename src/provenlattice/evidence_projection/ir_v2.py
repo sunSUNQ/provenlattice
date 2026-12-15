@@ -48,6 +48,7 @@ mutates its inputs.
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any, Mapping
 
 from . import ir
@@ -128,6 +129,21 @@ RELATION_CONFIDENCE_BY_TYPE: dict[str, tuple[str, ...]] = {
 # in ``coverage.not_produced`` (never emitted as relations, never implied).
 NOT_PRODUCED = ("happens_before", "guarded_by")
 
+# Candidate-binding modes (reported in coverage.candidate_binding.mode).
+CANDIDATE_BINDING_FILE_LEVEL_ONLY = "FILE_LEVEL_ONLY"
+CANDIDATE_BINDING_CANDIDATE_BOUND = "CANDIDATE_BOUND"
+CANDIDATE_BINDING_REQUESTED_BUT_UNAVAILABLE = (
+    "CANDIDATE_REQUESTED_BUT_UNAVAILABLE")
+CANDIDATE_BINDING_MODES = (
+    CANDIDATE_BINDING_FILE_LEVEL_ONLY,
+    CANDIDATE_BINDING_CANDIDATE_BOUND,
+    CANDIDATE_BINDING_REQUESTED_BUT_UNAVAILABLE,
+)
+# FactBundle v2.1 terminal statuses that cannot authorise candidate binding.
+# A missing status is tolerated for older synthetic bundles; ``ok``/``partial``
+# and the valid empty bundle keep their evidence semantics.
+_BASELINE_USABLE_STATUSES = frozenset({"", "ok", "partial", "empty"})
+
 # Mapping from an input-record terminal status to the IR bundle_status.
 _STATUS_TO_BUNDLE = {
     "available": "ok",
@@ -185,7 +201,7 @@ def _first(record: Mapping[str, Any], *keys: str) -> str:
 
 
 def _line(record: Mapping[str, Any]) -> int:
-    for key in ("start_line", "line", "start_byte"):
+    for key in ("start_line", "line"):
         value = record.get(key)
         if value is not None:
             return _as_int(value)
@@ -444,69 +460,393 @@ def _same_storage_relations(record: Mapping[str, Any]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _baseline_facts(bundle: Mapping[str, Any]) -> list[dict]:
-    """Candidate-bound ``shared_access`` facts from a FactBundle v2.1, mirroring
-    IR V1's candidate-bound fact projection but stamped as IR V2 facts."""
-    out = []
-    for pc in bundle.get("evidence_locations") or []:
+def _empty_binding_info(mode: str, *, baseline_status: str | None = None,
+                        reason: str | None = None) -> dict[str, Any]:
+    return {
+        "mode": mode,
+        "available": False,
+        "reason": reason,
+        "baseline_status": baseline_status,
+        "candidate_ids": set(),
+        "unique_event_owner": {},
+        "candidates": [],
+        "locations": [],
+        "facts": [],
+        "limitations": [],
+        "source_location": None,
+        "has_source_location": False,
+    }
+
+
+def _unavailable_binding_info(reason: str, *, baseline_status: str | None = None,
+                              limitations: list[str] | None = None) -> dict[str, Any]:
+    info = _empty_binding_info(
+        CANDIDATE_BINDING_REQUESTED_BUT_UNAVAILABLE,
+        baseline_status=baseline_status, reason=reason)
+    info["limitations"] = list(limitations or ())
+    return info
+
+
+def _baseline_candidate_entry(bundle: Mapping[str, Any],
+                              pc: Mapping[str, Any]) -> dict[str, Any]:
+    ckey = _pstr(pc.get("candidate_key"))
+    return {
+        "id": ckey,
+        "candidate_key": ckey,
+        "defect_type": _pstr(bundle.get("defect_type")),
+        "evidence_id": _pstr(pc.get("evidence_id")),
+        "defect_key": _pstr(pc.get("defect_key")),
+        "discriminator": _pstr(pc.get("discriminator")),
+        "identity": _pstr(pc.get("identity")),
+        "subject": _pstr(pc.get("subject")),
+        "primary_anchor": copy.deepcopy(pc.get("primary_anchor")),
+    }
+
+
+def _baseline_location_entry(loc: Mapping[str, Any]) -> dict[str, Any]:
+    # Every field is copied verbatim from the FactBundle projection: a
+    # supporting location is never promoted to primary and an unresolved
+    # anchor keeps its unresolved class / empty location.
+    return {
+        "candidate_id": _pstr(loc.get("candidate_key")),
+        "file": _pstr(loc.get("file")),
+        "line": _line(loc),
+        "line_span": _span(loc.get("line_span")),
+        "owner": _pstr(loc.get("owner")),
+        "role": _pstr(loc.get("role")),
+        "semantic_role": _pstr(loc.get("semantic_role")),
+        "anchor_class": _pstr(loc.get("anchor_class")),
+        "source_fact_id": _pstr(loc.get("source_fact_id")),
+        "event_id": _pstr(loc.get("event_id")),
+        "provenance": _pstr(loc.get("provenance")),
+    }
+
+
+def _baseline_binding_info(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate an existing FactBundle and project its candidate-bound data.
+
+    Fail-closed: a missing/unusable baseline, an unusable bundle status,
+    malformed candidate identity (empty/duplicate candidate_key) or malformed
+    identity containers produce ``CANDIDATE_REQUESTED_BUT_UNAVAILABLE`` and
+    never fabricate candidates/locations/facts.  Individual unresolved
+    locations and missing access-row event ids are preserved honestly
+    (unresolved stays unresolved; a row without a real fact id is skipped with
+    a limitation).
+    """
+    baseline = record.get("baseline_bundle")
+    requested = bool(
+        record.get("include_candidates")
+        or record.get("candidate_binding_requested")
+        or isinstance(baseline, Mapping)
+        or _pstr(record.get("baseline_unavailable_reason"))
+    )
+    if not requested:
+        return _empty_binding_info(CANDIDATE_BINDING_FILE_LEVEL_ONLY)
+    if not isinstance(baseline, Mapping):
+        return _unavailable_binding_info(
+            _pstr(record.get("baseline_unavailable_reason"))
+            or "baseline_bundle_not_provided")
+    pre_reason = _pstr(record.get("baseline_unavailable_reason"))
+    if pre_reason:
+        return _unavailable_binding_info(pre_reason)
+    status = _pstr(baseline.get("status")).strip()
+    if status not in _BASELINE_USABLE_STATUSES:
+        return _unavailable_binding_info(
+            "baseline_status=%s" % (status or "missing"),
+            baseline_status=status or None)
+    bundle_defect = _pstr(baseline.get("defect_type"))
+    record_defect = _pstr(record.get("defect_type"))
+    if bundle_defect and record_defect and bundle_defect != record_defect:
+        return _unavailable_binding_info(
+            "baseline_defect_type_mismatch:%s!=%s"
+            % (bundle_defect, record_defect),
+            baseline_status=status or None)
+    evidence_locations = baseline.get("evidence_locations")
+    if not isinstance(evidence_locations, list):
+        return _unavailable_binding_info(
+            "baseline_evidence_locations_missing",
+            baseline_status=status or None)
+    supporting_locations = baseline.get("supporting_locations")
+    if not isinstance(supporting_locations, list):
+        return _unavailable_binding_info(
+            "baseline_supporting_locations_missing",
+            baseline_status=status or None)
+
+    limitations: list[str] = []
+    candidates: list[dict[str, Any]] = []
+    candidate_entries: list[Mapping[str, Any]] = []
+    candidate_ids: set[str] = set()
+    for index, pc in enumerate(evidence_locations):
         if not isinstance(pc, Mapping):
-            continue
+            return _unavailable_binding_info(
+                "baseline_candidate_%d_not_mapping" % index,
+                baseline_status=status or None)
+        raw_key = pc.get("candidate_key")
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            return _unavailable_binding_info(
+                "baseline_candidate_%d_missing_candidate_key" % index,
+                baseline_status=status or None)
+        if raw_key in candidate_ids:
+            return _unavailable_binding_info(
+                "baseline_duplicate_candidate_key:%s" % raw_key,
+                baseline_status=status or None)
+        for field in ("access_rows", "release_sites"):
+            children = pc.get(field)
+            if children is not None and not isinstance(children, list):
+                return _unavailable_binding_info(
+                    "baseline_candidate_%d_%s_not_list" % (index, field),
+                    baseline_status=status or None)
+        candidate_ids.add(raw_key)
+        candidate_entries.append(pc)
+        candidates.append(_baseline_candidate_entry(baseline, pc))
+    candidates.sort(key=lambda c: c["id"])
+
+    # Explicit child identity must agree with its owning candidate before any
+    # location/fact/event ownership is registered or projected.
+    for pc in candidate_entries:
         ckey = _pstr(pc.get("candidate_key"))
-        for row in (pc.get("access_rows") or []):
-            if not isinstance(row, Mapping):
+        for field, label in (("access_rows", "access_row"),
+                             ("release_sites", "release_site")):
+            children = pc.get(field)
+            if not isinstance(children, list):
                 continue
-            out.append(_fact(
+            for child in children:
+                if not isinstance(child, Mapping) or "candidate_key" not in child:
+                    continue
+                child_key = _pstr(child.get("candidate_key"))
+                if child_key != ckey:
+                    return _unavailable_binding_info(
+                        "baseline_%s_candidate_key_conflict:%s!=%s"
+                        % (label, ckey, child_key),
+                        baseline_status=status or None)
+
+    event_owners: dict[str, set[str]] = {}
+    locations: list[dict[str, Any]] = []
+    for index, loc in enumerate(supporting_locations):
+        if not isinstance(loc, Mapping):
+            limitations.append(
+                "baseline supporting location %d is not a mapping; skipped"
+                % index)
+            continue
+        ckey = _pstr(loc.get("candidate_key"))
+        if not ckey or ckey not in candidate_ids:
+            limitations.append(
+                "baseline supporting location %d candidate_key unbound; skipped"
+                % index)
+            continue
+        locations.append(_baseline_location_entry(loc))
+        semantic_role = _pstr(loc.get("semantic_role"))
+        anchor_class = _pstr(loc.get("anchor_class"))
+        if (semantic_role != "candidate_anchor"
+                and anchor_class != "unresolved"
+                and not _pstr(loc.get("event_id"))
+                and not _pstr(loc.get("source_fact_id"))):
+            limitations.append(
+                "baseline supporting location %d lacks event_id/source_fact_id; "
+                "preserved without fabricated identity" % index)
+        for field in ("event_id", "source_fact_id"):
+            event_id = _pstr(loc.get(field))
+            if event_id:
+                event_owners.setdefault(event_id, set()).add(ckey)
+    locations.sort(key=lambda l: (l["candidate_id"], l["file"], l["line"],
+                                  l["semantic_role"], l["event_id"]))
+
+    facts: list[dict[str, Any]] = []
+    for pc in candidate_entries:
+        ckey = _pstr(pc.get("candidate_key"))
+        rows = pc.get("access_rows")
+        if rows is None:
+            rows = []
+        if not isinstance(rows, list):
+            limitations.append(
+                "baseline candidate %s access_rows is not a list; skipped"
+                % ckey)
+            rows = []
+        for index, row in enumerate(rows):
+            if not isinstance(row, Mapping):
+                limitations.append(
+                    "baseline candidate %s access row %d is not a mapping; skipped"
+                    % (ckey, index))
+                continue
+            fact_id = _first(row, "source_fact_id", "event_id")
+            if not fact_id:
+                limitations.append(
+                    "baseline candidate %s access row %d lacks "
+                    "source_fact_id/event_id; fact not projected"
+                    % (ckey, index))
+                continue
+            facts.append(_fact(
                 "shared_access",
-                _first(row, "source_fact_id", "event_id"),
+                fact_id,
                 copy.deepcopy(dict(row)),
                 confidence="definite", candidate_id=ckey,
                 file=_pstr(row.get("file")), line=_line(row),
                 line_span=_span(row.get("line_span")),
                 provenance=_pstr(row.get("provenance")),
             ))
-    return out
+            for field in ("event_id", "source_fact_id"):
+                event_id = _pstr(row.get(field))
+                if event_id:
+                    event_owners.setdefault(event_id, set()).add(ckey)
+
+    unique_owner = {
+        event_id: next(iter(owners))
+        for event_id, owners in event_owners.items()
+        if len(owners) == 1
+    }
+    return {
+        "mode": CANDIDATE_BINDING_CANDIDATE_BOUND,
+        "available": True,
+        "reason": None,
+        "baseline_status": status or None,
+        "candidate_ids": candidate_ids,
+        "unique_event_owner": unique_owner,
+        "candidates": candidates,
+        "locations": locations,
+        "facts": facts,
+        "limitations": limitations,
+        "source_location": copy.deepcopy(baseline.get("location_coverage")),
+        "has_source_location": True,
+    }
 
 
-def _baseline_candidates(bundle: Mapping[str, Any]) -> list[dict]:
-    out = []
-    for pc in bundle.get("evidence_locations") or []:
-        if not isinstance(pc, Mapping):
+def _fact_identity_sort_key(fact: Mapping[str, Any]) -> tuple:
+    candidate = _pstr(fact.get("candidate_id"))
+    payload = fact.get("payload")
+    try:
+        payload_key = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        payload_key = repr(payload)
+    return (
+        0 if fact.get("fact_type") == "shared_access" else 1,
+        _pstr(fact.get("fact_type")),
+        candidate,
+        _pstr(fact.get("file")),
+        int(fact.get("line") or 0),
+        list(fact.get("line_span") or ()),
+        payload_key,
+        _pstr(fact.get("provenance")),
+    )
+
+
+def _ensure_unique_fact_ids(facts: list[dict[str, Any]]) -> None:
+    """Make projected fact ids deterministic and globally unique.
+
+    Source identity stays untouched inside every payload (``source_fact_id`` /
+    ``event_id`` / ``access_event_id`` / ...); only the projection-level
+    ``fact_id`` of colliding facts is disambiguated.  A ``shared_access`` fact
+    keeps the preferred id when present; remaining colliding facts receive a
+    stable ``<preferred>~<fact_type>[@<candidate_id>]`` suffix (with a numeric
+    ``#N`` tail only if that name is already taken).  No fact is dropped.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for fact in facts:
+        groups.setdefault(_pstr(fact.get("fact_id")), []).append(fact)
+    reserved = set(groups)
+    for preferred in sorted(groups):
+        group = groups[preferred]
+        if len(group) == 1:
             continue
-        out.append({
-            "id": _pstr(pc.get("candidate_key")),
-            "defect_type": _pstr(bundle.get("defect_type")),
-            "evidence_id": _pstr(pc.get("evidence_id")),
-            "defect_key": _pstr(pc.get("defect_key")),
-            "discriminator": _pstr(pc.get("discriminator")),
-            "identity": _pstr(pc.get("identity")),
-            "subject": _pstr(pc.get("subject")),
-            "primary_anchor": copy.deepcopy(pc.get("primary_anchor")),
-        })
-    out.sort(key=lambda c: c["id"])
-    return out
+        group.sort(key=_fact_identity_sort_key)
+        for fact in group[1:]:
+            base = "%s~%s" % (preferred, _pstr(fact.get("fact_type")))
+            candidate = _pstr(fact.get("candidate_id"))
+            if candidate:
+                base = "%s@%s" % (base, candidate)
+            name = base
+            tail = 2
+            while name in reserved:
+                name = "%s#%d" % (base, tail)
+                tail += 1
+            fact["fact_id"] = name
+            reserved.add(name)
 
 
-def _baseline_locations(bundle: Mapping[str, Any]) -> list[dict]:
-    out = []
-    for loc in bundle.get("supporting_locations") or []:
-        if not isinstance(loc, Mapping):
+def _fact_event_ids(fact: Mapping[str, Any]) -> list[str]:
+    payload = fact.get("payload") if isinstance(fact.get("payload"), Mapping) else {}
+    fact_type = fact.get("fact_type")
+    ids: list[Any] = []
+    if fact_type == "held_locks":
+        ids.append(payload.get("access_event_id") or fact.get("fact_id"))
+    elif fact_type in ("thread_spawn", "thread_join"):
+        ids.append(payload.get("event_id") or fact.get("fact_id"))
+    elif fact_type == "resource_lifetime":
+        ids.append(payload.get("spawn_event_id"))
+    elif fact_type == "may_parallel":
+        refs = payload.get("evidence_references")
+        if isinstance(refs, (list, tuple)):
+            ids.extend(refs)
+        accesses = payload.get("accesses")
+        if isinstance(accesses, list):
+            for side in accesses:
+                if isinstance(side, Mapping):
+                    ids.append(side.get("event_id"))
+    return [str(value) for value in ids if value not in (None, "")]
+
+
+def _relation_event_ids(relation: Mapping[str, Any]) -> list[str]:
+    payload = relation.get("payload") if isinstance(relation.get("payload"), Mapping) else {}
+    relation_type = relation.get("relation_type")
+    ids: list[Any] = []
+    if relation_type in ("protect", "unlock_omitted_on_path",
+                         "deref_resolves_to"):
+        ids.append(payload.get("access_event_id"))
+    elif relation_type in ("same_lock", "different_lock"):
+        pairs = payload.get("access_event_ids")
+        if isinstance(pairs, (list, tuple)):
+            ids.extend(pairs)
+    elif relation_type == "spawn_join":
+        endpoints = relation.get("endpoints")
+        if isinstance(endpoints, (list, tuple)):
+            ids.extend(endpoints)
+    elif relation_type == "same_storage":
+        accesses = payload.get("accesses")
+        if isinstance(accesses, list):
+            for side in accesses:
+                if isinstance(side, Mapping):
+                    ids.append(side.get("access_event_id"))
+        if not ids:
+            endpoints = relation.get("endpoints")
+            if isinstance(endpoints, (list, tuple)):
+                ids.extend(endpoints)
+    elif relation_type == "may_call":
+        for field in ("read_event_ids", "write_event_ids"):
+            values = payload.get(field)
+            if isinstance(values, (list, tuple)):
+                ids.extend(values)
+    return [str(value) for value in ids if value not in (None, "")]
+
+
+def _bind_explicit_identity(
+    items: list[dict[str, Any]],
+    unique_event_owner: Mapping[str, str],
+    *,
+    event_ids_of,
+) -> None:
+    """Bind only items whose every explicit event id has one unique owner.
+
+    No filename, symbol-name, subject or text similarity is used.  An item
+    whose ids are absent, unknown or owned by more than one candidate stays
+    file-level (``candidate_id = None``).
+    """
+    if not unique_event_owner:
+        return
+    for item in items:
+        if item.get("candidate_id") is not None:
             continue
-        out.append({
-            "candidate_id": _pstr(loc.get("candidate_key")),
-            "file": _pstr(loc.get("file")),
-            "line": _line(loc),
-            "line_span": _span(loc.get("line_span")),
-            "owner": _pstr(loc.get("owner")),
-            "role": _pstr(loc.get("role")),
-            "semantic_role": _pstr(loc.get("semantic_role")),
-            "anchor_class": _pstr(loc.get("anchor_class")),
-            "source_fact_id": _pstr(loc.get("source_fact_id")),
-            "event_id": _pstr(loc.get("event_id")),
-            "provenance": _pstr(loc.get("provenance")),
-        })
-    out.sort(key=lambda l: (l["candidate_id"], l["file"], l["line"],
-                            l["semantic_role"], l["event_id"]))
-    return out
+        event_ids = event_ids_of(item)
+        if not event_ids:
+            continue
+        owners: set[str] = set()
+        for event_id in event_ids:
+            owner = unique_event_owner.get(event_id)
+            if owner is None:
+                owners = set()
+                break
+            owners.add(owner)
+        if len(owners) == 1:
+            item["candidate_id"] = next(iter(owners))
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +854,8 @@ def _baseline_locations(bundle: Mapping[str, Any]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _limitations(input_record: Mapping[str, Any], facts: list[dict]) -> list[str]:
+def _limitations(input_record: Mapping[str, Any], facts: list[dict],
+                 binding_info: Mapping[str, Any] | None = None) -> list[str]:
     out: list[str] = []
 
     status = _pstr(input_record.get("status"))
@@ -536,6 +877,15 @@ def _limitations(input_record: Mapping[str, Any], facts: list[dict]) -> list[str
             out.append("capability gap: " + _pstr(gap))
         for evidence in (cc.get("missing_evidence") or []):
             out.append("missing evidence: " + _pstr(evidence))
+
+    if binding_info is not None:
+        if binding_info.get("mode") == CANDIDATE_BINDING_REQUESTED_BUT_UNAVAILABLE:
+            out.append(
+                "%s: %s"
+                % (CANDIDATE_BINDING_REQUESTED_BUT_UNAVAILABLE,
+                   _pstr(binding_info.get("reason")) or "baseline unavailable"))
+        for limitation in binding_info.get("limitations") or ():
+            out.append(_pstr(limitation))
 
     # Per-fact degradations, mirroring IR V1's explicit-degradation rule.
     for f in facts:
@@ -603,7 +953,9 @@ def assemble_ir_v2(
     lockset = record.get("access_lockset") or {}
     callrel = record.get("call_relation") or {}
     deref = record.get("deref_resolution") or {}
+    binding_info = _baseline_binding_info(record)
     baseline = record.get("baseline_bundle")
+    usable_baseline = binding_info["available"] and isinstance(baseline, Mapping)
 
     # --- run block -----------------------------------------------------------
     run = {
@@ -614,13 +966,13 @@ def assemble_ir_v2(
         "contract_version": CONTRACT_VERSION,
         "projection_version": (
             _pstr(baseline.get("projection_version"))
-            if isinstance(baseline, Mapping) else NOT_RECORDED),
+            if usable_baseline else NOT_RECORDED),
         "adapter_version": (
             _pstr(baseline.get("adapter_version"))
-            if isinstance(baseline, Mapping) else NOT_RECORDED),
+            if usable_baseline else NOT_RECORDED),
         "core_adapter_version": (
             _pstr(baseline.get("core_adapter_version"))
-            if isinstance(baseline, Mapping) else ""),
+            if usable_baseline else ""),
         "projector_version": PROJECTOR_VERSION,
         "query_params": {
             "ir_version": IR_SCHEMA_VERSION,
@@ -640,8 +992,10 @@ def assemble_ir_v2(
     facts.extend(_resource_lifetime_facts(cc, file))
     facts.extend(_may_parallel_facts(cc, file))
     facts.extend(_held_locks_facts(lockset, file))
-    if isinstance(baseline, Mapping):
-        facts.extend(_baseline_facts(baseline))
+    facts.extend(copy.deepcopy(binding_info["facts"]))
+    _bind_explicit_identity(
+        facts, binding_info["unique_event_owner"], event_ids_of=_fact_event_ids)
+    _ensure_unique_fact_ids(facts)
     facts.sort(key=lambda f: (f["fact_type"], f["fact_id"],
                               f["candidate_id"] or ""))
 
@@ -652,14 +1006,14 @@ def assemble_ir_v2(
     relations.extend(_may_call_relations(callrel))
     relations.extend(_deref_relations(deref))
     relations.extend(_same_storage_relations(deref))
+    _bind_explicit_identity(
+        relations, binding_info["unique_event_owner"],
+        event_ids_of=_relation_event_ids)
     relations.sort(key=lambda r: (r["relation_type"], r["relation_id"]))
 
     # --- candidates / locations (baseline only) ------------------------------
-    candidates: list[dict[str, Any]] = []
-    locations: list[dict[str, Any]] = []
-    if isinstance(baseline, Mapping):
-        candidates = _baseline_candidates(baseline)
-        locations = _baseline_locations(baseline)
+    candidates: list[dict[str, Any]] = copy.deepcopy(binding_info["candidates"])
+    locations: list[dict[str, Any]] = copy.deepcopy(binding_info["locations"])
 
     # --- provenance ----------------------------------------------------------
     provenance: list[dict[str, Any]] = []
@@ -701,13 +1055,20 @@ def assemble_ir_v2(
         "relation_types": relation_types,
         "confidence": confidence,
         "not_produced": list(NOT_PRODUCED),
+        "candidate_binding": {
+            "mode": binding_info["mode"],
+            "candidate_count": len(candidates),
+            "location_count": len(locations),
+            "baseline_status": binding_info["baseline_status"],
+            "reason": binding_info["reason"],
+        },
     }
-    if isinstance(baseline, Mapping):
+    if binding_info["has_source_location"]:
         coverage["source_location"] = copy.deepcopy(
-            baseline.get("location_coverage"))
+            binding_info["source_location"])
 
     # --- limitations ---------------------------------------------------------
-    limitations = _limitations(record, facts)
+    limitations = _limitations(record, facts, binding_info)
 
     status = _pstr(record.get("status"))
     bundle_status = _STATUS_TO_BUNDLE.get(status, "failed")
@@ -823,6 +1184,12 @@ def _validate_candidates(candidates: Any) -> list[str]:
                 probs.append("candidates[%d].id is empty" % i)
             else:
                 ids.append(cid)
+        if "candidate_key" in c:
+            candidate_key = str(c.get("candidate_key") or "")
+            if not candidate_key:
+                probs.append("candidates[%d].candidate_key is empty" % i)
+            elif candidate_key != str(c.get("id") or ""):
+                probs.append("candidates[%d].candidate_key != id" % i)
         for k in ("defect_type", "identity", "subject"):
             if k not in c:
                 probs.append("candidates[%d] missing %s" % (i, k))
@@ -852,6 +1219,7 @@ def _validate_facts(facts: Any) -> list[str]:
     probs: list[str] = []
     if not isinstance(facts, list):
         return ["facts is not a list"]
+    seen_ids: set[str] = set()
     for i, f in enumerate(facts):
         if not isinstance(f, Mapping):
             probs.append("facts[%d] is not a mapping" % i)
@@ -870,8 +1238,13 @@ def _validate_facts(facts: Any) -> list[str]:
         if confidence not in allowed:
             probs.append("facts[%d] bad confidence %r for %s (allowed %r)"
                          % (i, confidence, fact_type, allowed))
-        if not str(f.get("fact_id") or ""):
+        fact_id = str(f.get("fact_id") or "")
+        if not fact_id:
             probs.append("facts[%d] empty fact_id" % i)
+        elif fact_id in seen_ids:
+            probs.append("duplicate fact_id: %s" % fact_id)
+        else:
+            seen_ids.add(fact_id)
         if not isinstance(f.get("payload"), Mapping):
             probs.append("facts[%d] payload is not a mapping" % i)
     return probs
@@ -919,6 +1292,8 @@ def _validate_locations(locations: Any) -> list[str]:
                   "anchor_class"):
             if k not in loc:
                 probs.append("locations[%d] missing %s" % (i, k))
+        if "candidate_id" in loc and not str(loc.get("candidate_id") or ""):
+            probs.append("locations[%d].candidate_id is empty" % i)
     return probs
 
 
@@ -949,6 +1324,13 @@ def _validate_coverage(coverage: Any) -> list[str]:
     if list(coverage.get("not_produced") or []) != list(NOT_PRODUCED):
         probs.append("coverage.not_produced must equal %r (got %r)"
                      % (list(NOT_PRODUCED), coverage.get("not_produced")))
+    candidate_binding = coverage.get("candidate_binding")
+    if candidate_binding is not None:
+        if not isinstance(candidate_binding, Mapping):
+            probs.append("coverage.candidate_binding must be an object")
+        elif candidate_binding.get("mode") not in CANDIDATE_BINDING_MODES:
+            probs.append("coverage.candidate_binding bad mode: %r"
+                         % (candidate_binding.get("mode"),))
     return probs
 
 
@@ -978,7 +1360,7 @@ def _validate_binding(evidence: Mapping[str, Any]) -> list[str]:
         cids = {str(c.get("id") or "") for c in candidates
                 if isinstance(c, Mapping)}
 
-    for kind in ("facts", "relations"):
+    for kind in ("facts", "relations", "locations"):
         for i, item in enumerate(evidence.get(kind) or []):
             if not isinstance(item, Mapping):
                 continue
@@ -1000,6 +1382,10 @@ __all__ = [
     "FACT_CONFIDENCE_BY_TYPE",
     "RELATION_CONFIDENCE_BY_TYPE",
     "NOT_PRODUCED",
+    "CANDIDATE_BINDING_FILE_LEVEL_ONLY",
+    "CANDIDATE_BINDING_CANDIDATE_BOUND",
+    "CANDIDATE_BINDING_REQUESTED_BUT_UNAVAILABLE",
+    "CANDIDATE_BINDING_MODES",
     "assemble_ir_v2",
     "validate_evidence_ir_v2",
 ]
