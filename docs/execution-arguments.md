@@ -1,0 +1,61 @@
+# Command arguments in execution assets
+
+Opt in with `provenlattice index <repo> --build-execution` or
+`provenlattice update <repo> --build-execution`. Both defaults remain off.
+Read the snapshot separately with the existing Python API.
+
+```python
+from provenlattice.execution_assets import query_execution_assets
+
+result = query_execution_assets(database, enabled=True)
+if result["status"] == "ready":
+    for fact in result["facts"]:
+        if fact["kind"] == "call_site":
+            site = fact["payload"]
+            print(fact["file"], fact["line"], site["exec_api"], site["arguments"])
+else:
+    print(result["status"], result["reason"])
+```
+
+Only `built_empty` reports an empty built snapshot. Disabled, missing, stale
+and unavailable assets do not establish absence. Input version 2 invalidates
+the version 1 placeholder. Rebuild with the switch on, even if code is unchanged.
+A supplied custom provider still replaces the default extractor.
+
+## Site and argument fields
+
+Each `call_site` records a repository-relative file, one-based start line,
+one-based byte column, language and `exec_api`. Ordered `arguments` use zero-based
+indices. A command string remains one argument. A Java array or varargs list
+retains separate entries. Only the command operand of `popen` or `Runtime.exec`
+is included. File modes, environment and working directory are excluded.
+
+Each argument carries a string `value` or null, a diagnostic `reason` for unknown
+values, and `sources` with file, line, name, kind and initialization expression.
+The site-level `boundary_reason` summarizes the first unknown component.
+For example, a Java builder containing a constant interpreter and a method
+parameter retains the interpreter and marks the second operand
+`runtime_parameter`. Inspect the per-argument reasons for the full list.
+Source expressions are capped at 512 characters, and long origin chains are
+bounded. Command literals may contain sensitive values. Treat enabled assets
+with the same access controls as source files.
+
+## Static scope
+
+- C and C++ support direct `system`, `std::system` and `popen` calls. Simple
+  string references, adjacent literals, C++ string addition and `c_str()`
+  are recognized. Bounded ASCII `snprintf` supports only proven local array
+  sizes, constant `%s` operands and `%%` with room for the terminator.
+- Java supports `Runtime.getRuntime().exec(...)`, direct local runtime aliases
+  and `ProcessBuilder.start()` on direct or locally initialized builders.
+  Creating a builder alone produces no site.
+- This is a file-local syntax pass. It does not execute input, expand shell
+  expressions, infer paths, resolve targets, follow arbitrary aliases, or
+  perform compiler-level overload resolution. Reassignment, unknown input,
+  external configuration and unsupported expressions are kept as unknown.
+  Macro expansion, arbitrary mutations through pointers and interprocedural
+  flow are outside this model.
+- The extractor rereads supported files only when building the extension.
+  It verifies each scanned content hash and rejects changed inputs. A base
+  generation change uses the B1 full-extension rebuild. Base CALLS and their
+  resolution are unchanged. Disable both switches to stop use.
