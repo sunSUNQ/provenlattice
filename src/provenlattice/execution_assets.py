@@ -1,6 +1,6 @@
 """B1: isolated execution-extension asset lifecycle (build/query switches).
 
-The execution extension is a derived layer that will later hold command
+The execution extension is a derived layer that holds command
 execution call sites, constant definitions, script targets and candidate
 sets (B2-B4). This module owns only the lifecycle contract:
 
@@ -29,7 +29,7 @@ from .storage import SQLiteStorage
 EXECUTION_EXTENSION = "execution"
 EXECUTION_FEATURE = "execution"
 EXECUTION_SCHEMA_VERSION = 1
-EXECUTION_INPUT_VERSION = 1
+EXECUTION_INPUT_VERSION = 2
 MANIFEST_KEY = "execution_extension"
 SYNTHETIC_FILE_ID = "__execution__"
 
@@ -133,9 +133,10 @@ def asset_digest(facts: list[dict], relations: list[dict]) -> str:
 
 def collect_execution_assets(provider, root: Path, sources, parsed_files,
                              generation: int) -> tuple[list, list]:
-    """Call an optional provider; the B1 default produces an empty asset set."""
+    """Use the opt-in command extractor unless a custom provider was supplied."""
     if provider is None:
-        return [], []
+        from .execution_arguments import extract_execution_arguments
+        return extract_execution_arguments(sources), []
     result = provider(root, sources, parsed_files, generation)
     if isinstance(result, dict):
         return result.get("facts") or [], result.get("relations") or []

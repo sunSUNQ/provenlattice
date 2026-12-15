@@ -1,0 +1,402 @@
+"""Opt-in command-site projection. Parse source text only, never run a command."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, replace
+
+from tree_sitter import Language, Parser
+
+from .scanner import content_hash
+
+
+def _text(node):
+    return node.text.decode("utf-8", "replace") if node is not None else ""
+
+
+def _field(node, key):
+    return node.child_by_field_name(key) if node is not None else None
+
+
+def _items(node):
+    return [n for n in node.named_children if "comment" not in n.type] if node else []
+
+
+def _walk(node):
+    pending = [node]
+    while pending:
+        item = pending.pop()
+        yield item
+        pending.extend(reversed(item.named_children))
+
+
+def _name(node):
+    while node is not None:
+        if node.type == "identifier":
+            return _text(node)
+        if node.type == "reference_declarator":
+            node = node.named_children[-1]
+        else:
+            node = _field(node, "declarator") or _field(node, "name")
+    return ""
+
+
+@dataclass(frozen=True)
+class _Value:
+    text: str | None = None
+    reason: str | None = None
+    origins: tuple = ()
+    items: tuple | None = None
+    role: str = "string"
+    capacity: int | None = None
+
+    def with_origin(self, origin):
+        if self.items is not None:
+            return replace(self, items=tuple(i.with_origin(origin) for i in self.items))
+        return replace(self, origins=(origin, *self.origins[:15]))
+
+    def invalidated(self, reason):
+        return _Value(reason=reason, role=self.role, origins=self.origins)
+
+
+def _unknown(reason="unsupported_expression"):
+    return _Value(reason=reason)
+
+
+def _combine(parts):
+    if not parts:
+        return _unknown()
+    origins = tuple(o for p in parts for o in p.origins)[:16]
+    for part in parts:
+        if part.text is None:
+            return _Value(reason=part.reason or "unsupported_expression", origins=origins)
+    if sum(len(p.text) for p in parts) > 16384:
+        return _unknown("size_limit")
+    return _Value("".join(p.text for p in parts), origins=origins)
+
+
+_FUNCTIONS = {"function_definition", "method_declaration", "constructor_declaration"}
+_BLOCKS = {"compound_statement", "block", "declaration_list"}
+_DECLS = {"declaration", "field_declaration", "local_variable_declaration"}
+_BRANCHES = {"if_statement", "switch_statement", "switch_expression", "for_statement",
+             "enhanced_for_statement", "while_statement", "do_statement", "try_statement",
+             "conditional_expression", "ternary_expression", "preproc_if", "preproc_ifdef"}
+
+
+class _File:
+    def __init__(self, source, root):
+        self.path = source.relative_path
+        self.lang = source.language
+        self.scopes = [{}]
+        self.facts = []
+        self.local = False
+        self.conditional = 0
+        self.hidden = set()
+        self.written = set()
+        for node in _walk(root):
+            if node.type in {"class_declaration", "interface_declaration", "record_declaration"}:
+                self.hidden.add(_text(_field(node, "name")))
+            elif node.type == "import_declaration":
+                target = _text(node).removeprefix("import ").rstrip(";").strip()
+                if not target.startswith("java.lang."):
+                    self.hidden.add(target.split(".")[-1])
+            elif node.type in {"function_definition", "preproc_function_def", "preproc_def"}:
+                self.hidden.add(_name(node))
+            elif node.type == "function_declarator" and node.parent.type == "declaration":
+                # A project declaration is not proof of the library API.
+                self.hidden.add(_name(node))
+            elif node.type in {"assignment_expression", "update_expression"}:
+                self.written.add(_text(_field(node, "left") or _field(node, "argument")))
+
+    def lookup(self, name):
+        return next((s[name] for s in reversed(self.scopes) if name in s), None)
+
+    def set_existing(self, name, value):
+        for scope in reversed(self.scopes):
+            if name in scope:
+                scope[name] = value
+                break
+
+    def origin(self, node, name, expr, kind):
+        return {"file": self.path, "line": node.start_point.row + 1, "name": name,
+                "kind": kind, "expression": _text(expr)[:512]}
+
+    def java_type(self, node, name):
+        spelling = _text(node)
+        return spelling == "java.lang." + name or (
+            spelling == name and name not in self.hidden and self.lookup(name) is None)
+
+    def vector(self, args, role, depth):
+        values = tuple(self.value(a, depth + 1) for a in args)
+        if len(values) == 1 and values[0].role == "array":
+            values = values[0].items or (values[0],)
+        return _Value(items=values, role=role)
+
+    def value(self, node, depth=0):
+        if node is None or depth > 32 or node.has_error:
+            return _unknown()
+        kind = node.type
+        if kind == "string_literal":
+            raw = _text(node)
+            if not raw.startswith('"') or len(raw) > 16384:
+                return _unknown("unsupported_literal")
+            try:
+                literal = json.loads(raw)
+                literal.encode("utf-8")
+            except ValueError:
+                return _unknown("unsupported_literal")
+            if "\x00" in literal:
+                return _unknown("embedded_nul")
+            return _Value(literal, origins=(self.origin(node, "", node, "literal"),))
+        if kind == "identifier":
+            return self.lookup(_text(node)) or _unknown("unknown_identifier")
+        if kind == "parenthesized_expression" and len(_items(node)) == 1:
+            return self.value(_items(node)[0], depth + 1)
+        if kind == "concatenated_string":
+            return _combine([self.value(n, depth + 1) for n in _items(node)])
+        if kind == "binary_expression" and _text(_field(node, "operator")) == "+":
+            if self.lang != "c":
+                return _combine([self.value(_field(node, k), depth + 1)
+                                 for k in ("left", "right")])
+        if kind == "array_creation_expression":
+            return self.value(_field(node, "value"), depth + 1)
+        if kind == "array_initializer":
+            return self.vector(_items(node), "array", depth)
+        args = _items(_field(node, "arguments"))
+        if kind == "object_creation_expression" and self.java_type(
+                _field(node, "type"), "ProcessBuilder"):
+            return self.vector(args, "builder", depth)
+        if kind == "method_invocation":
+            obj = _field(node, "object")
+            method = _text(_field(node, "name"))
+            if method == "getRuntime" and not args and self.java_type(obj, "Runtime"):
+                return _Value(role="runtime")
+            if method == "command" and args and self.value(obj, depth + 1).role == "builder":
+                return self.vector(args, "builder", depth)
+        if kind == "call_expression":
+            fn = _field(node, "function")
+            if _text(fn) in {"getenv", "std::getenv"}:
+                return _unknown("external_config")
+            if self.lang == "cpp":
+                if _text(fn) == "std::string" and len(args) == 1:
+                    return self.value(args[0], depth + 1)
+                if _text(_field(fn, "field")) == "c_str" and not args:
+                    return self.value(_field(fn, "argument"), depth + 1)
+        return _unknown()
+
+    def declare(self, node):
+        java = self.lang == "java"
+        decl_type = _text(_field(node, "type"))
+        for decl in node.children_by_field_name("declarator"):
+            name = _name(decl)
+            if not name or decl.type == "function_declarator":
+                continue
+            init = _field(decl, "value")
+            raw = _field(decl, "declarator") if decl.type == "init_declarator" else decl
+            if not self.local and ((not java and name in self.written) or not any(
+                    re.search(r"\b(?:final|const|constexpr)\b", _text(c))
+                    for c in _items(node) if c.type in {"modifiers", "type_qualifier"})):
+                val = _unknown("mutable_global")
+            elif (decl_type == "std::string" and init is not None
+                  and init.type == "argument_list" and len(_items(init)) == 1):
+                val = self.value(_items(init)[0])
+            elif init is None:
+                val = _unknown("uninitialized")
+            else:
+                val = self.value(init)
+            if init and init.type == "identifier" and val.role in {"builder", "array"}:
+                val = val.invalidated("mutable_alias")
+                self.set_existing(_text(init), val)
+            if not java and raw.type == "array_declarator" and decl_type == "char":
+                size = _text(_field(raw, "size"))
+                if re.fullmatch(r"[1-9][0-9]{0,7}", size):
+                    val = replace(val, capacity=int(size))
+                    if val.text is not None and len(val.text.encode()) >= val.capacity:
+                        val = _unknown("unterminated_buffer")
+            if java and decl_type == "String[]" and val.items is None:
+                val = replace(val, role="array")
+            origin = self.origin(decl, name, init, "local" if self.local else "global")
+            self.scopes[-1][name] = val.with_origin(origin)
+
+    def format_buffer(self, node, args):
+        if len(args) < 3 or args[0].type != "identifier":
+            return
+        name = _text(args[0])
+        buf = self.lookup(name)
+        if not buf:
+            return
+        self.set_existing(name, buf.invalidated("unproven_format"))
+        if self.conditional:
+            return
+        bound = re.sub(r"\s+", "", _text(args[1]))
+        if bound == "sizeof(" + name + ")":
+            limit = buf.capacity
+        elif re.fullmatch(r"[1-9][0-9]{0,7}", bound):
+            limit = int(bound)
+        else:
+            return
+        fmt = self.value(args[2])
+        if not limit or not buf.capacity or limit > buf.capacity or fmt.text is None:
+            return
+        tokens = re.split(r"(%s|%%)", fmt.text)
+        if tokens.count("%s") != len(args) - 3 or any("%" in t for t in tokens[::2]):
+            return
+        params = iter(args[3:])
+        result = _combine([self.value(next(params)) if t == "%s"
+                           else _Value("%" if t == "%%" else t) for t in tokens])
+        if result.text is None or not result.text.isascii() or len(result.text) >= limit:
+            return
+        result = replace(result, capacity=buf.capacity,
+                         origins=(*buf.origins, *fmt.origins, *result.origins))
+        self.set_existing(name, result.with_origin(self.origin(node, name, node, "snprintf")))
+
+    def emit(self, node, api, args):
+        line = node.start_point.row + 1
+        arguments = [
+            {"index": i, "value": arg.text,
+             "reason": None if arg.text is not None else (arg.reason or "unknown"),
+             "sources": list(arg.origins)}
+            for i, arg in enumerate(args)
+        ]
+        self.facts.append({
+            "id": f"execution:{self.path}:{node.start_byte}:{api}",
+            "kind": "call_site", "file": self.path, "line": line,
+            "column": node.start_point.column + 1, "language": self.lang,
+            "exec_api": api, "arguments": arguments,
+            "boundary_reason": next((a["reason"] for a in arguments if a["reason"]), None),
+        })
+
+    def call(self, node):
+        args = _items(_field(node, "arguments"))
+        if node.type == "method_invocation":
+            obj = _field(node, "object")
+            name = _text(_field(node, "name"))
+            receiver = self.value(obj)
+            if name == "exec" and receiver.role == "runtime" and args:
+                cmd = self.value(args[0])
+                self.emit(node, "Runtime.exec", cmd.items or (cmd,))
+            elif receiver.role == "builder":
+                if name == "start" and not args:
+                    self.emit(node, "ProcessBuilder.start", receiver.items or (
+                        _unknown(receiver.reason or "missing_command"),))
+                elif name == "command" and args:
+                    command = (receiver.invalidated("conditional_command")
+                               if self.conditional else self.value(node))
+                    self.set_existing(_text(obj), command)
+            return
+        function = _field(node, "function")
+        if function is None:
+            return
+        if function.type == "field_expression":
+            target = _text(_field(function, "argument"))
+            current = self.lookup(target)
+            if current and _text(_field(function, "field")) not in {
+                    "c_str", "size", "length", "empty"}:
+                self.set_existing(target, current.invalidated("possible_write"))
+            return
+        fn = _text(function)
+        if not args or fn.removeprefix("::") in self.hidden or self.lookup(fn) is not None:
+            return
+        if fn in {"snprintf", "std::snprintf"}:
+            self.format_buffer(node, args)
+        elif fn in {"system", "::system", "std::system", "popen", "::popen"}:
+            api = fn.removeprefix("::")
+            if len(args) == (2 if api == "popen" else 1):
+                self.emit(node, api, [self.value(args[0])])
+        elif fn not in {"printf", "puts", "std::string"}:
+            for arg in args:
+                if arg.type == "identifier":
+                    value = self.lookup(_text(arg))
+                    if value and value.capacity:
+                        self.set_existing(_text(arg), value.invalidated("possible_write"))
+
+    def visit(self, node):
+        kind = node.type
+        if kind in {"comment", "line_comment", "block_comment", "string_literal",
+                    "sizeof_expression", "decltype", "alignof_expression", "static_assert_declaration",
+                    "preproc_def", "preproc_function_def", "ERROR"}:
+            return
+        if kind == "class_body":
+            # Java fields are visible in methods declared earlier in the class.
+            self.scopes.append({})
+            for field in node.named_children:
+                if field.type == "field_declaration":
+                    self.declare(field)
+            for member in node.named_children:
+                if member.type != "field_declaration":
+                    self.visit(member)
+            self.scopes.pop()
+            return
+        if kind in _FUNCTIONS:
+            previous, outer = self.local, self.scopes
+            self.scopes = [s.copy() for s in outer]
+            self.local = True
+            self.scopes.append({})
+            signature = _field(node, "parameters") or _field(node, "declarator")
+            if signature:
+                for parameter in _walk(signature):
+                    if parameter.type in {"parameter_declaration", "formal_parameter",
+                                           "spread_parameter", "optional_parameter_declaration"}:
+                        name = _name(parameter)
+                        if name:
+                            self.scopes[-1][name] = _unknown("runtime_parameter").with_origin(
+                                self.origin(parameter, name, parameter, "parameter"))
+            body = _field(node, "body")
+            if body:
+                self.visit(body)
+            self.scopes = outer
+            self.local = previous
+            return
+        if kind in _DECLS:
+            self.declare(node)
+        if kind in {"assignment_expression", "update_expression"}:
+            lhs = _field(node, "left") or _field(node, "argument")
+            if lhs is None and _items(node):
+                lhs = _items(node)[0]
+            if lhs and lhs.type in {"array_access", "subscript_expression"}:
+                lhs = _field(lhs, "array") or _field(lhs, "argument")
+            name = _text(lhs)
+            old = self.lookup(name)
+            if old:
+                self.set_existing(name, old.invalidated("reassigned"))
+        if kind in {"method_invocation", "call_expression"} and self.local and not node.has_error:
+            self.call(node)
+        if kind in _BLOCKS or kind in _BRANCHES:
+            self.scopes.append({})
+        if kind in _BRANCHES:
+            self.conditional += 1
+        for child in node.named_children:
+            self.visit(child)
+        if kind in _BRANCHES:
+            self.conditional -= 1
+        if kind in _BLOCKS or kind in _BRANCHES:
+            self.scopes.pop()
+
+
+def extract_execution_arguments(sources):
+    """Rebuild only the derived execution facts from the scanned snapshot."""
+    import tree_sitter_c
+    import tree_sitter_cpp
+    import tree_sitter_java
+
+    grammars = {"c": tree_sitter_c, "cpp": tree_sitter_cpp, "java": tree_sitter_java}
+    parsers = {}
+    facts = []
+    for source in sources:
+        lang = source.language
+        if lang not in grammars:
+            continue
+        data = source.path.read_bytes()
+        if content_hash(data) != source.source_hash:
+            raise ValueError(f"execution source changed during build: {source.relative_path}")
+        # A cheap necessary condition avoids a second AST for unrelated files.
+        names = (b"exec", b"start") if lang == "java" else (b"system", b"popen")
+        if not any(name in data for name in names):
+            continue
+        if lang not in parsers:
+            parsers[lang] = Parser(Language(grammars[lang].language()))
+        root = parsers[lang].parse(data).root_node
+        extractor = _File(source, root)
+        extractor.visit(root)
+        facts.extend(extractor.facts)
+    return facts
