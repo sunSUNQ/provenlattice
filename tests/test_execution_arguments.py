@@ -1,4 +1,8 @@
 """B2 static command facts. Inputs are parsed as data only."""
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -195,3 +199,41 @@ class A { void f(Other x) {
         path.write_text('void f(){system("b");}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "source changed"):
             extract_execution_arguments(sources)
+
+    def test_isolated_process_large_cpp_extraction_does_not_crash(self):
+        repo = self.root.parent / "d3_like_repo"
+        repo.mkdir()
+        lines = ["#include <stdlib.h>", "// system"]
+        for index in range(120):
+            params = ", ".join(f"int p{index}_{item}" for item in range(3))
+            lines.extend([
+                f"void fn_{index}({params}) {{",
+                f"  int value_{index} = p{index}_0 + 1;",
+                "}",
+            ])
+        call_line = len(lines) + 1
+        call_text = '  void run(void) { system("true"); }'
+        lines.append(call_text)
+        (repo / "big.cc").write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+        script = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "from provenlattice.scanner import scan_repository\n"
+            "from provenlattice.execution_arguments import extract_execution_arguments\n"
+            "facts = extract_execution_arguments(scan_repository(Path(sys.argv[1])))\n"
+            "print(json.dumps(facts))\n"
+        )
+        env = dict(os.environ)
+        source_root = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = source_root + os.pathsep + env.get("PYTHONPATH", "")
+        completed = subprocess.run(
+            [sys.executable, "-X", "faulthandler", "-c", script, str(repo)],
+            capture_output=True, text=True, timeout=120, env=env,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+        facts = json.loads(completed.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0]["exec_api"], "system")
+        self.assertEqual(facts[0]["line"], call_line)
+        self.assertEqual(facts[0]["column"], call_text.index("system") + 1)
+        self.assertEqual(facts[0]["arguments"][0]["value"], "true")

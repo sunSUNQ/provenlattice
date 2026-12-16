@@ -1,6 +1,7 @@
 """Opt-in command-site projection. Parse source text only, never run a command."""
 from __future__ import annotations
 
+import bisect
 import json
 import re
 from dataclasses import dataclass, replace
@@ -84,7 +85,7 @@ _BRANCHES = {"if_statement", "switch_statement", "switch_expression", "for_state
 
 
 class _File:
-    def __init__(self, source, root):
+    def __init__(self, source, root, data=None):
         self.path = source.relative_path
         self.lang = source.language
         self.scopes = [{}]
@@ -93,6 +94,14 @@ class _File:
         self.conditional = 0
         self.hidden = set()
         self.written = set()
+        if data is None:
+            data = source.path.read_bytes()
+        starts = [0]
+        offset = data.find(b"\n")
+        while offset != -1:
+            starts.append(offset + 1)
+            offset = data.find(b"\n", offset + 1)
+        self._line_starts = starts
         for node in _walk(root):
             if node.type in {"class_declaration", "interface_declaration", "record_declaration"}:
                 self.hidden.add(_text(_field(node, "name")))
@@ -108,6 +117,10 @@ class _File:
             elif node.type in {"assignment_expression", "update_expression"}:
                 self.written.add(_text(_field(node, "left") or _field(node, "argument")))
 
+    def _line_col(self, byte_offset):
+        row = bisect.bisect_right(self._line_starts, byte_offset) - 1
+        return row + 1, byte_offset - self._line_starts[row] + 1
+
     def lookup(self, name):
         return next((s[name] for s in reversed(self.scopes) if name in s), None)
 
@@ -118,7 +131,8 @@ class _File:
                 break
 
     def origin(self, node, name, expr, kind):
-        return {"file": self.path, "line": node.start_point.row + 1, "name": name,
+        line, _ = self._line_col(node.start_byte)
+        return {"file": self.path, "line": line, "name": name,
                 "kind": kind, "expression": _text(expr)[:512]}
 
     def java_type(self, node, name):
@@ -251,7 +265,7 @@ class _File:
         self.set_existing(name, result.with_origin(self.origin(node, name, node, "snprintf")))
 
     def emit(self, node, api, args):
-        line = node.start_point.row + 1
+        line, column = self._line_col(node.start_byte)
         arguments = [
             {"index": i, "value": arg.text,
              "reason": None if arg.text is not None else (arg.reason or "unknown"),
@@ -261,7 +275,7 @@ class _File:
         self.facts.append({
             "id": f"execution:{self.path}:{node.start_byte}:{api}",
             "kind": "call_site", "file": self.path, "line": line,
-            "column": node.start_point.column + 1, "language": self.lang,
+            "column": column, "language": self.lang,
             "exec_api": api, "arguments": arguments,
             "boundary_reason": next((a["reason"] for a in arguments if a["reason"]), None),
         })
@@ -396,7 +410,7 @@ def extract_execution_arguments(sources):
         if lang not in parsers:
             parsers[lang] = Parser(Language(grammars[lang].language()))
         root = parsers[lang].parse(data).root_node
-        extractor = _File(source, root)
+        extractor = _File(source, root, data)
         extractor.visit(root)
         facts.extend(extractor.facts)
     return facts
