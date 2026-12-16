@@ -12,6 +12,7 @@ from .incremental import incremental_update
 from .knowledge import index_knowledge
 from .analysis_query import query_analysis
 from .defect_query import query_defect_candidates
+from .execution_query import query_execution
 from .orchestrator import AnalysisRequestError, analyze_scope
 from .query import GraphQuery
 from .shard import BuildAwareShardStrategy, DirectoryShardStrategy, StructuralShardStrategy
@@ -59,6 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
         child = subparsers.add_parser(name)
         child.add_argument("--database")
         child.add_argument("--json", action="store_true")
+        child.add_argument(
+            "--include-execution", action="store_true", dest="include_execution",
+            help="explicitly read same-generation execution-extension assets (default off)")
         return child
 
     index = command("index")
@@ -215,10 +219,36 @@ def build_parser() -> argparse.ArgumentParser:
     task_context = command("task-context")
     task_context.add_argument("symbol")
     task_context.add_argument("--expected-base-commit")
+    execution = command("execution")
+    execution.add_argument("repo", nargs="?", default=".")
+    execution.add_argument("--file", default=None)
+    execution.add_argument("--prefix", default=None)
+    execution.add_argument("--line", type=_non_negative_int, default=None)
+    execution.add_argument(
+        "--status", choices=("resolved", "candidate", "unresolved"), default=None)
+    execution.add_argument("--site", default=None)
+    execution.add_argument("--limit", type=_non_negative_int, default=None)
+    execution.add_argument("--offset", type=_non_negative_int, default=0)
     return parser
 
 
+_NO_EXECUTION_ATTACH = {
+    "index", "update", "knowledge", "analyze", "analysis", "defect",
+    "concurrency-profile", "java-semantic", "execution",
+}
+
+
 def run(args: argparse.Namespace) -> dict:
+    result = _run(args)
+    if (getattr(args, "include_execution", False)
+            and args.command not in _NO_EXECUTION_ATTACH
+            and isinstance(result, dict) and "execution" not in result):
+        result = dict(result)
+        result["execution"] = query_execution(_database(args), enabled=True)
+    return result
+
+
+def _run(args: argparse.Namespace) -> dict:
     database = _database(args)
     strategy_name = getattr(args, "shard_strategy", "directory")
     strategy = {
@@ -293,6 +323,12 @@ def run(args: argparse.Namespace) -> dict:
             if database.exists():
                 payload["merge_audit"] = jsem.merge_with_l1(result, database)
         return payload
+    if args.command == "execution":
+        return query_execution(
+            database, enabled=getattr(args, "include_execution", False),
+            file=args.file, path_prefix=args.prefix, line=args.line,
+            status=args.status, site=args.site, limit=args.limit,
+            offset=args.offset)
     if args.command == "task-context":
         if not database.exists():
             return {"version": "task-context-v0", "status": "not_built", "anchor": args.symbol}

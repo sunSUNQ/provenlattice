@@ -74,4 +74,5 @@ scan. The default scan is unchanged.
   with the switch on, even if code is unchanged.
 
 See also `docs/execution-arguments.md` for the underlying call-site and
-argument model.
+argument model, and `docs/execution-query.md` for the B4 read surfaces
+(CLI, GraphQuery, Fact Slice, IR, Agent/Skill) over these facts.

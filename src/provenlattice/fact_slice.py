@@ -8,6 +8,7 @@ this module never produces a verdict.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import time
@@ -19,6 +20,7 @@ from . import __version__
 from .analysis_query import query_analysis
 from .defect_query import query_defect_candidates
 from .evidence_projection import adapter, ir, ir_v2, ir_v2_source
+from .execution_query import query_execution
 from .query import GraphQuery
 from .storage import SQLiteStorage
 from .trace_chain import assemble_trace_chain
@@ -56,6 +58,7 @@ class FactSliceRequest:
     kinds: tuple[str, ...] = ("graph",)
     budget: FactSliceBudget | None = None
     run_context: dict | None = None
+    include_execution: bool = False
 
 
 class FactSliceError(Exception):
@@ -87,11 +90,16 @@ def _clean_path(value: Any) -> str:
 def _validate_request(request: FactSliceRequest) -> FactSliceBudget:
     if not isinstance(request, FactSliceRequest):
         raise FactSliceError("invalid_request", "request must be FactSliceRequest")
+    if not isinstance(request.include_execution, bool):
+        raise FactSliceError("invalid_request", "include_execution must be a bool")
     if request.task_type not in TASK_TYPES:
         raise FactSliceError("invalid_request", f"unknown task_type: {request.task_type!r}")
     selector = request.selector if isinstance(request.selector, Mapping) else None
     if not selector:
         raise FactSliceError("invalid_selector", "selector is required")
+    if "include_execution" in selector and not isinstance(
+            selector.get("include_execution"), bool):
+        raise FactSliceError("invalid_selector", "selector.include_execution must be a bool")
     kind = selector.get("kind")
     if kind not in SELECTOR_KINDS:
         raise FactSliceError("invalid_selector", f"unknown selector kind: {kind!r}")
@@ -279,6 +287,108 @@ def _add_fact(result: dict, fact: dict, *, candidates: Iterable[str] = ()) -> No
 def _add_relation(result: dict, relation: dict) -> None:
     if relation["src"] and relation["dst"]:
         result["relations"].append(relation)
+
+
+def _execution_filter(database: Path, selector: Mapping[str, Any]) -> dict:
+    override = selector.get("execution")
+    override = override if isinstance(override, Mapping) else {}
+
+    def pick(key: str, selector_key: str):
+        if key in override and override.get(key) is not None:
+            return override[key]
+        return selector.get(selector_key)
+
+    kind = selector.get("kind")
+    file = pick("file", "execution_file")
+    path_prefix = pick("path_prefix", "execution_prefix")
+    line = pick("line", "execution_line")
+    status = pick("status", "execution_status")
+    site = pick("site", "execution_site")
+    if kind == "file" and file is None:
+        file = selector.get("path")
+    elif kind == "scope" and file is None and path_prefix is None:
+        path = _clean_path(selector["path"]).rstrip("/")
+        if path and path != ".":
+            path_prefix = path
+    elif kind == "symbol" and file is None and path_prefix is None:
+        try:
+            with GraphQuery(database) as query:
+                data = query.get_definition(str(selector["symbol"])).get("data")
+                if isinstance(data, Mapping):
+                    file = query._source_path(data)
+        except Exception:  # noqa: BLE001 - filter resolution is best-effort
+            file = None
+    return {"file": file, "path_prefix": path_prefix, "line": line,
+            "status": status, "site": site}
+
+
+def _execution_fact(entry: Mapping[str, Any], envelope: Mapping[str, Any],
+                    generation: int) -> dict:
+    line = int(entry.get("line") or 0)
+    status = str(entry.get("status") or "unresolved")
+    limitations = []
+    if status != "resolved":
+        limitations.append(f"target_{status}")
+    asset = envelope.get("asset") if isinstance(envelope.get("asset"), Mapping) else {}
+    entry_evidence = entry.get("evidence") if isinstance(entry.get("evidence"), Mapping) else {}
+    resolution_evidence = (
+        entry_evidence.get("target_resolution")
+        if isinstance(entry_evidence.get("target_resolution"), Mapping) else {})
+    provenance = _source_provenance(
+        "execution", "query_execution", generation,
+        asset_digest=asset.get("asset_digest"),
+        input_version=asset.get("input_version"),
+        base_generation=asset.get("base_generation"),
+        fact_id=entry.get("fact_id"),
+        resolution_fact_id=resolution_evidence.get("fact_id"),
+        exec_api=entry.get("exec_api"), status=status, reason=entry.get("reason"),
+        interpreter=entry.get("interpreter"), command=entry.get("command"),
+        script=resolution_evidence.get("script"),
+        path_basis=resolution_evidence.get("path_basis"),
+        cwd_verified=resolution_evidence.get("cwd_verified"),
+        target=entry.get("target"), targets=entry.get("targets") or [],
+        arguments=entry.get("arguments") or [],
+        definition_sources=entry.get("definition_sources") or [],
+    )
+    return _fact(
+        entry.get("fact_id"), "execution_call_site", source="execution",
+        file=str(entry.get("file") or ""), line=line, line_span=(line, line),
+        confidence=1.0 if status == "resolved" else None,
+        resolution_status=status, provenance=provenance, limitations=limitations,
+    )
+
+
+def _collect_execution(database: Path, selector: Mapping[str, Any],
+                       generation: int) -> dict:
+    result = _new_result()
+    filters = _execution_filter(database, selector)
+    envelope = query_execution(database, enabled=True, **filters)
+    result["queried"].append("execution_query")
+    result["connections"] += 1
+    result["queries"] += 1
+    result["execution"] = envelope
+    status = envelope.get("status")
+    if status == "ready":
+        result["present"].append("execution")
+        if (envelope.get("counts") or {}).get("matched") == 0:
+            result["absent"].append("execution_no_matches")
+            result["limitations"].append("execution_no_matches")
+        for entry in envelope.get("entries") or ():
+            result["facts"].append(_execution_fact(entry, envelope, generation))
+    elif status == "built_empty":
+        result["present"].append("execution")
+        result["limitations"].append("execution_built_empty")
+    elif status == "stale":
+        result["stale"].append("execution_stale")
+        result["limitations"].append("execution_stale")
+    elif status in ("not_built", "disabled"):
+        result["not_queried"].append(f"execution_{status}")
+        result["limitations"].append(f"execution_{status}")
+    else:
+        token = f"execution_{status}"
+        result["unsupported"].append(token)
+        result["limitations"].append(token)
+    return result
 
 
 def _collect_graph(repo: Path, database: Path, selector: Mapping[str, Any],
@@ -638,6 +748,8 @@ def _fact_priority(fact: Mapping[str, Any]) -> tuple:
         rank = 0
     elif fact.get("candidate_ids"):
         rank = 1
+    elif fact.get("source") == "execution":
+        rank = 1
     elif fact.get("source") == "graph":
         rank = 2
     else:
@@ -760,11 +872,15 @@ def _candidate_coverage(candidate_ids: list[str], facts: Iterable[dict],
     return coverage
 
 
-def _build_slice_id(selector, kinds, budget, generation) -> str:
-    seed = json.dumps({
+def _build_slice_id(selector, kinds, budget, generation,
+                    include_execution: bool = False) -> str:
+    seed_value = {
         "selector": selector, "kinds": list(kinds),
         "budget": asdict(budget), "generation": generation,
-    }, sort_keys=True, ensure_ascii=False)
+    }
+    if include_execution:
+        seed_value["include_execution"] = True
+    seed = json.dumps(seed_value, sort_keys=True, ensure_ascii=False)
     return "fs:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
@@ -811,6 +927,8 @@ def build_fact_slice(repo, database=None, *, request: FactSliceRequest) -> dict:
     root, db, repo_id, generation = _repo_context(repo, database)
     selector = dict(request.selector)
     kind = selector["kind"]
+    include_execution = (
+        request.include_execution or selector.get("include_execution") is True)
     parts: list[dict] = []
     if "graph" in request.kinds:
         parts.append(_collect_graph(root, db, selector, budget, generation))
@@ -841,12 +959,15 @@ def build_fact_slice(repo, database=None, *, request: FactSliceRequest) -> dict:
         parts.append(_collect_defect(root, db, selector, budget, generation))
     if "evidence" in request.kinds:
         parts.append(_collect_evidence(root, db, selector, generation))
+    if include_execution:
+        parts.append(_collect_execution(db, selector, generation))
 
     facts = []
     relations = []
     locations = []
     internal: dict[str, Any] = {}
     candidate_ids: list[str] = []
+    execution_section = None
     for part in parts:
         facts.extend(part.get("facts") or ())
         relations.extend(part.get("relations") or ())
@@ -855,6 +976,8 @@ def build_fact_slice(repo, database=None, *, request: FactSliceRequest) -> dict:
             if location:
                 locations.append(location)
         internal.update(part.get("internal") or {})
+        if "execution" in part:
+            execution_section = part.get("execution")
         for candidate_id in part.get("candidate_ids") or ():
             if candidate_id not in candidate_ids:
                 candidate_ids.append(candidate_id)
@@ -882,7 +1005,9 @@ def build_fact_slice(repo, database=None, *, request: FactSliceRequest) -> dict:
     elapsed_ms = (time.perf_counter() - started) * 1000
     serialization_started = time.perf_counter()
     slice_value = {
-        "slice_id": _build_slice_id(selector, request.kinds, budget, generation),
+        "slice_id": _build_slice_id(
+            selector, request.kinds, budget, generation,
+            include_execution=include_execution),
         "run": {
             "code_revision": str((request.run_context or {}).get("code_revision") or NOT_RECORDED),
             "engine_version": str((request.run_context or {}).get("engine_version") or __version__),
@@ -913,6 +1038,8 @@ def build_fact_slice(repo, database=None, *, request: FactSliceRequest) -> dict:
         "candidate_coverage": candidate_coverage,
         "_internal": internal,
     }
+    if include_execution:
+        slice_value["execution"] = execution_section
     serialization_ms = (time.perf_counter() - serialization_started) * 1000
     slice_value["budget_usage"]["serialization_ms"] = round(serialization_ms, 3)
     return slice_value
@@ -930,10 +1057,24 @@ def slice_to_ir_v1(slice_value: Mapping[str, Any], *, run_context: Mapping[str, 
     """Map a single-candidate evidence slice to the frozen Evidence IR V1."""
     internal = slice_value.get("_internal") or {}
     bundle = internal.get("factbundle")
+    execution = slice_value.get("execution")
+    execution = execution if isinstance(execution, Mapping) else None
+    if execution is not None and not isinstance(bundle, Mapping):
+        from .evidence_projection.execution_ir import execution_to_ir_v1
+
+        evidence = execution_to_ir_v1(
+            execution, run_context=_run_context(slice_value, run_context))
+        problems = ir.validate_evidence_ir_v1(evidence)
+        if problems:
+            raise FactSliceError("ir_validation_failed", "; ".join(problems))
+        return evidence
     if not isinstance(bundle, Mapping):
         raise FactSliceError("ir_not_supported",
                              "IR V1 mapping requires a single-candidate FactBundle v2.1")
     evidence = ir.factbundle_v2_1_to_ir(bundle, run_context=_run_context(slice_value, run_context))
+    if execution is not None:
+        evidence = dict(evidence)
+        evidence["execution"] = copy.deepcopy(dict(execution))
     problems = ir.validate_evidence_ir_v1(evidence)
     if problems:
         raise FactSliceError("ir_validation_failed", "; ".join(problems))
@@ -944,10 +1085,24 @@ def slice_to_ir_v2(slice_value: Mapping[str, Any], *, run_context: Mapping[str, 
     """Map a file-level concurrency slice to the existing IR V2."""
     internal = slice_value.get("_internal") or {}
     record = internal.get("ir_v2_input")
+    execution = slice_value.get("execution")
+    execution = execution if isinstance(execution, Mapping) else None
+    if execution is not None and not isinstance(record, Mapping):
+        from .evidence_projection.execution_ir import execution_to_ir_v2
+
+        evidence = execution_to_ir_v2(
+            execution, run_context=_run_context(slice_value, run_context))
+        problems = ir_v2.validate_evidence_ir_v2(evidence)
+        if problems:
+            raise FactSliceError("ir_validation_failed", "; ".join(problems))
+        return evidence
     if not isinstance(record, Mapping):
         raise FactSliceError("ir_not_supported",
                              "IR V2 mapping requires an assemble_ir_v2_input record")
     evidence = ir_v2.assemble_ir_v2(record, run_context=_run_context(slice_value, run_context))
+    if execution is not None:
+        evidence = dict(evidence)
+        evidence["execution"] = copy.deepcopy(dict(execution))
     problems = ir_v2.validate_evidence_ir_v2(evidence)
     if problems:
         raise FactSliceError("ir_validation_failed", "; ".join(problems))

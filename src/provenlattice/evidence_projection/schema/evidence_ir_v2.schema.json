@@ -57,6 +57,10 @@
     "source_envelope": {
       "type": "object",
       "description": "Deep copy of the IR V2 input record (lossless fallback, C1)."
+    },
+    "execution": {
+      "type": "object",
+      "description": "Optional additive B4 execution-query envelope; absent for default/A3 queries."
     }
   },
   "definitions": {
