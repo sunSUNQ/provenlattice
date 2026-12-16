@@ -15,6 +15,7 @@ from .execution_assets import (
     execution_assets_status,
     publish_execution_assets,
 )
+from .execution_targets import script_inventory_digest
 from .identity import path_id, repository_id, symbol_id
 from .impact import compute_impact_frontier
 from .models import Delta, Edge, Metrics, Node, ParsedFile, RawReference, Shard
@@ -307,16 +308,27 @@ def _execution_reuse_or_build(
     """Build switch on, no base change: reuse fresh assets or build once."""
     status = execution_assets_status(
         database, enabled=True, expected_input_version=input_version)
+    rebuild_reason = "assets_missing_or_stale"
     if status["status"] in (STATUS_READY, STATUS_BUILT_EMPTY):
-        return {
-            "status": status["status"],
-            "reused": True,
-            "reason": "reused_fresh_assets",
-            "fact_count": status["counts"]["facts"],
-            "relation_count": status["counts"]["relations"],
-            "manifest": status.get("manifest"),
-            "cost_ms": 0.0,
-        }
+        manifest = status.get("manifest")
+        manifest = manifest if isinstance(manifest, dict) else {}
+        try:
+            current_inventory_digest = script_inventory_digest(root)
+        except Exception:  # noqa: BLE001 - rebuild path reports scan errors
+            current_inventory_digest = None
+        stored_inventory_digest = manifest.get("script_inventory_digest")
+        if (isinstance(stored_inventory_digest, str)
+                and stored_inventory_digest == current_inventory_digest):
+            return {
+                "status": status["status"],
+                "reused": True,
+                "reason": "reused_fresh_assets",
+                "fact_count": status["counts"]["facts"],
+                "relation_count": status["counts"]["relations"],
+                "manifest": status.get("manifest"),
+                "cost_ms": 0.0,
+            }
+        rebuild_reason = "script_inventory_changed"
     parsed_files = {}
     if provider is not None:
         cache = storage.parser_cache(repo_id)
@@ -329,7 +341,7 @@ def _execution_reuse_or_build(
             input_version=input_version, update_mode="full_rebuild",
         )
         result["reused"] = False
-        result["reason"] = "assets_missing_or_stale"
+        result["reason"] = rebuild_reason
         return result
     except Exception as error:
         return {
@@ -720,6 +732,7 @@ def incremental_update(
                         update_mode="full_rebuild",
                         provider_cost_ms=execution_provider_cost,
                         started_at=execution_collect_started,
+                        script_inventory_digest=script_inventory_digest(root),
                     )
                     execution_result["reused"] = False
                     execution_result["reason"] = "base_generation_changed"

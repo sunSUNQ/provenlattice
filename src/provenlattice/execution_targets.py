@@ -26,6 +26,8 @@ payload only.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 
 from .scanner import IGNORED_DIRS
@@ -86,6 +88,21 @@ def scan_script_inventory(root: Path) -> dict[str, str]:
             continue
         inventory[path.relative_to(root).as_posix()] = language
     return inventory
+
+
+def script_inventory_digest(root: Path) -> str:
+    """Stable digest of the opt-in script inventory (paths + languages).
+
+    Shell files are not part of the base graph scan, so a base-only
+    ``incremental_update`` cannot see ``.sh``/``.bash`` additions, removals or
+    renames.  Recording this digest in the extension manifest lets the
+    no-change reuse path invalidate the extension when the target inventory
+    changes, while unchanged inventory keeps the zero-cost reuse.
+    """
+    inventory = scan_script_inventory(root)
+    canonical = json.dumps(
+        sorted(inventory.items()), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _posix_basename(path: str) -> str:

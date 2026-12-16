@@ -8,17 +8,23 @@ ambiguous-cwd cases stay candidate/unresolved with a reason.
 """
 from __future__ import annotations
 
+import json
+import sqlite3
 import tempfile
 import unittest
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
-from provenlattice.execution_assets import query_execution_assets
+from provenlattice.execution_assets import MANIFEST_KEY, query_execution_assets
 from provenlattice.execution_targets import (
     resolve_site,
     scan_script_inventory,
+    script_inventory_digest,
 )
 from provenlattice.graph import full_index
+from provenlattice.incremental import incremental_update
 
 C_SOURCE = '''#include <stdio.h>
 #include <stdlib.h>
@@ -331,6 +337,215 @@ class InventoryAndResolveTests(unittest.TestCase):
         )
         self.assertEqual(dynamic["status"], "unresolved")
         self.assertEqual(dynamic["reason"], "dynamic")
+
+
+class IncrementalInventoryInvalidationTests(unittest.TestCase):
+    """Issue #202: shell-only target inventory changes invalidate reuse."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+
+    def make_repo(self, name, command, files):
+        root = self.tmp / name
+        write(root / "src/exec.c",
+              '#include <stdlib.h>\nvoid run(void){ system("%s"); }\n' % command)
+        for rel, text in files.items():
+            write(root / rel, text)
+        db = self.tmp / f"{name}.db"
+        full_index(root, db, build_execution=True)
+        return root, db
+
+    def targets(self, database):
+        result = query_execution_assets(database, enabled=True)
+        self.assertEqual(result["status"], "ready")
+        return result, [
+            fact for fact in result["facts"]
+            if fact["kind"] == "target_resolution"]
+
+    def target_summary(self, database):
+        _, facts = self.targets(database)
+        return [
+            (fact["payload"]["status"], fact["payload"]["reason"],
+             (fact["payload"]["target"] or {}).get("path"),
+             sorted(item["path"] for item in fact["payload"]["targets"]))
+            for fact in facts]
+
+    def assert_matches_fresh_full(self, root, database):
+        fresh_db = self.tmp / f"fresh-{database.stem}.db"
+        full_index(root, fresh_db, build_execution=True)
+        inc_result, inc_facts = self.targets(database)
+        full_result, full_facts = self.targets(fresh_db)
+        self.assertEqual(inc_facts, full_facts)
+        self.assertEqual(inc_result["relations"], full_result["relations"])
+        self.assertEqual(inc_result["manifest"]["asset_digest"],
+                         full_result["manifest"]["asset_digest"])
+
+    def base_counts(self, database):
+        with closing(sqlite3.connect(database)) as conn:
+            return {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("nodes", "edges", "raw_references", "files")}
+
+    def test_sh_add_remove_reuse_matches_full_and_base_unchanged(self):
+        root, db = self.make_repo(
+            "sh_lifecycle", "sh lib/run.sh", {"lib/run.sh": "echo hi\n"})
+        self.assertEqual(self.target_summary(db),
+                         [("resolved", None, "lib/run.sh", ["lib/run.sh"])])
+        counts = self.base_counts(db)
+
+        (root / "lib/run.sh").unlink()
+        removed = incremental_update(root, db, build_execution=True)
+        self.assertFalse(removed["changed"])
+        self.assertFalse(removed["execution"]["reused"])
+        self.assertEqual(removed["execution"]["reason"], "script_inventory_changed")
+        self.assertEqual(removed["execution"]["status"], "ready")
+        self.assertEqual(self.target_summary(db),
+                         [("unresolved", "not_in_repo", None, [])])
+        self.assertEqual(self.base_counts(db), counts)
+        self.assert_matches_fresh_full(root, db)
+
+        reused = incremental_update(root, db, build_execution=True)
+        self.assertFalse(reused["changed"])
+        self.assertTrue(reused["execution"]["reused"])
+        self.assertEqual(reused["execution"]["cost_ms"], 0.0)
+        self.assertEqual(self.target_summary(db),
+                         [("unresolved", "not_in_repo", None, [])])
+
+        write(root / "lib/run.sh", "echo hi\n")
+        added = incremental_update(root, db, build_execution=True)
+        self.assertFalse(added["changed"])
+        self.assertFalse(added["execution"]["reused"])
+        self.assertEqual(added["execution"]["reason"], "script_inventory_changed")
+        self.assertEqual(self.target_summary(db),
+                         [("resolved", None, "lib/run.sh", ["lib/run.sh"])])
+        self.assertEqual(self.base_counts(db), counts)
+        self.assert_matches_fresh_full(root, db)
+
+    def test_bash_rename_and_candidate_set_changes_match_full(self):
+        root, db = self.make_repo(
+            "bash_rename", "bash scripts/run.bash",
+            {"scripts/run.bash": "echo hi\n"})
+        (root / "scripts/run.bash").rename(root / "scripts/run.archived")
+        renamed = incremental_update(root, db, build_execution=True)
+        self.assertFalse(renamed["changed"])
+        self.assertFalse(renamed["execution"]["reused"])
+        self.assertEqual(renamed["execution"]["reason"], "script_inventory_changed")
+        self.assertEqual(self.target_summary(db),
+                         [("unresolved", "not_in_repo", None, [])])
+        self.assert_matches_fresh_full(root, db)
+
+        root, db = self.make_repo(
+            "candidate_changes", "sh tool.sh",
+            {"lib/tool.sh": "#\n", "plugins/tool.sh": "#\n"})
+        self.assertEqual(self.target_summary(db), [(
+            "candidate", "ambiguous_cwd", None,
+            ["lib/tool.sh", "plugins/tool.sh"])])
+        write(root / "scripts/tool.sh", "#\n")
+        grow = incremental_update(root, db, build_execution=True)
+        self.assertFalse(grow["changed"])
+        self.assertFalse(grow["execution"]["reused"])
+        self.assertEqual(grow["execution"]["reason"], "script_inventory_changed")
+        self.assertEqual(self.target_summary(db), [(
+            "candidate", "ambiguous_cwd", None,
+            ["lib/tool.sh", "plugins/tool.sh", "scripts/tool.sh"])])
+        self.assert_matches_fresh_full(root, db)
+
+        (root / "lib/tool.sh").unlink()
+        shrink = incremental_update(root, db, build_execution=True)
+        self.assertFalse(shrink["changed"])
+        self.assertFalse(shrink["execution"]["reused"])
+        self.assertEqual(self.target_summary(db), [(
+            "candidate", "ambiguous_cwd", None,
+            ["plugins/tool.sh", "scripts/tool.sh"])])
+        self.assert_matches_fresh_full(root, db)
+
+        (root / "plugins/tool.sh").unlink()
+        unique = incremental_update(root, db, build_execution=True)
+        self.assertFalse(unique["changed"])
+        self.assertFalse(unique["execution"]["reused"])
+        self.assertEqual(self.target_summary(db), [(
+            "candidate", "unknown_cwd", None, ["scripts/tool.sh"])])
+        self.assert_matches_fresh_full(root, db)
+
+        (root / "scripts/tool.sh").unlink()
+        zero = incremental_update(root, db, build_execution=True)
+        self.assertFalse(zero["changed"])
+        self.assertFalse(zero["execution"]["reused"])
+        self.assertEqual(self.target_summary(db),
+                         [("unresolved", "not_in_repo", None, [])])
+        self.assert_matches_fresh_full(root, db)
+
+    def test_legacy_manifest_without_inventory_digest_rebuilds_then_reuses(self):
+        root, db = self.make_repo(
+            "legacy_manifest", "sh lib/run.sh", {"lib/run.sh": "echo hi\n"})
+        with closing(sqlite3.connect(db)) as conn:
+            row = conn.execute(
+                "SELECT repo_id, metadata FROM repositories LIMIT 1").fetchone()
+            metadata = json.loads(row[1] or "{}")
+            metadata[MANIFEST_KEY].pop("script_inventory_digest", None)
+            conn.execute(
+                "UPDATE repositories SET metadata=? WHERE repo_id=?",
+                (json.dumps(metadata, sort_keys=True), row[0]))
+            conn.commit()
+        rebuilt = incremental_update(root, db, build_execution=True)
+        self.assertFalse(rebuilt["changed"])
+        self.assertFalse(rebuilt["execution"]["reused"])
+        self.assertEqual(rebuilt["execution"]["reason"], "script_inventory_changed")
+        stored = query_execution_assets(db, enabled=True)["manifest"]
+        self.assertEqual(stored["script_inventory_digest"],
+                         script_inventory_digest(root))
+        reused = incremental_update(root, db, build_execution=True)
+        self.assertTrue(reused["execution"]["reused"])
+        self.assertEqual(reused["execution"]["cost_ms"], 0.0)
+
+    def test_default_off_does_not_scan_inventory_or_touch_extension(self):
+        root, db = self.make_repo(
+            "default_off", "sh lib/run.sh", {"lib/run.sh": "echo hi\n"})
+        before = query_execution_assets(db, enabled=True)["manifest"]
+        (root / "lib/run.sh").unlink()
+        with mock.patch(
+                "provenlattice.incremental.script_inventory_digest",
+                side_effect=AssertionError("default-off must not scan")), \
+             mock.patch(
+                "provenlattice.execution_targets.scan_script_inventory",
+                side_effect=AssertionError("default-off must not scan")):
+            update = incremental_update(root, db, build_execution=False)
+            other_db = self.tmp / "off_full.db"
+            full_index(root, other_db, build_execution=False)
+        self.assertFalse(update["changed"])
+        self.assertNotIn("execution", update)
+        after = query_execution_assets(db, enabled=True)["manifest"]
+        self.assertEqual(before, after)
+
+    def test_d2_twelve_static_and_boundary_contract_preserved_after_shell_change(self):
+        root = self.tmp / "d2_contract"
+        root.mkdir()
+        build_fixture(root)
+        db = self.tmp / "d2_contract.db"
+        full_index(root, db, build_execution=True)
+        _, facts = self.targets(db)
+        self.assertEqual(sum(1 for fact in facts
+                             if fact["payload"]["status"] == "resolved"), 12)
+        (root / "scripts/direct.sh").rename(root / "scripts/direct.archived")
+        update = incremental_update(root, db, build_execution=True)
+        self.assertFalse(update["changed"])
+        self.assertFalse(update["execution"]["reused"])
+        self.assertEqual(update["execution"]["reason"], "script_inventory_changed")
+        _, facts = self.targets(db)
+        resolved = [fact for fact in facts if fact["payload"]["status"] == "resolved"]
+        self.assertEqual(len(resolved), 11)
+        missing = [fact for fact in facts
+                   if fact["payload"]["script"] == "scripts/direct.sh"]
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0]["payload"]["status"], "unresolved")
+        self.assertEqual(missing[0]["payload"]["reason"], "not_in_repo")
+        ambiguous = [fact for fact in facts
+                     if fact["payload"]["reason"] == "ambiguous_cwd"]
+        self.assertEqual(len(ambiguous), 1)
+        self.assertEqual(len(ambiguous[0]["payload"]["targets"]), len(TOOL_PY_PATHS))
+        self.assert_matches_fresh_full(root, db)
 
 
 if __name__ == "__main__":
