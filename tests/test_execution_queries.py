@@ -641,6 +641,38 @@ class ExecutionQueryContractTests(unittest.TestCase):
         self.assertLess(len(payloads[0].encode("utf-8")), 200_000)
         self.assertTrue(all(duration >= 0 for duration in durations))
 
+    def test_shell_inventory_change_seen_by_five_interfaces(self) -> None:
+        root = self.tmp / "shell_change_repo"
+        write(root / "src/exec_shell.c",
+              '#include <stdlib.h>\nvoid run(void){ system("sh scripts/run.sh"); }\n')
+        write(root / "scripts/run.sh", "echo hi\n")
+        db = self.tmp / "shell_change.db"
+        full_index(root, db, build_execution=True)
+        (root / "scripts/run.sh").unlink()
+        update = incremental_update(root, db, build_execution=True)
+        self.assertFalse(update["changed"])
+        self.assertFalse(update["execution"]["reused"])
+        self.assertEqual(update["execution"]["reason"], "script_inventory_changed")
+        core = query_execution(db, enabled=True, file="src/exec_shell.c")
+        self.assertEqual(core["status"], "ready")
+        self.assertEqual(len(core["entries"]), 1)
+        self.assertEqual(core["entries"][0]["status"], "unresolved")
+        self.assertEqual(core["entries"][0]["reason"], "not_in_repo")
+        with GraphQuery(db) as query:
+            self.assertEqual(query.get_execution(
+                include_execution=True, file="src/exec_shell.c"), core)
+        self.assertEqual(cli.run(cli.build_parser().parse_args([
+            "execution", str(root), "--database", str(db),
+            "--include-execution", "--file", "src/exec_shell.c"])), core)
+        slice_value = build_fact_slice(
+            root, db, request=FactSliceRequest(
+                "explain", {"kind": "file", "path": "src/exec_shell.c"},
+                include_execution=True))
+        self.assertEqual(slice_value["execution"], core)
+        self.assertEqual(slice_to_ir_v1(slice_value)["execution"], core)
+        self.assertEqual(skill_api.resolve_execution_query(
+            root, db, include_execution=True, file="src/exec_shell.c"), core)
+
 
 if __name__ == "__main__":
     unittest.main()

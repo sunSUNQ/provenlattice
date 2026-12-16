@@ -214,6 +214,10 @@ def _validate_manifest(manifest) -> tuple[bool, str | None]:
         return False, "manifest_not_ready"
     if manifest.get("fact_count", -1) < 0 or manifest.get("relation_count", -1) < 0:
         return False, "manifest_invalid"
+    inventory_digest = manifest.get("script_inventory_digest")
+    if inventory_digest is not None and (
+            not isinstance(inventory_digest, str) or not inventory_digest):
+        return False, "manifest_invalid"
     return True, None
 
 
@@ -238,6 +242,7 @@ def publish_execution_assets(
     update_mode: str = "full_rebuild",
     provider_cost_ms: float | None = None,
     started_at: float | None = None,
+    script_inventory_digest: str | None = None,
 ) -> dict:
     """Atomically publish extension facts + manifest; never touches base rows."""
     normalized_facts, normalized_relations = _normalize_facts(facts, relations, repo_id)
@@ -266,6 +271,8 @@ def publish_execution_assets(
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "update_mode": update_mode,
     }
+    if script_inventory_digest is not None:
+        manifest["script_inventory_digest"] = str(script_inventory_digest)
     if provider_cost_ms is not None:
         manifest["provider_cost_ms"] = round(float(provider_cost_ms), 3)
     if total_cost is not None:
@@ -342,10 +349,14 @@ def build_execution_assets(
     facts, relations = collect_execution_assets(
         provider, root, sources, parsed_files or {}, generation)
     provider_cost_ms = (time.perf_counter() - provider_started) * 1000
+    from .execution_targets import script_inventory_digest
+
+    inventory_digest = script_inventory_digest(root)
     return publish_execution_assets(
         storage, repo_id=repo_id, generation=generation, facts=facts,
         relations=relations, input_version=input_version, update_mode=update_mode,
         provider_cost_ms=provider_cost_ms, started_at=started,
+        script_inventory_digest=inventory_digest,
     )
 
 
