@@ -46,6 +46,14 @@ with the same access controls as source files.
   string references, adjacent literals, C++ string addition and `c_str()`
   are recognized. Bounded ASCII `snprintf` supports only proven local array
   sizes, constant `%s` operands and `%%` with room for the terminator.
+  For a single `system` operand containing adjacent string literals and
+  identifiers, the extractor records `macro_reference` and, when available,
+  `macro_definition` sources. It accepts a preceding unconditional object
+  macro defined as one plain, unescaped string in this file. Unknown or
+  unsupported replacements keep the site and literal sources with a null
+  value. Includes and opaque directives invalidate prior bindings. This
+  narrow syntax check does not run a preprocessor. Rebuild existing
+  execution assets with `index --build-execution` to refresh old sites.
 - Java supports `Runtime.getRuntime().exec(...)`, direct local runtime aliases
   and `ProcessBuilder.start()` on direct or locally initialized builders.
   Creating a builder alone produces no site.
