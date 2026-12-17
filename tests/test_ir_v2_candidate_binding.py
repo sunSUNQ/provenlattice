@@ -771,11 +771,10 @@ class Case07TerminalBaselineStatusTests(unittest.TestCase):
 
 class Case08IRV1CompatibilityTests(unittest.TestCase):
     def test_ir_v1_default_path_unchanged(self):
-        fixture_root = (ir_v2.__file__).rsplit("provenlattice", 1)[0]
-        # Load the captured race candidate through a stubbed adapter source,
-        # exactly like the pre-existing V1 compatibility tests.
-        from pathlib import Path
-        fixtures = Path(ir_v2.__file__).with_name("fixtures")
+        # Anchor the existing repository fixture at this test file so a
+        # non-editable wheel install still reads it from the checkout.
+        fixtures = (Path(__file__).resolve().parents[1] / "src" / "provenlattice"
+                    / "evidence_projection" / "fixtures")
         candidate = json.loads(
             (fixtures / "race_candidate.json").read_text(encoding="utf-8"))
         src = {"status": "ok", "result": {"candidates": [candidate]},
