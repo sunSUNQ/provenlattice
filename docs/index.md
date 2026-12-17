@@ -3,6 +3,7 @@
 | 文档 | 内容 |
 |---|---|
 | [../README.md](../README.md) | 主入口（15 节） |
+| [releases/v1.9.0-rc.md](releases/v1.9.0-rc.md) | 1.9.0 开发预览、升级和执行扩展使用指南 |
 | [architecture.md](architecture.md) | 分层架构与 1.8.0 变更面 |
 | [graph-data-model.md](graph-data-model.md) | 数据模型与三态引用 |
 | [incremental-update.md](incremental-update.md) | 增量流程 / Generation / 降级 / 可观测 |
