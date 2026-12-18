@@ -641,6 +641,60 @@ class ExecutionQueryContractTests(unittest.TestCase):
         self.assertLess(len(payloads[0].encode("utf-8")), 200_000)
         self.assertTrue(all(duration >= 0 for duration in durations))
 
+    def test_target_evidence_with_partial_arguments(self) -> None:
+        path = "src/Plan.java"
+        write(self.root / path, '''class Plan {
+    void run(String v) throws Exception {
+        new ProcessBuilder("python", "scripts/run.py").start();
+        new ProcessBuilder("sh", "task.sh", v).start();
+        new ProcessBuilder(v, "scripts/run.py").start();
+        new ProcessBuilder("sh", "steps/task.sh", v).start();
+        new ProcessBuilder("sh", "gone/task.sh", v).start();
+        new ProcessBuilder("python", "scripts/run.py", v).start();
+        new ProcessBuilder("sh", "steps/task.sh" + v).start();
+    }
+}''')
+        for rel in ("src/steps/task.sh", "other/task.sh"):
+            write(self.root / rel, "# fixture\n")
+        incremental_update(self.root, self.db, build_execution=True)
+        result = query_execution(self.db, enabled=True, file=path)
+        self.assertEqual(result["relations"], [])
+        expected = [
+            ("resolved", None, ["scripts/run.py"], "repo_relative"),
+            ("candidate", "ambiguous_cwd", ["other/task.sh", "src/steps/task.sh"], None),
+            ("unresolved", "dynamic", [], None),
+            ("resolved", None, ["src/steps/task.sh"], "source_relative"),
+            ("unresolved", "not_in_repo", [], None),
+            ("resolved", None, ["scripts/run.py"], "repo_relative"),
+            ("unresolved", "dynamic", [], None),
+        ]
+        self.assertEqual(len(result["entries"]), len(expected))
+        for line, (entry, case) in enumerate(zip(result["entries"], expected), 3):
+            status, reason, paths, basis = case
+            with self.subTest(line=line):
+                self.assertEqual((entry["file"], entry["line"]), (path, line))
+                self.assertEqual((entry["status"], entry["reason"]), (status, reason))
+                self.assertEqual([t["path"] for t in entry["targets"]], paths)
+                self.assertEqual((entry["target"] or {}).get("path"),
+                                 paths[0] if status == "resolved" else None)
+                evidence = entry["evidence"]["target_resolution"]
+                self.assertEqual(evidence["path_basis"], basis)
+                self.assertEqual(evidence["cwd_verified"], bool(basis) or reason == "not_in_repo")
+                sources = entry["definition_sources"]
+                self.assertTrue(any(s["line"] == line and s["kind"] == "literal" for s in sources))
+                if line > 3:
+                    self.assertIsNone(entry["command"])
+                    self.assertTrue(any(s["line"] == 2 and s["name"] == "v" for s in sources))
+        with GraphQuery(self.db) as query:
+            self.assertEqual(query.get_execution(include_execution=True, file=path), result)
+        self.assertEqual(self.cli_execution(self.db, "--file", path), result)
+        bundle = build_fact_slice(self.root, self.db, request=FactSliceRequest(
+            "explain", {"kind": "file", "path": path}, include_execution=True))
+        for projection in (bundle, slice_to_ir_v1(bundle), slice_to_ir_v2(bundle)):
+            self.assertEqual(projection["execution"], result)
+        self.assertEqual(skill_api.resolve_execution_query(
+            self.root, self.db, include_execution=True, file=path), result)
+
     def test_shell_inventory_change_seen_by_five_interfaces(self) -> None:
         root = self.tmp / "shell_change_repo"
         write(root / "src/exec_shell.c",

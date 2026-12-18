@@ -388,6 +388,110 @@ class IncrementalInventoryInvalidationTests(unittest.TestCase):
                 table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 for table in ("nodes", "edges", "raw_references", "files")}
 
+    def test_static_target_dynamic_tail(self):
+        root, db = self.tmp / "jobs", self.tmp / "jobs.db"
+        write(root / "jobs/start.sh", "# fixture\n")
+        write(root / "other/start.sh", "# same basename\n")
+        write(root / "src/launch.c", '''void run(char *v) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "sh jobs/start.sh --name %s", v);
+    system(buf);
+}''')
+        write(root / "src/stream.cpp", '''void run(const std::string &v) {
+    std::string cmd = std::string("sh ./jobs/start.sh ") + "--name=" + v + " --quiet";
+    popen(cmd.c_str(), "r");
+}''')
+        write(root / "src/Launch.java", '''class Launch {
+    void run(String v) throws Exception {
+        String[] args = {"sh", "jobs/start.sh", "--name", v};
+        Runtime.getRuntime().exec(args);
+        new ProcessBuilder("sh", "jobs/start.sh", v, "--quiet").start();
+        String unused = "sh jobs/start.sh " + v;
+    }
+}''')
+        full_index(root, db, build_execution=True)
+        result, facts = self.targets(db)
+        self.assertEqual(result["relations"], [])
+        sites = {f["id"]: f["payload"] for f in result["facts"] if f["kind"] == "call_site"}
+        self.assertEqual(len(sites), 4)
+        self.assertCountEqual([(f["payload"]["api"], f["line"]) for f in facts], [
+            ("system", 4), ("popen", 3), ("Runtime.exec", 4), ("ProcessBuilder.start", 5)])
+        for fact in facts:
+            target = fact["payload"]
+            with self.subTest(api=target["api"]):
+                self.assertEqual(target["status"], "resolved")
+                self.assertEqual(target["script"], "jobs/start.sh")
+                self.assertEqual(target["target"]["path"], "jobs/start.sh")
+                self.assertEqual(target["targets"], [target["target"]])
+                self.assertEqual(target["evidence"], {
+                    "command": None, "cwd_verified": True, "path_basis": "repo_relative"})
+                args = sites[target["site"]]["arguments"]
+                dynamic, = [arg for arg in args if arg["value"] is None]
+                self.assertEqual(dynamic["reason"], "runtime_parameter")
+                self.assertTrue(any(s["name"] == "v" and s["kind"] == "parameter"
+                                    for s in dynamic["sources"]))
+        self.assertTrue(incremental_update(root, db, build_execution=True)["execution"]["reused"])
+        (root / "jobs/start.sh").unlink()
+        incremental_update(root, db, build_execution=True)
+        self.assertEqual(self.target_summary(db), [("unresolved", "not_in_repo", None, [])] * 4)
+        self.assert_matches_fresh_full(root, db)
+        write(root / "src/jobs/start.sh", "# source-relative\n")
+        incremental_update(root, db, build_execution=True)
+        self.assertEqual(self.target_summary(db), [
+            ("resolved", None, "src/jobs/start.sh", ["src/jobs/start.sh"])] * 4)
+        self.assert_matches_fresh_full(root, db)
+        write(root / "jobs/start.sh", "# second plausible cwd\n")
+        incremental_update(root, db, build_execution=True)
+        self.assertEqual(self.target_summary(db), [
+            ("candidate", "ambiguous", None, ["jobs/start.sh", "src/jobs/start.sh"])] * 4)
+        self.assert_matches_fresh_full(root, db)
+        source = root / "src/launch.c"
+        write(source, source.read_text(encoding="utf-8").replace(" --name %s", "%s"))
+        incremental_update(root, db, build_execution=True)
+        self.assertEqual(self.target_summary(db).count(("unresolved", "dynamic", None, [])), 1)
+        self.assert_matches_fresh_full(root, db)
+
+    def test_dynamic_target_boundaries(self):
+        root, db = self.tmp / "bounds", self.tmp / "bounds.db"
+        write(root / "jobs/start.sh", "# fixture\n")
+        write(root / "src/run.c", '''void run(char *v) {
+    char a[17], b[64], c[64], d[64];
+    snprintf(a, sizeof(a), "sh jobs/start.sh %s", v);
+    system(a);
+    snprintf(b, sizeof(b), "sh jobs/start.sh%s", v);
+    system(b);
+    snprintf(c, sizeof(c), "sh %s jobs/start.sh", v);
+    system(c);
+    snprintf(d, sizeof(d), "sh jobs/start.sh %d", 2);
+    system(d);
+}''')
+        write(root / "src/run.cpp", r'''void run(std::string v, int offset) {
+    std::system((std::string("sh jobs/start.sh") + v).c_str());
+    std::system((std::string("sh jobs/start.sh\\ ") + v).c_str());
+    std::system((std::string("sh jobs/start.sh") + v + " ").c_str());
+    std::system("sh jobs/start.sh " + offset);
+}''')
+        write(root / "src/Run.java", '''class Run {
+    void run(String v) throws Exception {
+        Runtime.getRuntime().exec(new String[]{v, "jobs/start.sh"});
+        Runtime.getRuntime().exec(new String[]{"sh", "jobs/start.sh", v}, null, new File(v));
+        ProcessBuilder pb = new ProcessBuilder("sh", "jobs/start.sh", v);
+        pb.directory(new File(v));
+        pb.start();
+        new ProcessBuilder("sh", "jobs/start.sh ", v).start();
+        new ProcessBuilder("sh", "jobs/start.sh" + v, "jobs/start.sh").start();
+    }
+}''')
+        full_index(root, db, build_execution=True)
+        _, facts = self.targets(db)
+        self.assertEqual(len(facts), 13)
+        for fact in facts:
+            target = fact["payload"]
+            with self.subTest(file=fact["file"], line=fact["line"]):
+                self.assertEqual(target["status"], "unresolved")
+                self.assertIsNone(target["target"])
+                self.assertEqual(target["targets"], [])
+
     def test_sh_add_remove_reuse_matches_full_and_base_unchanged(self):
         root, db = self.make_repo(
             "sh_lifecycle", "sh lib/run.sh", {"lib/run.sh": "echo hi\n"})
