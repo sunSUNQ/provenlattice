@@ -3,7 +3,7 @@
 This module extends the B2 ``call_site`` facts produced by
 :mod:`provenlattice.execution_arguments` with a ``target_resolution`` fact per
 site. The resolution is strictly path-based and never executes input: it takes
-the statically known command of each call site, distinguishes the interpreter
+the proven program and script tokens of each call site, distinguishes the interpreter
 from the script argument per execution API, and resolves the script path
 against an opt-in in-repo script inventory (Python and Shell files).
 
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from .scanner import IGNORED_DIRS
@@ -141,29 +142,45 @@ def _target(path: str, language: str, match: str) -> dict:
     return {"path": path, "language": language, "match": match}
 
 
-def _command_tokens(api: str, arguments: list[dict]) -> tuple[list[str] | None, str | None]:
-    """Return the statically known command tokens, or ``(None, reason)``.
+_PLAIN_WORD = re.compile(r"[ \t]*([A-Za-z0-9_./+-]+)[ \t]+")
 
-    The first failing argument determines the reason. ``system``/``popen``
-    carry a single shell command line; ``Runtime.exec`` carries either a single
-    command line (``exec(String)``) or an argument array; ``ProcessBuilder``
-    always carries an argument array.
-    """
+
+def _prefix_tokens(prefix: str) -> list[str] | None:
+    """Read only complete, plain shell words before the first unknown byte."""
+    program = _PLAIN_WORD.match(prefix)
+    if not program or program[1].endswith("/"):
+        return None
+    if program[1] not in INTERPRETERS:
+        return [program[1]]
+    script = _PLAIN_WORD.match(prefix, program.end())
+    return [program[1], script[1]] if script and not script[1].endswith("/") else None
+
+
+def _command_tokens(api: str, arguments: list[dict]) -> tuple[list[str] | None, str | None]:
+    """Return known tokens and the first unknown reason, even for partial commands."""
     values = [arg.get("value") for arg in arguments]
-    reasons = [arg.get("reason") for arg in arguments if arg.get("reason")]
-    if api in _SHELL_APIS:
-        if not values or values[0] is None:
-            return None, reasons[0] if reasons else _REASON_DYNAMIC
-        return values[0].split(), None
-    if api == "Runtime.exec" and len(values) == 1:
-        if values[0] is None:
-            return None, reasons[0] if reasons else _REASON_DYNAMIC
-        return values[0].split(), None
-    # Argument-array form (Runtime.exec(String[]) and ProcessBuilder).
-    if any(value is None for value in values):
-        return None, reasons[0] if reasons else _REASON_DYNAMIC
     if not values:
         return None, _REASON_UNSUPPORTED
+    if api in _SHELL_APIS or (api == "Runtime.exec" and len(values) == 1):
+        if values[0] is not None:
+            return values[0].split(), None
+        prefix = arguments[0].get("static_prefix", "") if api in _SHELL_APIS else ""
+        return _prefix_tokens(prefix), arguments[0].get("reason") or _REASON_DYNAMIC
+
+    # An argv element cannot extend the preceding path. Never skip an
+    # unknown element to find a plausible script later in the array.
+    if None in values:
+        gap = values.index(None)
+        reason = arguments[gap].get("reason") or _REASON_DYNAMIC
+        required = 2 if values[0] in INTERPRETERS else 1
+        if gap < required:
+            return None, reason
+        # argv has no shell quoting. Do not strip meaningful characters
+        # from a path to manufacture a match for a partial command.
+        script = values[required - 1]
+        if script != script.strip() or script.startswith(("'", '"')) or script.endswith("/"):
+            return None, reason
+        return values[:required], reason
     return [str(value) for value in values], None
 
 
@@ -224,7 +241,11 @@ def resolve_site(site: dict, inventory: dict[str, str]) -> dict:
     site_id = site["id"]
     api = site["exec_api"]
     tokens, reason = _command_tokens(api, site.get("arguments", []))
-    command = None if tokens is None else " ".join(tokens)
+    # The repository/source directory model cannot establish an explicit
+    # Java working directory. Preserve the site without guessing a target.
+    if site.get("cwd_override"):
+        tokens, reason = None, _REASON_DYNAMIC
+    command = None if tokens is None or reason else " ".join(tokens)
 
     base = {
         "id": f"{site_id}:target",

@@ -47,6 +47,21 @@ is split as a shell command line. `Runtime.exec(String[])` and
 the program and the second the script. A program that is itself a script path
 is resolved directly with no interpreter.
 
+A dynamic trailing argument does not invalidate a complete script token.
+For example, in `snprintf(buf, sizeof(buf), "sh jobs/start.sh %s", name)`
+the known buffer must include the space after `start.sh` as well as room
+for the terminator. A partial shell line is eligible only for plain program
+and script words delimited by spaces or tabs. In Java argument arrays the
+element boundary supplies that proof. An unknown program or script element,
+or an explicit Java working directory outside the supported model, prevents
+a match. No later element is searched for a substitute target.
+
+When the target is known but the command is partial, `evidence.command`
+stays null. Read `script`, `target`, and the linked site's argument sources
+for the path and its provenance. For existing snapshots run
+`provenlattice index <repo> --build-execution` once after upgrading.
+An unchanged incremental update may reuse an older snapshot.
+
 ## Path basis
 
 `target` (for `resolved`) and `targets` (the candidate set) carry
@@ -65,7 +80,7 @@ scan. The default scan is unchanged.
 
 ## Static scope
 
-- Only statically known commands are resolved. Runtime input, `getenv`,
+- Only proven script tokens are resolved. Dynamic paths, `getenv` paths,
   out-of-repo absolute paths and ambiguous basenames are kept
   candidate/unresolved with a reason; no path is guessed.
 - Shell pipes, redirection, `-c`, variable expansion and command substitution

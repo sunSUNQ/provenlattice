@@ -45,7 +45,15 @@ with the same access controls as source files.
 - C and C++ support direct `system`, `std::system` and `popen` calls. Simple
   string references, adjacent literals, C++ string addition and `c_str()`
   are recognized. Bounded ASCII `snprintf` supports only proven local array
-  sizes, constant `%s` operands and `%%` with room for the terminator.
+  sizes, `%s` operands and `%%`. A fully known result must fit with its
+  terminator. When a substitution is unknown, only the ASCII bytes before
+  the first gap that fit within the bound minus one are proven.
+  For C++ addition the extractor requires a recognized `std::string`
+  operand to retain a partial prefix, since adding an integer to a string
+  literal can advance a pointer.
+  In these partial cases the raw argument can carry `static_prefix`.
+  Its `value` stays null. The reason and sources identify the unknown input,
+  and later literals cannot complete an earlier unknown token.
   For a single `system` operand containing adjacent string literals and
   identifiers, the extractor records `macro_reference` and, when available,
   `macro_definition` sources. It accepts a preceding unconditional object

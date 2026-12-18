@@ -151,6 +151,24 @@ void run() {{ helper(); std::system("echo " WORD); }}
             self.assertEqual(base_snapshot(self.db)["calls"], calls)
             self.assertEqual(base_snapshot(fresh)["calls"], calls)
 
+    def test_dynamic_prefix_is_evidence_not_a_constant(self):
+        sites = self.sites("launch.c", '''void run(char *value) {
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "sh %s --name %s", "jobs/start.sh", value);
+    system(cmd);
+    cmd[0] = 'x';
+    system(cmd);
+}''')
+        arg, changed = [s["arguments"][0] for s in sites]
+        self.assertIsNone(arg["value"])
+        self.assertEqual(arg["reason"], "runtime_parameter")
+        self.assertEqual(arg["static_prefix"], "sh jobs/start.sh --name ")
+        self.assertEqual([(s["kind"], s["line"]) for s in arg["sources"]],
+                         [("snprintf", 3), ("local", 2), ("literal", 3),
+                          ("literal", 3), ("parameter", 1)])
+        self.assertNotIn("static_prefix", changed)
+        self.assertEqual(changed["reason"], "reassigned")
+
     def test_format_bounded_and_dynamic(self):
         sites = self.sites("m.c", '''void f(char *input, int flag) {
     char ok[40], tiny[2], dyn[30], maybe[32];

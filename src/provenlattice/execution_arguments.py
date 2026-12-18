@@ -50,6 +50,8 @@ class _Value:
     items: tuple | None = None
     role: str = "string"
     capacity: int | None = None
+    static_prefix: str = ""
+    cwd_override: bool = False
 
     def with_origin(self, origin):
         if self.items is not None:
@@ -64,16 +66,23 @@ def _unknown(reason="unsupported_expression"):
     return _Value(reason=reason)
 
 
-def _combine(parts):
+def _combine(parts, *, keep_prefix=False):
     if not parts:
         return _unknown()
     origins = tuple(o for p in parts for o in p.origins)[:16]
+    fragments = []
+    length = 0
     for part in parts:
+        # Stop at the first gap. A later literal cannot close a dynamic token.
+        fragment = part.text if part.text is not None else part.static_prefix
+        length += len(fragment)
+        if length > 16384:
+            return _unknown("size_limit")
+        fragments.append(fragment)
         if part.text is None:
-            return _Value(reason=part.reason or "unsupported_expression", origins=origins)
-    if sum(len(p.text) for p in parts) > 16384:
-        return _unknown("size_limit")
-    return _Value("".join(p.text for p in parts), origins=origins)
+            return _Value(reason=part.reason or "unsupported_expression", origins=origins,
+                          static_prefix="".join(fragments) if keep_prefix else "")
+    return _Value("".join(fragments), origins=origins)
 
 
 _SYSTEM_APIS = {"system", "::system", "std::system"}
@@ -142,8 +151,14 @@ class _File:
         return spelling == "java.lang." + name or (
             spelling == name and name not in self.hidden and self.lookup(name) is None)
 
+    def operand(self, node, depth=0):
+        val = self.value(node, depth)
+        if val.text is None and not val.origins and val.items is None and node is not None:
+            return val.with_origin(self.origin(node, "", node, "dynamic"))
+        return val
+
     def vector(self, args, role, depth):
-        values = tuple(self.value(a, depth + 1) for a in args)
+        values = tuple(self.operand(a, depth + 1) for a in args)
         if len(values) == 1 and values[0].role == "array":
             values = values[0].items or (values[0],)
         return _Value(items=values, role=role)
@@ -172,8 +187,11 @@ class _File:
             return _combine([self.value(n, depth + 1) for n in _items(node)])
         if kind == "binary_expression" and _text(_field(node, "operator")) == "+":
             if self.lang != "c":
-                return _combine([self.value(_field(node, k), depth + 1)
-                                 for k in ("left", "right")])
+                parts = [self.operand(_field(node, k), depth + 1) for k in ("left", "right")]
+                # Literal + integer can be pointer arithmetic in C++.
+                if self.lang == "cpp" and any(p.role == "cpp_string" for p in parts):
+                    return replace(_combine(parts, keep_prefix=True), role="cpp_string")
+                return _combine(parts)
         if kind == "array_creation_expression":
             return self.value(_field(node, "value"), depth + 1)
         if kind == "array_initializer":
@@ -187,17 +205,22 @@ class _File:
             method = _text(_field(node, "name"))
             if method == "getRuntime" and not args and self.java_type(obj, "Runtime"):
                 return _Value(role="runtime")
-            if method == "command" and args and self.value(obj, depth + 1).role == "builder":
-                return self.vector(args, "builder", depth)
+            if method in {"command", "directory"} and args:
+                builder = self.value(obj, depth + 1)
+                if builder.role == "builder":
+                    if method == "directory":
+                        return replace(builder, cwd_override=_text(args[0]) != "null")
+                    return replace(self.vector(args, "builder", depth),
+                                   cwd_override=builder.cwd_override)
         if kind == "call_expression":
             fn = _field(node, "function")
             if _text(fn) in {"getenv", "std::getenv"}:
                 return _unknown("external_config")
             if self.lang == "cpp":
                 if _text(fn) == "std::string" and len(args) == 1:
-                    return self.value(args[0], depth + 1)
+                    return replace(self.value(args[0], depth + 1), role="cpp_string")
                 if _text(_field(fn, "field")) == "c_str" and not args:
-                    return self.value(_field(fn, "argument"), depth + 1)
+                    return replace(self.value(_field(fn, "argument"), depth + 1), role="string")
         return _unknown()
 
     def declare(self, node):
@@ -229,6 +252,8 @@ class _File:
                     val = replace(val, capacity=int(size))
                     if val.text is not None and len(val.text.encode()) >= val.capacity:
                         val = _unknown("unterminated_buffer")
+            if decl_type == "std::string":
+                val = replace(val, role="cpp_string")
             if java and decl_type == "String[]" and val.items is None:
                 val = replace(val, role="array")
             origin = self.origin(decl, name, init, "local" if self.local else "global")
@@ -258,20 +283,27 @@ class _File:
         if tokens.count("%s") != len(args) - 3 or any("%" in t for t in tokens[::2]):
             return
         params = iter(args[3:])
-        result = _combine([self.value(next(params)) if t == "%s"
-                           else _Value("%" if t == "%%" else t) for t in tokens])
-        if result.text is None or not result.text.isascii() or len(result.text) >= limit:
+        result = _combine([self.operand(next(params)) if t == "%s"
+                           else _Value("%" if t == "%%" else t) for t in tokens],
+                          keep_prefix=True)
+        if result.text is None:
+            # snprintf writes at most limit - 1 bytes. Only an ASCII prefix
+            # including the separator can prove a complete script token.
+            prefix = result.static_prefix
+            result = replace(result, static_prefix=prefix[:limit - 1] if prefix.isascii() else "")
+        elif not result.text.isascii() or len(result.text) >= limit:
             return
         result = replace(result, capacity=buf.capacity,
                          origins=(*buf.origins, *fmt.origins, *result.origins))
         self.set_existing(name, result.with_origin(self.origin(node, name, node, "snprintf")))
 
-    def emit(self, node, api, args):
+    def emit(self, node, api, args, *, cwd_override=False):
         line, column = self._line_col(node.start_byte)
         arguments = [
             {"index": i, "value": arg.text,
              "reason": None if arg.text is not None else (arg.reason or "unknown"),
-             "sources": list(arg.origins)}
+             "sources": list(arg.origins),
+             **({"static_prefix": arg.static_prefix} if arg.static_prefix else {})}
             for i, arg in enumerate(args)
         ]
         self.facts.append({
@@ -279,6 +311,7 @@ class _File:
             "kind": "call_site", "file": self.path, "line": line,
             "column": column, "language": self.lang,
             "exec_api": api, "arguments": arguments,
+            **({"cwd_override": True} if cwd_override else {}),
             "boundary_reason": next((a["reason"] for a in arguments if a["reason"]), None),
         })
 
@@ -340,11 +373,16 @@ class _File:
             receiver = self.value(obj)
             if name == "exec" and receiver.role == "runtime" and args:
                 cmd = self.value(args[0])
-                self.emit(node, "Runtime.exec", cmd.items or (cmd,))
+                self.emit(node, "Runtime.exec", cmd.items or (cmd,),
+                          cwd_override=len(args) >= 3 and _text(args[2]) != "null")
             elif receiver.role == "builder":
                 if name == "start" and not args:
                     self.emit(node, "ProcessBuilder.start", receiver.items or (
-                        _unknown(receiver.reason or "missing_command"),))
+                        _unknown(receiver.reason or "missing_command"),),
+                        cwd_override=receiver.cwd_override)
+                elif name == "directory" and args:
+                    override = self.conditional or _text(args[0]) != "null"
+                    self.set_existing(_text(obj), replace(receiver, cwd_override=bool(override)))
                 elif name == "command" and args:
                     command = (receiver.invalidated("conditional_command")
                                if self.conditional else self.value(node))
@@ -426,8 +464,11 @@ class _File:
                                            "spread_parameter", "optional_parameter_declaration"}:
                         name = _name(parameter)
                         if name:
-                            self.scopes[-1][name] = _unknown("runtime_parameter").with_origin(
+                            val = _unknown("runtime_parameter").with_origin(
                                 self.origin(parameter, name, parameter, "parameter"))
+                            if _text(_field(parameter, "type")) == "std::string":
+                                val = replace(val, role="cpp_string")
+                            self.scopes[-1][name] = val
             body = _field(node, "body")
             if body:
                 self.visit(body)
