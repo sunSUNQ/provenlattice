@@ -63,6 +63,94 @@ void start(const std::string &p) {
         self.assertEqual(self.values(sites), [["py run.py"], [None], ["sh run.sh"]])
         self.assertEqual(sites[1]["boundary_reason"], "runtime_parameter")
 
+    def test_system_macro_sources(self):
+        for suffix, api in (("c", "system"), ("cpp", "std::system")):
+            with self.subTest(language=suffix):
+                name = "macro." + suffix
+                sites = self.sites(name, f'''#define MSG "one"
+#define TAIL "two"
+void f() {{
+    {api}("echo plain");
+    {api}("echo " MSG);
+    {api}("echo " MSG TAIL);
+    {api}("echo " MSG " " TAIL);
+    {api}("echo " UNKNOWN);
+}}''')
+                self.assertEqual([(s["file"], s["line"], s["exec_api"]) for s in sites],
+                                 [(name, line, api) for line in range(4, 9)])
+                self.assertEqual(self.values(sites), [
+                    ["echo plain"], ["echo one"], ["echo onetwo"], ["echo one two"], [None]])
+                sources = sites[2]["arguments"][0]["sources"]
+                self.assertEqual([(o["kind"], o["name"], o["line"]) for o in sources], [
+                    ("literal", "", 6), ("macro_reference", "MSG", 6),
+                    ("macro_definition", "MSG", 1), ("macro_reference", "TAIL", 6),
+                    ("macro_definition", "TAIL", 2)])
+                self.assertEqual(sites[-1]["boundary_reason"], "unknown_macro")
+                self.assertEqual([o["expression"] for o in sites[-1]["arguments"][0]["sources"]],
+                                 ['"echo "', "UNKNOWN"])
+                (self.root / name).unlink()
+
+    def test_system_macro_uncertain_definitions(self):
+        sites = self.sites("bindings.cpp", '''void early() { std::system("echo " MSG); }
+#define MSG "yes"
+#undef UNRELATED
+void known() { std::system /*api*/ ("echo " /*comment*/ MSG); }
+#undef MSG
+void later() { std::system("echo " MSG); }
+#ifdef DEBUG
+#define MSG "maybe"
+#endif
+void conditional() { std::system("echo " MSG); }
+#define OTHER get_value()
+void unsupported() { std::system("echo " OTHER); }''')
+        self.assertEqual(self.values(sites), [[None], ["echo yes"], [None], [None], [None]])
+        self.assertEqual(sites[-1]["boundary_reason"], "unsupported_macro")
+
+    def test_system_macro_error_boundary(self):
+        self.assertEqual(self.sites("custom.cpp", '''int system(const char *s) {return 0;}
+void f() { system("echo " MSG); }'''), [])
+        sites = self.sites("invalid.cpp", '''void f() {
+    const char *text = "echo " MSG;
+    std::system("echo " text);
+    std::system("echo ", MSG);
+    std::system("echo " MSG, "extra");
+    std::system("echo " MSG +);
+    std::system("echo " @ MSG);
+    std::system("echo ",);
+    other::system("echo " MSG);
+    sizeof(std::system("echo " MSG));
+    popen("echo ok", "r");
+}''')
+        self.assertEqual([s["exec_api"] for s in sites], ["popen"])
+        self.assertEqual(self.values(sites), [["echo ok"]])
+
+    def test_system_macro_missing_delimiter(self):
+        self.assertEqual(self.sites("broken.cpp", 'void f(){std::system("echo " MSG;}'), [])
+
+    def test_system_macro_incremental_edit(self):
+        path = self.root / "run.cpp"
+        for index, word in enumerate(("first", "second")):
+            path.write_text(f'''#define WORD "{word}"
+void helper() {{}}
+void run() {{ helper(); std::system("echo " WORD); }}
+''', encoding="utf-8")
+            if not index:
+                full_index(self.root, self.db)
+                calls = base_snapshot(self.db)["calls"]
+                self.assertTrue(calls)
+                full_index(self.root, self.db, build_execution=True)
+            else:
+                incremental_update(self.root, self.db, build_execution=True)
+            fresh = self.root.parent / f"fresh{index}.db"
+            full_index(self.root, fresh, build_execution=True)
+            actual, expected = [query_execution_assets(d, enabled=True) for d in (self.db, fresh)]
+            self.assertEqual(actual["facts"], expected["facts"])
+            self.assertEqual(actual["manifest"]["asset_digest"], expected["manifest"]["asset_digest"])
+            sites = [f["payload"] for f in actual["facts"] if f["kind"] == "call_site"]
+            self.assertEqual(self.values(sites), [["echo " + word]])
+            self.assertEqual(base_snapshot(self.db)["calls"], calls)
+            self.assertEqual(base_snapshot(fresh)["calls"], calls)
+
     def test_format_bounded_and_dynamic(self):
         sites = self.sites("m.c", '''void f(char *input, int flag) {
     char ok[40], tiny[2], dyn[30], maybe[32];

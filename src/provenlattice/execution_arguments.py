@@ -76,6 +76,7 @@ def _combine(parts):
     return _Value("".join(p.text for p in parts), origins=origins)
 
 
+_SYSTEM_APIS = {"system", "::system", "std::system"}
 _FUNCTIONS = {"function_definition", "method_declaration", "constructor_declaration"}
 _BLOCKS = {"compound_statement", "block", "declaration_list"}
 _DECLS = {"declaration", "field_declaration", "local_variable_declaration"}
@@ -94,6 +95,7 @@ class _File:
         self.conditional = 0
         self.hidden = set()
         self.written = set()
+        self.macros = {}
         if data is None:
             data = source.path.read_bytes()
         starts = [0]
@@ -280,6 +282,56 @@ class _File:
             "boundary_reason": next((a["reason"] for a in arguments if a["reason"]), None),
         })
 
+    def macro_part(self, node):
+        name = _text(node)
+        ref = self.origin(node, name, node, "macro_reference")
+        definition = self.macros.get(name)
+        if definition is None:
+            return _Value(reason="unknown_macro", origins=(ref,))
+        value = _field(definition, "value")
+        origins = (ref, self.origin(definition, name, value, "macro_definition"))
+        # Only a single plain string is provable without preprocessing.
+        match = re.fullmatch(r'"([^"\\\r\n\x00]*)"', _text(value).strip())
+        if match and not definition.has_error:
+            return _Value(match[1], origins=origins)
+        return _Value(reason="unsupported_macro", origins=origins)
+
+    def system_concat(self, node):
+        # The C++ grammar can put adjacent macro names inside ERROR, either
+        # beside the literal or inside concatenated_string. Inspect unnamed
+        # tokens too: a comma, operator or missing delimiter rules this out.
+        args = _field(node, "arguments")
+        function = _field(node, "function")
+        if (args is None or function.has_error
+                or [c for c in node.children if c.type != "comment"] != [function, args]):
+            return None
+        children = args.children
+        if (len(children) < 3 or children[0].type != "(" or children[-1].type != ")"
+                or children[0].is_missing or children[-1].is_missing):
+            return None
+        pending = children[-2:0:-1]
+        parts = []
+        kinds = set()
+        while pending:
+            part = pending.pop()
+            if part.type == "comment":
+                continue
+            if part.type in {"ERROR", "concatenated_string"} and part.child_count:
+                pending.extend(reversed(part.children))
+                continue
+            if part.type not in {"identifier", "string_literal"} or part.has_error or part.is_missing:
+                return None
+            if (node.has_error and part.type == "identifier"
+                    and self.lookup(_text(part)) is not None):
+                # An adjacent local variable is not evidence of a macro.
+                return None
+            kinds.add(part.type)
+            parts.append(part)
+        if len(kinds) != 2:
+            return None
+        return _combine([self.macro_part(p) if p.type == "identifier" else self.value(p)
+                         for p in parts])
+
     def call(self, node):
         args = _items(_field(node, "arguments"))
         if node.type == "method_invocation":
@@ -311,12 +363,17 @@ class _File:
         fn = _text(function)
         if not args or fn.removeprefix("::") in self.hidden or self.lookup(fn) is not None:
             return
-        if fn in {"snprintf", "std::snprintf"}:
+        if fn in _SYSTEM_APIS:
+            command = self.system_concat(node)
+            if command is not None:
+                self.emit(node, fn.removeprefix("::"), [command])
+            elif not node.has_error and len(args) == 1:
+                self.emit(node, fn.removeprefix("::"), [self.value(args[0])])
+        elif fn in {"snprintf", "std::snprintf"}:
             self.format_buffer(node, args)
-        elif fn in {"system", "::system", "std::system", "popen", "::popen"}:
-            api = fn.removeprefix("::")
-            if len(args) == (2 if api == "popen" else 1):
-                self.emit(node, api, [self.value(args[0])])
+        elif fn in {"popen", "::popen"}:
+            if len(args) == 2:
+                self.emit(node, "popen", [self.value(args[0])])
         elif fn not in {"printf", "puts", "std::string"}:
             for arg in args:
                 if arg.type == "identifier":
@@ -326,9 +383,25 @@ class _File:
 
     def visit(self, node):
         kind = node.type
+        # Track only preceding, unconditional, file-local object definitions.
+        if kind in {"preproc_def", "preproc_function_def"}:
+            name = _text(_field(node, "name"))
+            if kind == "preproc_def" and not self.conditional:
+                self.macros[name] = node
+            else:
+                self.macros.pop(name, None)
+            return
+        if kind in {"preproc_include", "preproc_call"}:
+            # An include or opaque directive can change bindings.
+            arg = _text(_field(node, "argument")).strip()
+            if _text(_field(node, "directive")) == "#undef" and arg.isidentifier():
+                self.macros.pop(arg, None)
+            else:
+                self.macros.clear()
+            return
         if kind in {"comment", "line_comment", "block_comment", "string_literal",
                     "sizeof_expression", "decltype", "alignof_expression", "static_assert_declaration",
-                    "preproc_def", "preproc_function_def", "ERROR"}:
+                    "ERROR"}:
             return
         if kind == "class_body":
             # Java fields are visible in methods declared earlier in the class.
@@ -373,8 +446,11 @@ class _File:
             old = self.lookup(name)
             if old:
                 self.set_existing(name, old.invalidated("reassigned"))
-        if kind in {"method_invocation", "call_expression"} and self.local and not node.has_error:
-            self.call(node)
+        if kind in {"method_invocation", "call_expression"} and self.local:
+            recover = (node.has_error and kind == "call_expression"
+                       and _text(_field(node, "function")) in _SYSTEM_APIS)
+            if not node.has_error or recover:
+                self.call(node)
         if kind in _BLOCKS or kind in _BRANCHES:
             self.scopes.append({})
         if kind in _BRANCHES:
