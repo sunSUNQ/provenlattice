@@ -29,6 +29,21 @@ _CALLABLE_KINDS = frozenset({"Function", "Method"})
 # Python/C/C++ resolution is untouched.
 _RECEIVER_UNSAFE_SHAPES = frozenset({"identifier"})
 
+# Shared read-only payloads for the resolver's per-reference outputs.  The
+# metadata dict is copy-on-write in ``_guard_call``; candidate lists are never
+# mutated after construction (storage only serialises them).
+_DEFAULT_REFERENCE_METADATA = {"call_kind_version": CALL_KIND_VERSION}
+_LANGUAGE_DEMOTED_REFERENCE_METADATA = {
+    **_DEFAULT_REFERENCE_METADATA,
+    "demote_reason": "language_incompatible",
+}
+_EMPTY_CANDIDATES: list[str] = []
+# Per-resolve interning caches are bounded so unique payloads cannot retain
+# extra key strings or bookkeeping beyond the resolver output.
+_METADATA_CACHE_LIMIT = 2048
+_CANDIDATE_CACHE_LIMIT = 2048
+_SINGLETON_CACHE_LIMIT = 32768
+
 
 @dataclass(slots=True)
 class ResolutionBatch:
@@ -60,13 +75,17 @@ class ReferenceResolver:
         changed_file_ids = changed_file_ids or set()
         if affected_reference_ids is None:
             affected_reference_ids = set()
+        metadata_cache: dict[str, dict] = {}
+        candidate_cache: dict[int, tuple[list[Node], list[str]]] = {}
+        singleton_cache: dict[str, list[str]] = {}
         symbols = {node.id: node for node in symbol_nodes}
         by_qualified: dict[str, list[Node]] = defaultdict(list)
         by_name: dict[str, list[Node]] = defaultdict(list)
         by_module = {node.qualified_name: node for node in file_nodes.values()}
         by_file_id: dict[str, list[Node]] = defaultdict(list)
         by_include_suffix: dict[str, list[Node]] = defaultdict(list)
-        valid_node_ids = {node.id for node in [*symbol_nodes, *file_nodes.values()]}
+        valid_node_ids = {node.id for node in symbol_nodes}
+        valid_node_ids.update(node.id for node in file_nodes.values())
         changed_linkage_names: set[str] = set()
         for node in symbol_nodes:
             # Adding extern "C" need not change the symbol ID. A previously
@@ -98,6 +117,7 @@ class ReferenceResolver:
                     changed_file_ids=changed_file_ids,
                     affected_reference_ids=affected_reference_ids,
                     valid_node_ids=valid_node_ids,
+                    metadata_cache=metadata_cache,
                 )
                 if cached:
                     raw_references.append(cached)
@@ -130,6 +150,8 @@ class ReferenceResolver:
                     changed_file_ids=changed_file_ids,
                     affected_reference_ids=affected_reference_ids,
                     valid_node_ids=valid_node_ids,
+                    metadata_cache=metadata_cache, candidate_cache=candidate_cache,
+                    singleton_cache=singleton_cache,
                 )
                 raw_references.append(record)
                 reused += int(was_reused)
@@ -160,6 +182,7 @@ class ReferenceResolver:
                     changed_file_ids=changed_file_ids,
                     affected_reference_ids=affected_reference_ids,
                     valid_node_ids=valid_node_ids,
+                    metadata_cache=metadata_cache,
                 )
                 if (cached and changed_linkage_names and reference.type == "CALLS"
                         and source.language == "c"
@@ -184,8 +207,11 @@ class ReferenceResolver:
                         affected_reference_ids=affected_reference_ids,
                         valid_node_ids=valid_node_ids,
                         metadata=reference.metadata,
+                        metadata_cache=metadata_cache, candidate_cache=candidate_cache,
+                        singleton_cache=singleton_cache,
                     )
-                if reference.type == "CALLS" and self._guard_call(record, source, symbols, included):
+                if reference.type == "CALLS" and self._guard_call(
+                        record, source, symbols, included, metadata_cache):
                     if was_reused:
                         # A linkage change can keep the same symbol ID. Include
                         # the corrected reference in the incremental write set.
@@ -218,9 +244,8 @@ class ReferenceResolver:
                 included.add(matches[0])
         return included
 
-    @staticmethod
-    def _guard_call(record: RawReference, source: Node, symbols: dict[str, Node],
-                    included: set[str]) -> bool:
+    def _guard_call(self, record: RawReference, source: Node, symbols: dict[str, Node],
+                    included: set[str], metadata_cache: dict[str, dict] | None = None) -> bool:
         """Filter after selection, including cache hits. Never promote a survivor."""
         if not record.candidate_symbols and not record.resolved_symbol_id:
             return False
@@ -238,10 +263,15 @@ class ReferenceResolver:
                 and target.metadata.get("linkage") != "internal"
             )
 
-        allowed = [sid for sid in record.candidate_symbols if compatible(sid)]
         rejected = record.resolved_symbol_id is not None and not compatible(record.resolved_symbol_id)
-        if not rejected and len(allowed) == len(record.candidate_symbols):
+        all_compatible = True
+        for sid in record.candidate_symbols:
+            if not compatible(sid):
+                all_compatible = False
+                break
+        if not rejected and all_compatible:
             return False
+        allowed = [sid for sid in record.candidate_symbols if compatible(sid)]
         record.candidate_symbols = allowed
         if rejected or not record.resolved_symbol_id:
             record.resolved_symbol_id = None
@@ -249,7 +279,14 @@ class ReferenceResolver:
             record.confidence = 0.0
             record.provenance = "tree_sitter_syntax"
             record.resolution_strategy = "language_incompatible_demotion"
-            record.metadata.setdefault("demote_reason", "language_incompatible")
+            if "demote_reason" not in record.metadata:
+                if record.metadata is _DEFAULT_REFERENCE_METADATA:
+                    record.metadata = _LANGUAGE_DEMOTED_REFERENCE_METADATA
+                else:
+                    record.metadata = self._reference_metadata(
+                        {**record.metadata, "demote_reason": "language_incompatible"},
+                        metadata_cache,
+                    )
         return True
 
     @staticmethod
@@ -267,6 +304,7 @@ class ReferenceResolver:
         end_line: int | None, ordinal: int, generation: int,
         cached_references: dict[str, dict], changed_file_ids: set[str],
         affected_reference_ids: set[str], valid_node_ids: set[str],
+        metadata_cache: dict[str, dict] | None = None,
     ) -> RawReference | None:
         reference_id = raw_reference_id(
             repo_id, file_node.id, source.id, reference_type, raw_name, ordinal
@@ -296,7 +334,7 @@ class ReferenceResolver:
             json.loads(cached["candidate_symbols"]),
             cached["resolved_symbol_id"], cached["resolution_strategy"],
             cached["provenance"], float(cached["confidence"]), generation,
-            json.loads(cached["metadata"]),
+            self._reference_metadata(json.loads(cached["metadata"]), metadata_cache),
         )
 
     def _resolve_reference(
@@ -405,6 +443,10 @@ class ReferenceResolver:
 
     @staticmethod
     def _select_candidate(candidates: list[Node]) -> Node | None:
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
         unique = list({candidate.id: candidate for candidate in candidates}.values())
         if len(unique) == 1:
             return unique[0]
@@ -413,6 +455,54 @@ class ReferenceResolver:
         if len(signatures) == 1 and len(definitions) == 1:
             return definitions[0]
         return None
+
+    @staticmethod
+    def _reference_metadata(metadata: dict | None, cache: dict[str, dict] | None) -> dict:
+        if not metadata:
+            return _DEFAULT_REFERENCE_METADATA
+        merged = {"call_kind_version": CALL_KIND_VERSION, **metadata}
+        if cache is None:
+            return merged
+        key = json.dumps(merged, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        if len(cache) < _METADATA_CACHE_LIMIT:
+            cache[key] = merged
+        return merged
+
+    @staticmethod
+    def _candidate_ids(candidates: list[Node], source_id: str,
+                       cache: dict[int, tuple[list[Node], list[str]]] | None,
+                       singleton_cache: dict[str, list[str]] | None = None) -> list[str]:
+        if not candidates:
+            return _EMPTY_CANDIDATES
+        if len(candidates) == 1:
+            only = candidates[0].id
+            if only == source_id:
+                return _EMPTY_CANDIDATES
+            if singleton_cache is None:
+                return [only]
+            shared = singleton_cache.get(only)
+            if shared is not None:
+                return shared
+            shared = [only]
+            if len(singleton_cache) < _SINGLETON_CACHE_LIMIT:
+                singleton_cache[only] = shared
+            return shared
+        if cache is None:
+            return sorted(node.id for node in candidates if node.id != source_id)
+        key = id(candidates)
+        entry = cache.get(key)
+        if entry is not None and entry[0] is candidates:
+            ids = entry[1]
+        else:
+            ids = sorted(node.id for node in candidates)
+            if len(cache) < _CANDIDATE_CACHE_LIMIT:
+                cache[key] = (candidates, ids)
+        if source_id in ids:
+            return [node_id for node_id in ids if node_id != source_id]
+        return ids
 
     def _record(
         self, *, repo_id: str, file_node: Node, source: Node, raw_name: str,
@@ -423,6 +513,9 @@ class ReferenceResolver:
         valid_node_ids: set[str],
         selected: Node | None = None,
         metadata: dict | None = None,
+        metadata_cache: dict[str, dict] | None = None,
+        candidate_cache: dict[int, tuple[list[Node], list[str]]] | None = None,
+        singleton_cache: dict[str, list[str]] | None = None,
     ) -> tuple[RawReference, bool]:
         reference_id = raw_reference_id(
             repo_id, file_node.id, source.id, reference_type, raw_name, ordinal
@@ -449,12 +542,12 @@ class ReferenceResolver:
                 target_module, start_line, end_line, cached["status"], candidate_ids,
                 cached["resolved_symbol_id"], cached["resolution_strategy"],
                 cached["provenance"], float(cached["confidence"]), generation,
-                json.loads(cached["metadata"]),
+                self._reference_metadata(json.loads(cached["metadata"]), metadata_cache),
             ), True
-        candidate_ids = sorted(node.id for node in candidates if node.id != source.id)
+        candidate_ids = self._candidate_ids(candidates, source.id, candidate_cache, singleton_cache)
         if selected is not None and selected.id == source.id:
             selected = None
-            candidate_ids = []
+            candidate_ids = _EMPTY_CANDIDATES
         status = "resolved" if selected else ("ambiguous" if candidate_ids else "unresolved")
         provenance = strategy if status == "resolved" else "tree_sitter_syntax"
         return RawReference(
@@ -462,7 +555,7 @@ class ReferenceResolver:
             target_module, start_line, end_line, status, candidate_ids,
             selected.id if selected else None, strategy, provenance,
             confidence if selected else 0.0, generation,
-            {"call_kind_version": CALL_KIND_VERSION, **(metadata or {})},
+            self._reference_metadata(metadata, metadata_cache),
         ), False
 
     @staticmethod
