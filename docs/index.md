@@ -3,6 +3,9 @@
 | 文档 | 内容 |
 |---|---|
 | [../README.md](../README.md) | 主入口（15 节） |
+| [releases/v1.9.0.md](releases/v1.9.0.md) | 1.9.0 简明手册，含源码安装、建图、执行证据查询与升级 |
+| [../RELEASE_NOTES.md](../RELEASE_NOTES.md) | 1.9.0 版本说明、验证范围及已知限制 |
+| [../CHANGELOG.md](../CHANGELOG.md) | 版本变更记录 |
 | [releases/v1.9.0-rc.md](releases/v1.9.0-rc.md) | 1.9.0 开发预览、升级和执行扩展使用指南 |
 | [architecture.md](architecture.md) | 分层架构与 1.8.0 变更面 |
 | [graph-data-model.md](graph-data-model.md) | 数据模型与三态引用 |

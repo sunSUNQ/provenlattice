@@ -2,18 +2,24 @@
 
 一个面向代码与工程知识的溯源感知知识图谱（provenance-aware code & engineering-knowledge graph）研究核心。它从真实代码仓中提取确定性的版本化关系事实，并提供符号、定义、调用关系、证据链与缺陷查询能力，供人类开发者和 Agent 消费。
 
-> 版本状态：当前 `main` 已声明 **1.8.0**（`pyproject.toml`）；tag 与 Release 由 Owner 决定。
+> 源码版本 **1.9.0** · [简明手册](docs/releases/v1.9.0.md) · [版本说明](RELEASE_NOTES.md) · [变更记录](CHANGELOG.md)
 > 详细技术文档见 [docs/index.md](docs/index.md)。
 
 ## 1. Project Overview
 
 - **确定性事实生产**：同一输入产生字节稳定的图谱输出（CodeGraph 政策的核心红线）。
-- **三语言解析**：C / C++ / Java / Python 的语法级事实提取（tree-sitter）。
+- **语法解析**：C / C++ / Java / Python 的语法级事实提取（tree-sitter）。
 - **可验证的质量**：resolved/ambiguous/unresolved 三分状态；无证据不猜测；未知显式 unresolved。
 - **增量维护**：无变更快返、定向局部写入、版本门自动缓存升级。
 - **证据消费接口**：E-CODE/E-DOC/E-CALL/E-DEP/E-XLINK/E-DEFECT 证据 ID 体系与查询接口。
 
-## 2. What's New in 1.8.0
+## 2. What's New in 1.9.0
+
+- **基础图谱**保留有源码依据的跨语言调用，排除仅凭同名建立的错误 `CALLS`。升级旧库后，请重新生成受影响的查询结果、切片和证据包。
+- **可选执行扩展**从 C/C++ 和 Java 的执行点追踪仓库内 Python 或 Shell 脚本。构建时加 `--build-execution`，读取时加 `--include-execution`，两者默认关闭。执行证据与基础 `CALLS` 分开保存。
+- **大规模建图**减少了 Resolver 处理候选和引用时的重复内存占用。实际资源需求取决于仓库规模和代码结构。
+
+### 1.8.0 历史改进
 
 1.8.0 聚焦「图谱事实质量修复」与「增量写路径」，共五项已落地改进：
 
@@ -55,7 +61,7 @@
 ## 6. Incremental Update
 
 - **快返**：无变更时零图加载（解析缓存按源哈希复用）。
-- **版本门**：`PARSER_FACTS_VERSION`（当前 6）与 `CALL_KIND_VERSION`（当前 4）双版本聚合比对；不一致自动全量重解析升级缓存，无需人工重建。
+- **版本门**：`PARSER_FACTS_VERSION`（当前 6）与 `CALL_KIND_VERSION`（当前 5）双版本聚合比对；不一致自动全量重解析升级缓存，无需人工重建。
 - **写路径**：changed 更新走定向 DELETE/UPSERT（`apply_local_update`）；差异集超过阈值（0.5）或异常时安全降级到全量写入。
 - **正确性**：增量结果与独立全量构建逐表一致（parity 为强制验收）。
 
@@ -64,40 +70,32 @@
 ## 7. Installation
 
 ```bash
-pip install provenlattice
+# 在 1.9.0 源码根目录，使用已激活的 Python 3.11+ 虚拟环境
+python -m pip install .
+python -m pip check
+provenlattice --help
 ```
 
-要求 Python ≥ 3.11；依赖 tree-sitter（C/C++/Java/Python 语法）。开发安装：`pip install -e .`。
+安装步骤及版本核对见[简明手册](docs/releases/v1.9.0.md)。
 
 ## 8. Quick Start
 
 ```bash
-# 1. 构建基础图谱
-provenlattice index /path/to/repo
+# 在同一工作目录执行，将 repo 换成待分析的源码目录
+provenlattice index repo --database graph.db
+provenlattice status --database graph.db --json
+provenlattice update repo --database graph.db
 
-# 2. 增量更新（代码变更后）
-provenlattice update /path/to/repo
-
-# 3. 符号与定义
-provenlattice symbol "Foo::bar"
-provenlattice definition "Foo::bar"
-
-# 4. 调用关系
-provenlattice callers "Foo::bar"
-provenlattice callees "Foo::bar"
-
-# 5. 缺陷查询
-provenlattice defect /path/to/repo --query race_condition
-
-# 6. 并发图谱 Profile（按 scope 物化并发语义事实）
-provenlattice concurrency-profile /path/to/repo --scope ...
+# 可选：单独构建包含执行证据的图谱并查询
+provenlattice index repo --database exec.db --build-execution
+provenlattice execution repo --database exec.db --include-execution --json
 ```
 
-完整命令列表以 `provenlattice --help` 为准（35 个命令）。
+命令与参数见 `provenlattice --help` 和各子命令的 `--help`。
 
 ## 9. Query Interface
 
-主要接口（`provenlattice.query.GraphQuery`）：`find_symbol`、`get_definition`、`get_callers`、`get_callees`、`get_references`、`get_raw_references`（有界）、`get_call_semantics`、`explain_symbol`、`task_context`、`trace_evidence` 等 26 个方法。详见 [docs/query-api.md](docs/query-api.md)。
+主要接口（`provenlattice.query.GraphQuery`）：`find_symbol`、`get_definition`、`get_callers`、`get_callees`、`get_references`、`get_raw_references`（有界）、`get_call_semantics`、`explain_symbol`、`task_context`、`trace_evidence`、`get_execution` 等方法。详见 [docs/query-api.md](docs/query-api.md)。
 
 ## 10. Configuration
 
@@ -119,9 +117,9 @@ provenlattice concurrency-profile /path/to/repo --scope ...
 
 ## 12. Compatibility & Migration
 
-- 旧索引可读；升级在首次 `update` 时自动完成（缓存版本门）。
+- 旧调用语义的索引可能阻止普通查询。先备份，再用 `status` 检查副本并执行 `update` 升级，或从源码重新建图。
 - `PARSER_FACTS_VERSION` 历史：2→3（E3）→4（A1）→5（R1）→6（A1 位置修复）。
-- 回滚：revert 代码 + 版本号回退 + 全量重建；写路径可经降级杆（阈值置 0）恒走全量。
+- 回滚时配对恢复原软件和原数据库备份。详见 [1.9.0 升级步骤](docs/releases/v1.9.0.md#升级旧图谱)。
 
 详见 [docs/migration-1.8.0.md](docs/migration-1.8.0.md)。
 
@@ -140,6 +138,8 @@ provenlattice concurrency-profile /path/to/repo --scope ...
 - 未来版本的能力以 Owner 决策为准；本文件不承诺时间表。
 
 ## 历史版本能力说明（v1.6 / v1.7，保留原文）
+
+> 下文直至第 15 节之前的版本号、分支和验证结果均为当时的历史记录。当前使用方法见 [1.9.0 简明手册](docs/releases/v1.9.0.md)。
 
 > 以下章节为历史版本能力说明，自 1.7.0 README 原文一字不改保留。
 
