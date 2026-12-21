@@ -123,8 +123,8 @@ class CrossLanguageCallsTests(unittest.TestCase):
             "caller.c": "void run(void) { foreign(); }",
             "target.cpp": "void foreign() {}",
         })
-        self.assertEqual(CALL_KIND_VERSION, 5)
-        for version in (4, CALL_KIND_VERSION):
+        self.assertEqual(CALL_KIND_VERSION, 6)
+        for version in (5, CALL_KIND_VERSION):
             with self.subTest(version=version), closing(sqlite3.connect(self.db)) as db:
                 target, = db.execute("SELECT id FROM nodes WHERE name='foreign'").fetchone()
                 db.execute(

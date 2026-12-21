@@ -12,7 +12,8 @@ from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
 # Bump when reference metadata semantics change: cached rows whose metadata
 # lacks the current version are re-resolved so full and incremental index
 # runs converge on identical classification.
-CALL_KIND_VERSION = 5
+# 6: S2 #190 — production call sites no longer bind test-code candidates.
+CALL_KIND_VERSION = 6
 
 # Reference syntaxes that can only ever bind to a type-shaped target. Emitted
 # by the Java extractor (type usages and `new` constructions); no other
@@ -602,18 +603,22 @@ class ReferenceResolver:
             # must not bind a C function named `m`, and only the static imports
             # of this name are candidates.
             return (
-                self._static_import_candidates(
-                    parsed_file, source_module, target, short, by_qualified),
+                self._visible_candidates(
+                    self._static_import_candidates(
+                        parsed_file, source_module, target, short, by_qualified),
+                    source),
                 None, "static_import_collision", 0.0,
             )
-        qualified_candidates = by_qualified.get(target, [])
+        qualified_candidates = self._visible_candidates(
+            by_qualified.get(target, []), source)
         if qualified_candidates:
             selected = self._select_candidate(qualified_candidates)
             return qualified_candidates, selected, "qualified_name_resolution", 0.99 if selected else 0.0
         if reference.target_module:
             module = self._absolute_module(source_module, reference.target_module)
             qualified = ".".join(part for part in (module, target) if part)
-            candidates = by_qualified.get(qualified, [])
+            candidates = self._visible_candidates(
+                by_qualified.get(qualified, []), source)
             if candidates:
                 selected = self._select_candidate(candidates)
                 return candidates, selected, "import_resolution", 1.0 if selected else 0.0
@@ -628,12 +633,14 @@ class ReferenceResolver:
             if local == target or local == short:
                 module = self._absolute_module(source_module, imported.module)
                 imported_candidates.extend(by_qualified.get(f"{module}.{imported.target}", []))
-        imported_candidates = list({candidate.id: candidate for candidate in imported_candidates}.values())
+        imported_candidates = self._visible_candidates(
+            list({candidate.id: candidate for candidate in imported_candidates}.values()),
+            source)
         if len(imported_candidates) == 1:
             return imported_candidates, imported_candidates[0], "unique_imported_symbol_resolution", 0.95
         if len(imported_candidates) > 1:
             return imported_candidates, None, "unique_imported_symbol_resolution", 0.0
-        candidates = by_name.get(short, [])
+        candidates = self._visible_candidates(by_name.get(short, []), source)
         if wants_type_target:
             # Mirror the same-file guard for the bare global-name ladder (P1).
             candidates = [c for c in candidates if c.kind not in _CALLABLE_KINDS]
@@ -663,6 +670,22 @@ class ReferenceResolver:
             module = self._absolute_module(source_module, imported.module)
             candidates.extend(by_qualified.get(f"{module}.{imported.target}", []))
         return list({candidate.id: candidate for candidate in candidates}.values())
+
+    @staticmethod
+    def _visible_candidates(candidates: list[Node], source: Node) -> list[Node]:
+        """Candidates a call site may bind, after the S2 test boundary.
+
+        A production source never binds a symbol classified as test code: a
+        mock/spy definition that shares a production name must not capture a
+        production call. Test sources may still bind production symbols
+        (tests legitimately call production). Missing `is_test` metadata is
+        the old-index state and stays visible for compatibility; rebuilding
+        the graph materializes the marker.
+        """
+        if not candidates or (source.metadata or {}).get("is_test"):
+            return candidates
+        return [candidate for candidate in candidates
+                if not (candidate.metadata or {}).get("is_test")]
 
     @staticmethod
     def _select_candidate(candidates: list[Node]) -> Node | None:

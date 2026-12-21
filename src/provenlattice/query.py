@@ -391,7 +391,10 @@ class GraphQuery:
             "callees" if edge_type == "CALLS" else "references")
         return self._result(result, started, evidence, query_type=direction, anchor=symbol)
 
-    def get_callers(self, symbol: str, *, include_ambiguous: bool = False) -> dict:
+    def get_callers(
+        self, symbol: str, *, include_ambiguous: bool = False,
+        include_test: bool = False,
+    ) -> dict:
         started = time.perf_counter()
         anchor, candidates = self._resolve_candidates(symbol)
         if anchor is None:
@@ -409,8 +412,16 @@ class GraphQuery:
                 else:
                     result = self._group_callers(
                         anchor, group, limitation, started, symbol)
+        if not include_test:
+            self._exclude_test_callers(result)
         if include_ambiguous:
             possible, pc_meta = self._possible_callers_strict(symbol)
+            if not include_test:
+                kept = [item for item in possible if not item.get("caller_is_test")]
+                excluded = len(possible) - len(kept)
+                pc_meta["returned"] = len(kept)
+                pc_meta["test_excluded"] = excluded
+                possible = kept
             result["possible_callers"] = possible
             result["possible_callers_meta"] = pc_meta
         return result
@@ -575,6 +586,38 @@ class GraphQuery:
             and bool(_candidate_symbol_ids(row) & wanted),
         )
 
+
+    @staticmethod
+    def _exclude_test_callers(result: dict) -> None:
+        """Drop test-code callers from a production callers answer (S2 #190).
+
+        Only caller nodes marked `is_test` are removed; a graph indexed before
+        the marker existed has no marker and keeps its legacy answer (rebuild
+        materializes it). Evidence for the removed edges is dropped too, so a
+        production answer does not cite test code.
+        """
+        data = result.get("data") or []
+        excluded = {
+            item["id"] for item in data
+            if (item.get("metadata") or {}).get("is_test")
+        }
+        if not excluded:
+            return
+        result["data"] = [item for item in data if item["id"] not in excluded]
+        evidence = result.get("evidence") or []
+        kept = [item for item in evidence
+                if item.get("source_id") not in excluded]
+        if len(kept) != len(evidence):
+            result["evidence"] = kept
+            result["returned_evidence_ids"] = [
+                item["evidence_id"] for item in kept]
+            result["returned_evidence_count"] = len(kept)
+            result["bundle_size"] = len(json.dumps(kept, ensure_ascii=False))
+        result["test_filter"] = {
+            "include_test": False,
+            "excluded_callers": len(excluded),
+        }
+
     def _possible_callers_strict(
         self, symbol: str, *, max_results: int = 200,
     ) -> tuple[list[dict], dict]:
@@ -668,6 +711,8 @@ class GraphQuery:
                 "caller_symbol_id": row["owner_symbol_id"],
                 "caller_qualified_name": decoded.get("qualified_name", ""),
                 "caller_kind": decoded.get("kind", ""),
+                "caller_is_test": bool((decoded.get("metadata") or {}).get("is_test")),
+                "caller_test_role": (decoded.get("metadata") or {}).get("test_role"),
                 "source_file": file_path,
                 "source_line": row.get("start_line"),
                 "raw_reference_id": row["id"],
