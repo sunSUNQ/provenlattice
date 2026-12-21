@@ -57,7 +57,7 @@ class CallersDeclDefinitionTests(unittest.TestCase):
         self.build({
             "src/api.h": "void timer_fn(int);\n",
             "src/api.c": "void timer_fn(int x) { (void)x; }\n",
-            "src/caller.c": "void callit(void) { timer_fn(1); }\n",
+            "src/caller.c": '#include "api.h"\nvoid callit(void) { timer_fn(1); }\n',
         })
         result = self.callers("timer_fn")
         self.assertEqual([item["qualified_name"] for item in result["data"]],
