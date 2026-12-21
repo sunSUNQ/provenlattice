@@ -13,6 +13,8 @@ from .knowledge import index_knowledge
 from .analysis_query import query_analysis
 from .defect_query import query_defect_candidates
 from .execution_query import query_execution
+from .explorer import OPERATIONS as EXPLORER_OPERATIONS
+from .explorer import explore as run_explorer
 from .orchestrator import AnalysisRequestError, analyze_scope
 from .query import GraphQuery
 from .shard import BuildAwareShardStrategy, DirectoryShardStrategy, StructuralShardStrategy
@@ -33,6 +35,15 @@ def _non_negative_int(value: str) -> int:
     if parsed < 0:
         raise argparse.ArgumentTypeError(f"expected a non-negative integer: {value!r}")
     return parsed
+
+
+def _bool_choice(value: str) -> bool:
+    lowered = value.strip().lower()
+    if lowered in {"true", "1", "yes"}:
+        return True
+    if lowered in {"false", "0", "no"}:
+        return False
+    raise argparse.ArgumentTypeError(f"expected true/false: {value!r}")
 
 
 def _add_analysis_options(command: argparse.ArgumentParser, *, multi_target: bool) -> None:
@@ -116,6 +127,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="return candidates from covered files when the only stale reason is "
              "files_not_covered; uncovered files are reported in coverage.partial_stale. "
              "Default stays fail-closed")
+    explore_cmd = command("explore")
+    explore_cmd.add_argument("repo")
+    explore_cmd.add_argument(
+        "--operation", required=True, choices=EXPLORER_OPERATIONS,
+        help="read-only Explorer operation (no SQL accepted)")
+    explore_cmd.add_argument("--name")
+    explore_cmd.add_argument("--qualified-name")
+    explore_cmd.add_argument("--kind")
+    explore_cmd.add_argument("--anchor")
+    explore_cmd.add_argument("--direction", choices=("in", "out", "both"))
+    explore_cmd.add_argument("--edge-types", default=None)
+    explore_cmd.add_argument("--depth", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--limit", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--cursor", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--max-hops", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--max-nodes", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--max-edges", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--max-evidence", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--max-symbols", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--max-sections", type=_non_negative_int, default=None)
+    explore_cmd.add_argument("--include-test", action="store_true")
+    explore_cmd.add_argument("--include-ambiguous", action="store_true")
+    explore_cmd.add_argument("--node-kind")
+    explore_cmd.add_argument("--edge-type")
+    explore_cmd.add_argument("--by", choices=("kind", "edge_type", "language", "is_test"))
+    explore_cmd.add_argument("--is-test", type=_bool_choice, default=None)
+    explore_cmd.add_argument("--analysis", default=None)
     concurrency_profile_cmd = command("concurrency-profile")
     concurrency_profile_cmd.add_argument("repo")
     concurrency_profile_cmd.add_argument(
@@ -308,6 +346,23 @@ def _run(args: argparse.Namespace) -> dict:
                 "defect_type": args.type,
                 "category": args.category,
             }
+    if args.command == "explore":
+        params = {
+            key: getattr(args, key)
+            for key in (
+                "name", "qualified_name", "kind", "anchor", "direction",
+                "edge_types", "depth", "limit", "cursor", "max_hops",
+                "max_nodes", "max_edges", "max_evidence", "max_symbols",
+                "max_sections", "node_kind", "edge_type", "by", "is_test",
+                "analysis",
+            )
+            if getattr(args, key, None) is not None
+        }
+        for key in ("include_test", "include_ambiguous"):
+            if getattr(args, key, False):
+                params[key] = True
+        return run_explorer(
+            args.repo, args.operation, database=database, **params)
     if args.command == "concurrency-profile":
         from .concurrency_profile import run_concurrency_profile
         return run_concurrency_profile(
