@@ -418,8 +418,9 @@ class GraphQuery:
             else:
                 anchor, candidates, anchor_test_excluded = (
                     self._prefer_production_anchor(symbol, anchor, candidates))
-                group, limitation, group_test_excluded = (
-                    self._logical_function_group(anchor, candidates))
+                (group, limitation, group_test_excluded,
+                 side_candidates) = self._logical_function_group(
+                     anchor, candidates)
                 test_excluded = anchor_test_excluded + group_test_excluded
                 if len(group) <= 1 and not limitation:
                     result = self._neighbors(symbol, "CALLS", True,
@@ -428,6 +429,11 @@ class GraphQuery:
                     result = self._group_callers(
                         anchor, group, limitation, started, symbol,
                         test_excluded=test_excluded)
+                    exact_id = any(str(row.get("id")) == symbol
+                                   for row in candidates)
+                    if not exact_id and len(group) < side_candidates:
+                        result = self._ambiguous_by_name(
+                            result, anchor, group, candidates)
         if not include_test:
             self._exclude_test_callers(result)
         if include_ambiguous:
@@ -480,7 +486,9 @@ class GraphQuery:
         `symbol:<id>` anchor would otherwise miss. Test code never joins a
         production group and production code never joins a test group
         (#210): a same-named mock or spy is a different function, not a
-        second definition. Returns *(group, limitation, test_excluded)*.
+        second definition. Returns *(group, limitation, test_excluded,
+        side_candidates)*, where `side_candidates` counts the same-side
+        candidates the group was allowed to consider.
         """
         rows = self.view.query(
             "Node", "SELECT * FROM nodes WHERE kind=? AND qualified_name=?",
@@ -502,7 +510,66 @@ class GraphQuery:
                 continue
             kept.append(row)
         group, limitation = logical_function_group(anchor, kept)
-        return group, limitation, excluded
+        return group, limitation, excluded, len(kept)
+
+    @staticmethod
+    def _ambiguous_by_name(result: dict, anchor: dict, group: list[dict],
+                           candidates: list[dict]) -> dict:
+        """A by-name callers query that spans several groups answers nothing.
+
+        The name ladder used to anchor on one deterministic node, so a
+        by-name query silently reported another same-named function's
+        callers (#211). The group coverage is still computed for auditing,
+        but no caller is attributed and `caller_group.target_ambiguous`
+        tells the consumer to re-ask with a `symbol:<id>` anchor; the other
+        same-side anchors are listed in `other_anchors`.
+        """
+        group_ids = {str(node["id"]) for node in group}
+        side = _row_is_test(anchor)
+        others = sorted({
+            str(row.get("id")) for row in candidates
+            if _row_is_test(row) == side and str(row.get("id")) not in group_ids
+        })
+        result["data"] = []
+        result["evidence"] = []
+        result["returned_evidence_ids"] = []
+        result["returned_evidence_count"] = 0
+        result["bundle_size"] = len(json.dumps([], ensure_ascii=False))
+        block = result.setdefault("caller_group", {})
+        block["target_ambiguous"] = True
+        block["other_anchors"] = others
+        return result
+
+    def _unreachable_candidates(self, reference: dict,
+                                candidate_ids: set[str]) -> set[str]:
+        """Candidates a reference provably cannot bind to.
+
+        A C/C++ function with internal linkage (`static`) defined in a
+        source file is invisible to every other translation unit, so it
+        cannot be the target of a call recorded in a different file. A
+        header stays conservative: a static declared in an included header
+        may be visible to the caller.
+        """
+        ids = sorted(candidate_ids)
+        if not ids:
+            return set()
+        nodes = {str(row["id"]): row for row in self.view.by_ids("Node", ids)}
+        reference_file = str(reference.get("file_id") or "")
+        unreachable: set[str] = set()
+        for candidate_id in ids:
+            node = nodes.get(candidate_id)
+            if node is None:
+                continue
+            metadata = _row_metadata(node)
+            if str(metadata.get("linkage") or "") != "internal":
+                continue
+            if str(node.get("file_id") or "") == reference_file:
+                continue
+            relative = str(metadata.get("relative_path") or "").lower()
+            if relative.endswith((".h", ".hh", ".hpp", ".hxx", ".inc")):
+                continue
+            unreachable.add(candidate_id)
+        return unreachable
 
     def _group_callers(
         self, anchor: dict, group: list[dict], limitation: str,
@@ -581,8 +648,14 @@ class GraphQuery:
 
         ambiguous = 0
         skipped = 0
+        unreachable_excluded = 0
         for row in self._ambiguous_group_references(group_ids):
             candidate_ids = _candidate_symbol_ids(row)
+            outside = candidate_ids - set(group_ids)
+            if outside:
+                unreachable = self._unreachable_candidates(row, outside)
+                unreachable_excluded += len(unreachable)
+                candidate_ids = candidate_ids - unreachable
             hits = sorted(candidate_ids & set(group_ids))
             if not hits:
                 continue
@@ -631,6 +704,7 @@ class GraphQuery:
             "ambiguous_references": ambiguous,
             "skipped_ambiguous_references": skipped,
             "test_excluded": test_excluded,
+            "unreachable_candidates_excluded": unreachable_excluded,
         }
         return result
 
