@@ -135,5 +135,20 @@ class PythonMultilineImportTests(unittest.TestCase):
                 self.assertEqual([item.target for item in parsed.imports], expected)
 
 
+
+    def test_wildcard_import_keeps_star_fact(self):
+        """`from a import *` must keep the '*' IMPORTS fact (review CHANGES)."""
+        parsed, _ = parse_python("from a import *\n", "mod.py")
+        self.assertEqual(
+            [(item.target, item.module, item.alias) for item in parsed.imports],
+            [("*", "a", None)],
+        )
+
+    def test_relative_wildcard_import_keeps_star_fact(self):
+        parsed, _ = parse_python("from .mod import *\n", "sub/mod.py")
+        self.assertEqual(
+            [(item.target, item.module, item.alias) for item in parsed.imports],
+            [("*", ".mod", None)],
+        )
 if __name__ == "__main__":
     unittest.main()
