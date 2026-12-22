@@ -33,6 +33,21 @@ def _candidate_symbol_ids(row: dict) -> set[str]:
     return {str(candidate) for candidate in candidates if candidate}
 
 
+def _row_metadata(row: dict) -> dict:
+    """A row's metadata mapping, decoded from JSON text when needed."""
+    metadata = row.get("metadata") or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            metadata = {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _row_is_test(row: dict) -> bool:
+    return bool(_row_metadata(row).get("is_test"))
+
+
 def _raw_name_clause(match: str, value: str) -> tuple[str, tuple]:
     """Case-sensitive SQL clause for the three name-match modes.
 
@@ -292,13 +307,7 @@ class GraphQuery:
 
     @staticmethod
     def _definition_flag(row) -> bool:
-        metadata = row.get("metadata") or {}
-        if isinstance(metadata, str):
-            try:
-                metadata = json.loads(metadata)
-            except ValueError:
-                metadata = {}
-        return bool(metadata.get("definition"))
+        return bool(_row_metadata(row).get("definition"))
 
     def _resolve_candidates(self, symbol: str):
         matches = lambda row: (
@@ -359,9 +368,10 @@ class GraphQuery:
                     for row in sorted(definitions, key=lambda row: (row["qualified_name"], row["id"]))]
         return result
 
-    def _neighbors(self, symbol: str, edge_type: str, incoming: bool) -> dict:
+    def _neighbors(self, symbol: str, edge_type: str, incoming: bool,
+                   anchor_row: dict | None = None) -> dict:
         started = time.perf_counter()
-        anchor = self._resolve(symbol)
+        anchor = anchor_row if anchor_row is not None else self._resolve(symbol)
         if not anchor:
             return self._result([], started)
         edge_column, node_column = ("dst_id", "src_id") if incoming else ("src_id", "dst_id")
@@ -406,12 +416,18 @@ class GraphQuery:
             if not c_family:
                 result = self._neighbors(symbol, "CALLS", True)
             else:
-                group, limitation = self._logical_function_group(anchor, candidates)
+                anchor, candidates, anchor_test_excluded = (
+                    self._prefer_production_anchor(symbol, anchor, candidates))
+                group, limitation, group_test_excluded = (
+                    self._logical_function_group(anchor, candidates))
+                test_excluded = anchor_test_excluded + group_test_excluded
                 if len(group) <= 1 and not limitation:
-                    result = self._neighbors(symbol, "CALLS", True)
+                    result = self._neighbors(symbol, "CALLS", True,
+                                             anchor_row=anchor)
                 else:
                     result = self._group_callers(
-                        anchor, group, limitation, started, symbol)
+                        anchor, group, limitation, started, symbol,
+                        test_excluded=test_excluded)
         if not include_test:
             self._exclude_test_callers(result)
         if include_ambiguous:
@@ -426,12 +442,45 @@ class GraphQuery:
             result["possible_callers_meta"] = pc_meta
         return result
 
+    def _prefer_production_anchor(self, symbol: str, anchor: dict,
+                                  candidates: list[dict]):
+        """Never anchor a by-name callers query on a test node (#210).
+
+        An exact `symbol:<id>` request is honoured as-is. Otherwise a test
+        node never wins over a production node that shares the name: a mock
+        or spy is a different function, so the production answer must not be
+        anchored on it. Returns the anchor, the unchanged candidate list and
+        how many test candidates were passed over.
+        """
+        if anchor is None or any(str(row.get("id")) == symbol
+                                 for row in candidates):
+            return anchor, candidates, 0
+        if not _row_is_test(anchor):
+            return anchor, candidates, 0
+        production = [row for row in candidates if not _row_is_test(row)]
+        if not production:
+            return anchor, candidates, 0
+        chosen = min(production, key=lambda row: (
+            0 if row.get("qualified_name") == symbol else 1,
+            row.get("qualified_name"), row.get("id")))
+        functions = [row for row in production
+                     if row.get("kind") in {"Function", "Method"}]
+        definitions = [row for row in functions if self._definition_flag(row)]
+        declarations = [row for row in functions
+                        if not self._definition_flag(row)]
+        if len(definitions) == 1 and declarations:
+            chosen = definitions[0]
+        return chosen, candidates, len(candidates) - len(production)
+
     def _logical_function_group(self, anchor: dict, candidates: list[dict]):
         """The C/C++ decl/def group the callers anchor belongs to (#189).
 
         Candidates from the symbol ladder cover the requested name; the
         qualified-name query adds the declaration/definition siblings that a
-        `symbol:<id>` anchor would otherwise miss.
+        `symbol:<id>` anchor would otherwise miss. Test code never joins a
+        production group and production code never joins a test group
+        (#210): a same-named mock or spy is a different function, not a
+        second definition. Returns *(group, limitation, test_excluded)*.
         """
         rows = self.view.query(
             "Node", "SELECT * FROM nodes WHERE kind=? AND qualified_name=?",
@@ -439,11 +488,25 @@ class GraphQuery:
             lambda row: row.get("kind") == anchor.get("kind")
             and row.get("qualified_name") == anchor.get("qualified_name"),
         )
-        return logical_function_group(anchor, [*candidates, *rows])
+        side = _row_is_test(anchor)
+        kept: list[dict] = []
+        seen: set[str] = set()
+        excluded = 0
+        for row in (*candidates, *rows):
+            row_id = str(row.get("id"))
+            if row_id in seen:
+                continue
+            seen.add(row_id)
+            if _row_is_test(row) != side:
+                excluded += 1
+                continue
+            kept.append(row)
+        group, limitation = logical_function_group(anchor, kept)
+        return group, limitation, excluded
 
     def _group_callers(
         self, anchor: dict, group: list[dict], limitation: str,
-        started: float, symbol: str,
+        started: float, symbol: str, *, test_excluded: int = 0,
     ) -> dict:
         """Callers of every safe declaration/definition member, deduplicated.
 
@@ -567,6 +630,7 @@ class GraphQuery:
             "limitation": limitation or None,
             "ambiguous_references": ambiguous,
             "skipped_ambiguous_references": skipped,
+            "test_excluded": test_excluded,
         }
         return result
 
