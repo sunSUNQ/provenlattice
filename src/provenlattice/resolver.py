@@ -13,7 +13,7 @@ from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
 # lacks the current version are re-resolved so full and incremental index
 # runs converge on identical classification.
 # 6: S2 #190 — production call sites no longer bind test-code candidates.
-CALL_KIND_VERSION = 6
+CALL_KIND_VERSION = 7
 
 # Reference syntaxes that can only ever bind to a type-shaped target. Emitted
 # by the Java extractor (type usages and `new` constructions); no other
@@ -585,6 +585,7 @@ class ReferenceResolver:
         if receiver_unsafe:
             metadata = reference.metadata or {}
             metadata.setdefault("demote_reason", "receiver_type_unknown")
+        test_only: list[Node] = []
         same_file = [candidate for candidate in by_name.get(short, []) if candidate.file_id == source.file_id]
         if wants_type_target:
             # A type usage or `new` construction can only bind to a type node;
@@ -602,23 +603,28 @@ class ReferenceResolver:
             # same-file member exists does the collision take over: a bare `m`
             # must not bind a C function named `m`, and only the static imports
             # of this name are candidates.
-            return (
-                self._visible_candidates(
-                    self._static_import_candidates(
-                        parsed_file, source_module, target, short, by_qualified),
-                    source),
-                None, "static_import_collision", 0.0,
-            )
-        qualified_candidates = self._visible_candidates(
+            collision, collision_hidden = self._split_test_candidates(
+                self._static_import_candidates(
+                    parsed_file, source_module, target, short, by_qualified),
+                source)
+            if collision_hidden and not test_only:
+                test_only = collision_hidden
+            if collision:
+                return collision, None, "static_import_collision", 0.0
+        qualified_candidates, qualified_hidden = self._split_test_candidates(
             by_qualified.get(target, []), source)
+        if qualified_hidden and not test_only:
+            test_only = qualified_hidden
         if qualified_candidates:
             selected = self._select_candidate(qualified_candidates)
             return qualified_candidates, selected, "qualified_name_resolution", 0.99 if selected else 0.0
         if reference.target_module:
             module = self._absolute_module(source_module, reference.target_module)
             qualified = ".".join(part for part in (module, target) if part)
-            candidates = self._visible_candidates(
+            candidates, import_hidden = self._split_test_candidates(
                 by_qualified.get(qualified, []), source)
+            if import_hidden and not test_only:
+                test_only = import_hidden
             if candidates:
                 selected = self._select_candidate(candidates)
                 return candidates, selected, "import_resolution", 1.0 if selected else 0.0
@@ -633,14 +639,19 @@ class ReferenceResolver:
             if local == target or local == short:
                 module = self._absolute_module(source_module, imported.module)
                 imported_candidates.extend(by_qualified.get(f"{module}.{imported.target}", []))
-        imported_candidates = self._visible_candidates(
+        imported_candidates, imported_hidden = self._split_test_candidates(
             list({candidate.id: candidate for candidate in imported_candidates}.values()),
             source)
+        if imported_hidden and not test_only:
+            test_only = imported_hidden
         if len(imported_candidates) == 1:
             return imported_candidates, imported_candidates[0], "unique_imported_symbol_resolution", 0.95
         if len(imported_candidates) > 1:
             return imported_candidates, None, "unique_imported_symbol_resolution", 0.0
-        candidates = self._visible_candidates(by_name.get(short, []), source)
+        candidates, name_hidden = self._split_test_candidates(
+            by_name.get(short, []), source)
+        if name_hidden and not test_only:
+            test_only = name_hidden
         if wants_type_target:
             # Mirror the same-file guard for the bare global-name ladder (P1).
             candidates = [c for c in candidates if c.kind not in _CALLABLE_KINDS]
@@ -649,6 +660,11 @@ class ReferenceResolver:
             return candidates, None, "unique_symbol_resolution", 0.0
         if len(candidates) == 1:
             return candidates, candidates[0], "unique_symbol_resolution", 0.75
+        if not candidates and test_only:
+            # #215: every candidate was filtered by the test boundary. Keep
+            # them as ambiguous evidence -- never bound, no edge -- so a
+            # misclassified production file does not lose all of its callers.
+            return test_only, None, "test_candidates_only", 0.0
         return candidates, None, "ambiguous" if candidates else "unresolved", 0.0
 
     def _static_import_candidates(
@@ -682,10 +698,27 @@ class ReferenceResolver:
         the old-index state and stays visible for compatibility; rebuilding
         the graph materializes the marker.
         """
+        return ReferenceResolver._split_test_candidates(candidates, source)[0]
+
+    @staticmethod
+    def _split_test_candidates(candidates: list[Node],
+                               source: Node) -> tuple[list[Node], list[Node]]:
+        """*(bindable, test-only)* candidates for a call site.
+
+        A production source never binds a symbol classified as test code (S2).
+        The filtered-out candidates are returned separately so a reference
+        whose *only* candidates are test code can keep them as ambiguous
+        evidence (#215): a zero-candidate `unresolved` row would silently
+        drop every caller of a misclassified production file. Test sources
+        bind everything, and a missing `is_test` marker is the old-index state.
+        """
         if not candidates or (source.metadata or {}).get("is_test"):
-            return candidates
-        return [candidate for candidate in candidates
-                if not (candidate.metadata or {}).get("is_test")]
+            return candidates, []
+        visible = [candidate for candidate in candidates
+                   if not (candidate.metadata or {}).get("is_test")]
+        hidden = [candidate for candidate in candidates
+                  if (candidate.metadata or {}).get("is_test")]
+        return visible, hidden
 
     @staticmethod
     def _select_candidate(candidates: list[Node]) -> Node | None:
