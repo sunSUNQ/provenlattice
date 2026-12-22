@@ -171,6 +171,11 @@ class PythonExtractor:
                     self._add_import(node, source, module, target, alias, is_from=True)
                 else:
                     self._add_import(node, source, target, target, alias, is_from=False)
+            elif kind == "wildcard_import":
+                # `from a import *` / `from .mod import *`: keep the legal
+                # target='*' IMPORTS fact (review CHANGES on #213).
+                if is_from:
+                    self._add_import(node, source, module, "*", None, is_from=True)
 
     def _call(self, node: Any) -> None:
         target = self.text(node.child_by_field_name("function"))
