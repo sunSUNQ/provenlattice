@@ -185,6 +185,71 @@ class CallersDeclDefinitionTests(unittest.TestCase):
         self.assertNotIn("caller_group", result)
         self.assertIn("edge_metadata", result["data"][0])
 
+    def test_same_name_test_mock_keeps_production_callers(self) -> None:
+        # #210: a same-named mock in tests/ is a different function, not a
+        # second definition of the production one. The production group stays
+        # {declaration, definition} and keeps its production caller.
+        self.build({
+            "include/api.h": "int compute(int);\n",
+            "src/api.c": '#include "api.h"\nint compute(int x) { return x * 2; }\n',
+            "src/main.c": '#include "api.h"\nint main(void) { return compute(3); }\n',
+            "tests/test_api.c": (
+                '#include "api.h"\nint test_run(void) { return compute(1); }\n'
+            ),
+            "tests/mock_api.c": "int compute(int x) { (void)x; return 0; }\n",
+        })
+        result = self.callers("compute")
+        self.assertEqual([item["qualified_name"] for item in result["data"]],
+                         ["main"])
+        group = result["caller_group"]
+        self.assertEqual(len(group["members"]), 2)
+        self.assertIsNone(group["limitation"])
+        self.assertGreaterEqual(group["test_excluded"], 1)
+
+        # Either production end of the group answers the same way.
+        for symbol_id in self.production_node_ids("compute"):
+            by_id = self.callers(symbol_id)
+            self.assertEqual(
+                [item["qualified_name"] for item in by_id["data"]], ["main"])
+
+        # The test caller also names the mock, so it is never attributed to
+        # the production group -- not even with include_test.
+        with_test = self.callers("compute", include_test=True)
+        self.assertEqual([item["qualified_name"] for item in with_test["data"]],
+                         ["main"])
+
+    def test_same_name_test_mock_is_not_merged_into_production_group(self) -> None:
+        self.build({
+            "include/api.h": "int compute(int);\n",
+            "src/api.c": '#include "api.h"\nint compute(int x) { return x * 2; }\n',
+            "src/main.c": '#include "api.h"\nint main(void) { return compute(3); }\n',
+            "tests/mock_api.c": "int compute(int x) { (void)x; return 0; }\n",
+            "tests/test_api.c": (
+                '#include "api.h"\nint test_run(void) { return compute(1); }\n'
+            ),
+        })
+        mock_id = self.mock_node_ids("compute")[0]
+        group = self.callers("compute")["caller_group"]
+        self.assertNotIn(mock_id, group["members"])
+        # The mock keeps its own node; a call that also names the production
+        # function stays fail-closed instead of being attributed to the mock.
+        by_mock = self.callers(mock_id, include_test=True)
+        self.assertEqual(by_mock["data"], [])
+
+    def production_node_ids(self, name: str) -> list[str]:
+        return [node_id for node_id in self.node_ids(name)
+                if not self._is_test_node(node_id)]
+
+    def mock_node_ids(self, name: str) -> list[str]:
+        return [node_id for node_id in self.node_ids(name)
+                if self._is_test_node(node_id)]
+
+    def _is_test_node(self, symbol_id: str) -> bool:
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute(
+                "SELECT metadata FROM nodes WHERE id=?", (symbol_id,)).fetchone()
+        return bool(json.loads(row[0] or "{}").get("is_test"))
+
     def test_deterministic_group_answer(self) -> None:
         self.build({
             "src/api.h": "void timer_fn(int);\n",
