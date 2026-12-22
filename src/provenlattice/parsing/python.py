@@ -125,37 +125,52 @@ class PythonExtractor:
             self._walk(body)
         self.scope.pop()
 
+    def _add_import(self, node: Any, source: str, module: str | None,
+                   target: str, alias: str | None, *, is_from: bool) -> None:
+        if not target:
+            return
+        local = (alias or target) if is_from else (alias or target.split(".")[0])
+        self.import_aliases[local] = (module, target if is_from else None)
+        self.imports.append(
+            ParsedImport(
+                source, target, module, alias,
+                {"start_line": self.line(node), "end_line": self.line(node, end=True)},
+            )
+        )
+
     def _import(self, node: Any) -> None:
-        statement = " ".join(self.text(node).replace("(", " ").replace(")", " ").split())
+        # Parse the CST children directly: parenthesized multi-line `from`
+        # import lists and their trailing commas must not synthesize empty
+        # names (EXP-006/007 P003), and comments/aliases must not corrupt
+        # target/alias/module/position facts.
         source = self.current_symbol() or self.module
-        if statement.startswith("from "):
-            match = re.match(r"from\s+(\S+)\s+import\s+(.+)", statement)
-            if not match:
-                return
-            module, names = match.groups()
-            for item in names.split(","):
-                parts = item.strip().split(" as ", 1)
-                target, alias = parts[0].strip(), parts[1].strip() if len(parts) > 1 else None
-                local = alias or target
-                self.import_aliases[local] = (module, target)
-                self.imports.append(
-                    ParsedImport(
-                        source, target, module, alias,
-                        {"start_line": self.line(node), "end_line": self.line(node, end=True)},
-                    )
-                )
-        elif statement.startswith("import "):
-            for item in statement[7:].split(","):
-                parts = item.strip().split(" as ", 1)
-                module, alias = parts[0].strip(), parts[1].strip() if len(parts) > 1 else None
-                local = alias or module.split(".")[0]
-                self.import_aliases[local] = (module, None)
-                self.imports.append(
-                    ParsedImport(
-                        source, module, module, alias,
-                        {"start_line": self.line(node), "end_line": self.line(node, end=True)},
-                    )
-                )
+        is_from = node.type == "import_from_statement"
+        module: str | None = None
+        module_seen = False
+        for child in node.named_children:
+            kind = child.type
+            if kind == "comment":
+                continue
+            if kind in {"dotted_name", "relative_import"}:
+                text = self.text(child).strip()
+                if is_from and not module_seen:
+                    module = text
+                    module_seen = True
+                    continue
+                if is_from:
+                    self._add_import(node, source, module, text, None, is_from=True)
+                else:
+                    self._add_import(node, source, text, text, None, is_from=False)
+            elif kind == "aliased_import":
+                parts = self.text(child).split(" as ", 1)
+                target = parts[0].strip()
+                alias = parts[1].strip() if len(parts) > 1 else None
+                if not target:
+                    continue
+                if is_from:
+                    self._add_import(node, source, module, target, alias, is_from=True)
+                else:
+                    self._add_import(node, source, target, target, alias, is_from=False)
 
     def _call(self, node: Any) -> None:
         target = self.text(node.child_by_field_name("function"))
