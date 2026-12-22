@@ -166,6 +166,36 @@ class CoreOperationTests(ExplorerBase):
         self.assertTrue(args.include_test)
 
 
+class TestClassificationTests(ExplorerBase):
+    # #212: count / summary read raw storage rows, whose metadata is JSON
+    # text. They must still classify test nodes as test.
+    FIXTURE = {
+        "src/a.c": (
+            "int compute(int x) { return x; }\n"
+            "int main(void) { return compute(1); }\n"
+        ),
+        "tests/mock_a.c": "int compute(int x) { (void)x; return 0; }\n",
+    }
+
+    def test_count_and_summary_classify_test_nodes(self) -> None:
+        test_nodes = self.run_op("count", is_test=True)["data"]["nodes"]
+        production_nodes = self.run_op("count", is_test=False)["data"]["nodes"]
+        self.assertGreater(test_nodes, 0)
+        self.assertGreater(production_nodes, 0)
+        summary = self.run_op("summary", by="is_test")["data"]["counts"]
+        self.assertEqual(summary.get("test"), test_nodes)
+        self.assertEqual(summary.get("production"), production_nodes)
+
+    def test_metadata_text_and_mapping_read_the_same(self) -> None:
+        from provenlattice.explorer import _encoded_metadata, _is_test
+
+        self.assertTrue(_is_test({"metadata": json.dumps({"is_test": True})}))
+        self.assertTrue(_is_test({"metadata": {"is_test": True}}))
+        self.assertFalse(_is_test({"metadata": json.dumps({"is_test": False})}))
+        self.assertEqual(_encoded_metadata({"metadata": "{oops"}), {})
+        self.assertFalse(_is_test({"metadata": "{oops"}))
+
+
 class DependencyIntegrationTests(ExplorerBase):
     """S1/S2-specific acceptance exercised only when their facts are present."""
 
