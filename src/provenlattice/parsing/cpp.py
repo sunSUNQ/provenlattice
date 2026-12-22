@@ -368,8 +368,14 @@ class CppExtractor:
         path = self.text(node.child_by_field_name("path")) or self.text(node)
         path = path.removeprefix("#include").strip().strip('<>"')
         if path:
+            # Inclusive end_line belongs to the last content byte, not to a
+            # trailing newline the CST includes at EOF (EXP-006/007 P004).
+            end_byte = node.end_byte
+            if end_byte > node.start_byte and self.source[end_byte - 1:end_byte] in (b"\n", b"\r"):
+                end_byte -= 1
+            end_line = bisect_right(self.line_starts, end_byte)
             self.imports.append(ParsedImport(self.owner(), path, path,
-                                             metadata={"start_line": self.line(node), "end_line": self.line(node, end=True),
+                                             metadata={"start_line": self.line(node), "end_line": end_line,
                                                       "syntax": "preproc_include"}))
 
     def _call(self, node: Any) -> None:
