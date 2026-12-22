@@ -136,7 +136,18 @@ def _paginate(items: list, *, limit: int, cursor: int) -> dict:
 
 
 def _encoded_metadata(row: Mapping[str, Any]) -> dict:
+    """A row's metadata mapping, decoded from JSON text when needed.
+
+    Storage rows (`view.all`) carry `metadata` as JSON text while decoded
+    rows carry a mapping; both must read the same, otherwise every raw row
+    looks unmarked (#212). Undecodable text fails closed to `{}`.
+    """
     metadata = row.get("metadata") or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except (TypeError, ValueError):
+            return {}
     return metadata if isinstance(metadata, dict) else {}
 
 
