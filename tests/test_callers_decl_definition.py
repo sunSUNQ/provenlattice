@@ -140,11 +140,11 @@ class CallersDeclDefinitionTests(unittest.TestCase):
             ),
         })
         by_name = self.callers("helper")
-        # The name ladder picks one deterministic static anchor; only that
-        # translation unit's caller may be attributed to it.
-        local = [item["qualified_name"] for item in by_name["data"]]
-        self.assertEqual(len(local), 1)
-        self.assertIn(local[0], {"use_a", "use_b"})
+        # #211: a by-name query that spans two incompatible groups answers
+        # nothing and says so, instead of silently anchoring on one of them.
+        self.assertEqual(by_name["data"], [])
+        self.assertTrue(by_name["caller_group"]["target_ambiguous"])
+        self.assertEqual(len(by_name["caller_group"]["other_anchors"]), 1)
         self.assertIn("linkage_incompatible", by_name["caller_group"]["limitation"])
         names = set()
         for symbol_id in self.node_ids("helper"):
@@ -166,11 +166,17 @@ class CallersDeclDefinitionTests(unittest.TestCase):
             ),
         })
         result = self.callers("cross")
-        self.assertEqual(len(result["data"]), 1)
-        self.assertIn(result["data"][0]["qualified_name"],
-                      {"use_c", "use_cpp"})
+        # #211: two source definitions in different languages are two groups;
+        # a by-name query reports the ambiguity instead of picking one.
+        self.assertEqual(result["data"], [])
+        self.assertTrue(result["caller_group"]["target_ambiguous"])
         self.assertIn("linkage_incompatible",
                       result["caller_group"]["limitation"])
+        by_id = {}
+        for symbol_id in self.node_ids("cross"):
+            by_id[symbol_id] = [
+                item["qualified_name"] for item in self.callers(symbol_id)["data"]]
+        self.assertEqual(sorted(sum(by_id.values(), [])), ["use_c", "use_cpp"])
 
     def test_single_function_keeps_legacy_callers_shape(self) -> None:
         self.build({
@@ -249,6 +255,43 @@ class CallersDeclDefinitionTests(unittest.TestCase):
             row = connection.execute(
                 "SELECT metadata FROM nodes WHERE id=?", (symbol_id,)).fetchone()
         return bool(json.loads(row[0] or "{}").get("is_test"))
+
+    def test_unrelated_static_does_not_hide_external_callers(self) -> None:
+        # #211: a static same-named function in another translation unit
+        # cannot be the target of main.c's call, so it must not make the
+        # external group drop its real caller.
+        self.build({
+            "include/api.h": "int compute(int);\n",
+            "src/api.c": '#include "api.h"\nint compute(int x) { return x * 2; }\n',
+            "src/main.c": '#include "api.h"\nint main(void) { return compute(3); }\n',
+            "src/other.c": (
+                "static int compute(int x) { return x + 1; }\n"
+                "int other_entry(int v) { return compute(v); }\n"
+            ),
+        })
+        for symbol_id in self.production_node_ids("compute"):
+            if self._relative_path(symbol_id) == "src/other.c":
+                continue
+            result = self.callers(symbol_id)
+            self.assertEqual(
+                [item["qualified_name"] for item in result["data"]], ["main"])
+            self.assertGreaterEqual(
+                result["caller_group"]["unreachable_candidates_excluded"], 1)
+        by_name = self.callers("compute")
+        self.assertEqual(by_name["data"], [])
+        self.assertTrue(by_name["caller_group"]["target_ambiguous"])
+        static_id = next(
+            node_id for node_id in self.production_node_ids("compute")
+            if self._relative_path(node_id) == "src/other.c")
+        self.assertEqual(
+            [item["qualified_name"] for item in self.callers(static_id)["data"]],
+            ["other_entry"])
+
+    def _relative_path(self, symbol_id: str) -> str:
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute(
+                "SELECT metadata FROM nodes WHERE id=?", (symbol_id,)).fetchone()
+        return str(json.loads(row[0] or "{}").get("relative_path") or "")
 
     def test_deterministic_group_answer(self) -> None:
         self.build({
