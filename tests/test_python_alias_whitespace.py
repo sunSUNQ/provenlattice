@@ -105,6 +105,7 @@ class AliasWhitespaceGraphTests(unittest.TestCase):
     def _build(self, caller_text: str):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td) / "repo"
+            (root / "a.py").parent.mkdir(parents=True, exist_ok=True)
             (root / "a.py").write_text("def b():\n    pass\n", encoding="utf-8")
             (root / "m.py").write_text("def x():\n    pass\n", encoding="utf-8")
             (root / "caller.py").write_text(caller_text, encoding="utf-8")
@@ -135,11 +136,13 @@ class AliasWhitespaceGraphTests(unittest.TestCase):
             "b()\n"
             "y()\n"
         )
-        # relation layer: both alias calls resolve to the real symbols
+        # relation layer: both alias calls resolve to the real symbols.
+        # `import a as b` keeps the call-site name (raw_name 'b', module 'a');
+        # `from m import x as y` rewrites to the imported name (raw_name 'x').
         by_name = {c["raw_name"]: c for c in calls}
-        self.assertEqual(set(by_name), {"b", "y"})
+        self.assertEqual(set(by_name), {"b", "x"})
         self.assertEqual(by_name["b"]["status"], "resolved")
-        self.assertEqual(by_name["y"]["status"], "resolved")
+        self.assertEqual(by_name["x"]["status"], "resolved")
         self.assertIn("a.b", {c["qualified_name"] for c in calls})
         self.assertIn("m.x", {c["qualified_name"] for c in calls})
         # persistence layer: no raw_name containing the 'as' keyword text
@@ -156,7 +159,7 @@ class AliasWhitespaceGraphTests(unittest.TestCase):
         )
         by_name = {c["raw_name"]: c for c in calls}
         self.assertEqual(by_name["b"]["status"], "resolved")
-        self.assertEqual(by_name["y"]["status"], "resolved")
+        self.assertEqual(by_name["x"]["status"], "resolved")
 
 
 if __name__ == "__main__":

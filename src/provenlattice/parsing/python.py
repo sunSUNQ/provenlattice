@@ -162,9 +162,13 @@ class PythonExtractor:
                 else:
                     self._add_import(node, source, text, text, None, is_from=False)
             elif kind == "aliased_import":
-                parts = self.text(child).split(" as ", 1)
-                target = parts[0].strip()
-                alias = parts[1].strip() if len(parts) > 1 else None
+                # Structured fields (name/alias) instead of text splitting:
+                # legal TAB/space/mixed separators must keep alias facts
+                # (REG-001 / #219).
+                name_node = child.child_by_field_name("name")
+                alias_node = child.child_by_field_name("alias")
+                target = self.text(name_node).strip() if name_node else ""
+                alias = self.text(alias_node).strip() if alias_node else None
                 if not target:
                     continue
                 if is_from:
