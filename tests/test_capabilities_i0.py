@@ -25,6 +25,7 @@ from provenlattice.analysis import (
     selectable_features,
 )
 from provenlattice.analysis_query import query_analysis
+from provenlattice.defect import QUERY_NAMES
 from provenlattice.defect_query import query_defect_candidates
 from provenlattice.graph import full_index
 from provenlattice.orchestrator import AnalysisRequestError, analyze_scope
@@ -58,7 +59,8 @@ class CapabilityContractTests(unittest.TestCase):
         self.assertEqual(record["languages"], ("java",))
         # I2A: defect was partially_implemented (two of eight queries);
         # I2B1+overnight: all eight queries are ported (implemented), and
-        # R1-C (issue #65) adds mismatched_free as the ninth.
+        # R1-C (issue #65) adds mismatched_free; the declared query set now
+        # mirrors QUERY_NAMES (15) via the drift-detection assertion above.
         self.assertEqual(
             {feature for feature, record in CAPABILITY_CONTRACT.items()
              if record["status"] == "registered"},
@@ -68,7 +70,12 @@ class CapabilityContractTests(unittest.TestCase):
     def test_defect_capability_is_fully_implemented(self) -> None:
         record = CAPABILITY_CONTRACT["defect"]
         self.assertEqual(record["status"], "implemented")
-        self.assertEqual(len(record["supported_queries"]), 9)
+        # Drift detection: the declared supported_queries must equal the
+        # default-registered QUERY_NAMES set. Either side drifting (a query
+        # added to QUERY_NAMES without the contract, or vice versa) fails CI
+        # instead of relying on a hand-maintained fixed count.
+        self.assertEqual(set(record["supported_queries"]), set(QUERY_NAMES))
+        self.assertEqual(len(record["supported_queries"]), len(QUERY_NAMES))
         self.assertEqual(record["analyzer_ids"], ())
         self.assertTrue(record.get("query_time"))
         self.assertEqual(record["grade"], "local-only, diagnostic")

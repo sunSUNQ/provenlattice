@@ -142,12 +142,11 @@ CAPABILITY_CONTRACT: dict[str, dict] = {
         "grade": "local-only, diagnostic",
     },
     "defect": {
-        # I2A: the defect QUERY layer is delivered for two of the eight
-        # patterns (null_flow, double_free) -- a query-time reader over the
+        # I2A: the defect QUERY layer is a query-time reader over the
         # events/sparse_cfg/sparse_dfg rows, not a materializing analyzer.
-        # The other six patterns stay unported; resolved is an evidence
-        # state, never a Verified Finding, and confidence is the PR
-        # heuristic score.
+        # supported_queries mirrors the default-registered query set
+        # defect.QUERY_NAMES (15); resolved is an evidence state, never a
+        # Verified Finding, and confidence is the PR heuristic score.
         "status": "implemented", "domain": "inspection",
         "languages": ("c", "cpp"),
         "depends_on": ("events", "sparse_cfg", "sparse_dfg"),
@@ -156,7 +155,9 @@ CAPABILITY_CONTRACT: dict[str, dict] = {
         "supported_queries": (
             "resource_lifetime", "lock_order", "race_condition",
             "null_flow", "use_after_free", "double_free", "taint_path",
-            "error_handling", "mismatched_free",
+            "error_handling", "mismatched_free", "integer_overflow",
+            "out_of_bounds_write", "out_of_bounds_read",
+            "uninitialized_use", "invalid_free", "uninitialized_buffer",
         ),
         "query_time": True,
         "grade": "local-only, diagnostic",
