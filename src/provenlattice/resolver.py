@@ -13,7 +13,10 @@ from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
 # lacks the current version are re-resolved so full and incremental index
 # runs converge on identical classification.
 # 6: S2 #190 — production call sites no longer bind test-code candidates.
-CALL_KIND_VERSION = 6
+# 7: issue #225 — local lambda callable identity: a same-scope direct CALLS
+#    now binds the lexically-scoped lambda (local_lambda_resolution) instead
+#    of staying unresolved or binding a same-named global.
+CALL_KIND_VERSION = 7
 
 # Reference syntaxes that can only ever bind to a type-shaped target. Emitted
 # by the Java extractor (type usages and `new` constructions); no other
