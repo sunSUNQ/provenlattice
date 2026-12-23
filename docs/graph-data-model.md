@@ -21,9 +21,28 @@
 
 ## 引用三态
 
-- **resolved**：唯一确定绑定（resolved_symbol_id）。
-- **ambiguous**：多候选（candidate_symbols 保留，不绑定）。
-- **unresolved**：无候选（不猜测）。
+- **resolved**：已确定绑定（resolved_symbol_id 非空）。
+- **ambiguous**：存在候选但未确定绑定（candidate_symbols 保留，不绑定）；**允许单候选**。
+- **unresolved**：无保留候选且未确定绑定（不猜测）。
+
+### 候选数量与绑定确定性
+
+候选数量描述"可能性集合大小"，绑定确定性描述"是否已确定绑定"；二者独立，**单候选 ≠ 确定绑定**。`ambiguous` 的判定条件是"有候选但未选中"，而非"候选数 >= 2"（`resolver.py` 三态判定：`resolved if selected else (ambiguous if candidate_ids else unresolved)`）。
+
+### 单候选 ambiguous 的现有实现路径
+
+1. **语言不兼容降级**：CALLS 语言/链接过滤后剩余 1 个兼容候选仍标 ambiguous（`language_incompatible_demotion`）。
+2. **同文件解析 + receiver 类型未知**：同文件候选存在但 receiver 类型未知时保留候选、永不绑定（P2-A R1）。
+3. **全局阶梯 receiver 类型未知**：全局候选存在但 receiver 类型未知时保留候选、返回 ambiguous。
+4. **同文件候选集剔除 source 自身**：同文件候选集中剔除调用点自身符号后剩余 1 个候选，仍保持 ambiguous（非降级）。
+
+上述路径由 `resolver.py` 实现并被现有测试明确断言为有意行为；单候选 ambiguous 记录不是错误边或产品缺陷。
+
+### 三类概念的区分
+
+- **解析状态**：resolved / ambiguous / unresolved 三态（上述定义）。
+- **候选关系**：`candidate_symbols` 与候选来源（同文件、全局、导入、语言过滤等）。
+- **确定关系**：`resolved_symbol_id` 唯一绑定（仅 resolved 状态持有）。
 
 ## 1.8.0 相关语义
 
