@@ -199,13 +199,21 @@ class TestIsolationAndCallersTests(unittest.TestCase):
                 "FROM raw_references WHERE raw_name='mock_helper' "
                 "AND owner_symbol_id=?",
                 (self.node_id("call_mock"),)).fetchone()
-        self.assertEqual(row[0], "unresolved")
+        # #215: the test candidate is never bound, but it is kept as
+        # ambiguous evidence instead of a zero-candidate unresolved row.
+        self.assertEqual(row[0], "ambiguous")
         self.assertIsNone(row[1])
-        self.assertEqual(json.loads(row[2]), [])
-        # The test mock still owns its own call.
+        self.assertEqual(json.loads(row[2]),
+                         [self.node_id("mock_helper", is_test=True)])
+        # The default callers answer still attributes no production caller to
+        # the mock; the retained candidate is visible with include_ambiguous.
         mock = self.node_id("mock_helper", is_test=True)
         self.assertEqual(
             [item["qualified_name"] for item in self.callers(mock)["data"]], [])
+        self.assertEqual(
+            [item["caller_qualified_name"]
+             for item in self.callers(mock, include_ambiguous=True)["possible_callers"]],
+            ["call_mock"])
 
     def test_production_call_binds_production_not_test_definition(self) -> None:
         with closing(sqlite3.connect(self.database)) as connection:
