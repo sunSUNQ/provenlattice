@@ -160,8 +160,8 @@ class TestGraphMetadataTests(unittest.TestCase):
         self.assertEqual(len(before), 2)  # production + test definitions
 
     def test_versions_advance(self) -> None:
-        self.assertEqual(CALL_KIND_VERSION, 7)
-        self.assertGreaterEqual(PARSER_FACTS_VERSION, 8)
+        self.assertEqual(CALL_KIND_VERSION, 8)
+        self.assertGreaterEqual(PARSER_FACTS_VERSION, 9)
 
 
 class TestIsolationAndCallersTests(unittest.TestCase):

@@ -237,6 +237,17 @@ class CppExtractor:
         declarator = node.child_by_field_name("declarator")
         if declarator is None:
             declarator = next((child for child in node.named_children if "declarator" in child.type), None)
+        # The declared NAME lives in the declarator proper. For a variable
+        # declaration the "declarator" field is the whole init_declarator
+        # (name + initializer); searching that subtree for a function
+        # declarator would descend into the initializer (e.g. a lambda body
+        # containing a most-vexing-parse declaration) and misclassify the
+        # variable as a function (issue #227 / C6). Peel the wrapper first.
+        name_declarator = declarator
+        if declarator is not None and declarator.type == "init_declarator":
+            inner = declarator.child_by_field_name("declarator")
+            if inner is not None:
+                name_declarator = inner
         name = self._declarator_name(declarator)
         if not name:
             return False
@@ -247,10 +258,10 @@ class CppExtractor:
         # Function prototypes (declaration nodes with a function_declarator)
         # keep the full symbol path below.
         if node.type in {"declaration", "field_declaration"} and (
-            self._find_function_declarator(declarator) is None
-            or self._is_function_pointer_declarator(declarator)
+            self._find_function_declarator(name_declarator) is None
+            or self._is_function_pointer_declarator(name_declarator)
         ):
-            if self._is_function_pointer_declarator(declarator):
+            if self._is_function_pointer_declarator(name_declarator):
                 # A function-pointer variable declaration (`int (*fp)(int);`)
                 # declares a callable, not a function.
                 self.local_callables.add(short_name)
@@ -272,7 +283,7 @@ class CppExtractor:
             return True
         qualified = ".".join(part for part in (*(item[0] for item in self.scope), *explicit_scope, short_name) if part)
         kind = "Method" if any(item[1] in {"Class", "Struct"} for item in self.scope) or explicit_scope else "Function"
-        signature = self._signature(declarator, short_name)
+        signature = self._signature(name_declarator, short_name)
         # Linkage is a graph fact the query-time definition follow needs: an
         # external prototype must never be bound to a same-named `static`
         # function in another translation unit (issue-pilot#92 audit). A
@@ -295,12 +306,12 @@ class CppExtractor:
             self.function_names.add(short_name)
         if node.type == "function_definition":
             self.local_callables = set()
-        elif self._is_function_pointer_declarator(declarator):
+        elif self._is_function_pointer_declarator(name_declarator):
             # A function-pointer variable declaration (`int (*fp)(int);` or a
             # callback struct field) declares a callable, not a function.
             self.local_callables.add(short_name)
         if node.type == "function_definition":
-            self._collect_parameter_callables(declarator)
+            self._collect_parameter_callables(name_declarator)
         # E3-M1: push every explicit_scope segment so owner() inside an
         # out-of-line member definition matches the symbol's qualified_name
         # (e.g. `void Foo::bar(){}` body owner == "Foo.bar"). In-line members
@@ -351,26 +362,54 @@ class CppExtractor:
     def _emit_local_lambda(self, short_name: str, value: Any) -> None:
         """Local lambda callable identity, scoped to the enclosing function.
 
-        Issue #225: a C++ local lambda (`auto name = [...](){...}` directly
+        Issue #225/#227: a C++ local lambda (`auto name = [...](){...}` directly
         initialized inside a function body) gets a Symbol-kind callable node
-        whose qualified name embeds its lexical scope (owner().name), so the
-        resolver can bind same-scope direct calls and never leak the identity
-        into unrelated functions. ``Symbol`` is an existing node kind not
-        included in query SYMBOL_KINDS, so global symbol queries stay clean.
+        whose qualified name embeds its lexical scope (owner().name). The
+        resolver's deterministic binding (issue #227) requires structured
+        facts on every identity:
+
+        - ``decl_byte``: the lambda expression's start byte -- the precise
+          declaration position (same-line order uses bytes, C4);
+        - ``scope_start_byte`` / ``scope_end_byte``: the nearest enclosing
+          compound statement's byte range -- the lambda is only visible
+          inside its lexical block (C5);
+        - signature ``lambda@{start_byte}``: a collision-free per-declaration
+          key (two lambdas on one line stay distinct identities, M04).
+
+        The resolver adds the file and enclosing-function constraints (C1/C2)
+        and the bare-identifier call-shape gate (C3). ``Symbol`` is an
+        existing node kind not included in query SYMBOL_KINDS, so global
+        symbol queries stay clean.
         """
         scope = self.owner()
         qualified = f"{scope}.{short_name}" if scope else short_name
         self.local_callables.add(short_name)
+        block = self._enclosing_block(value)
         self.symbols.append(ParsedSymbol(
             "Symbol", short_name, qualified,
             self.line(value), self.line(value, end=True),
-            signature=f"lambda@{self.line(value)}",
+            signature=f"lambda@{value.start_byte}",
             public=False,
             metadata={
                 "syntax": "lambda_expression", "local_lambda": True,
                 "local_scope": scope, "definition": True,
+                "decl_byte": value.start_byte,
+                "scope_start_byte": block.start_byte,
+                "scope_end_byte": block.end_byte,
             },
         ))
+
+    @staticmethod
+    def _enclosing_block(node: Any) -> Any:
+        """The nearest enclosing compound statement, or the node itself.
+
+        A lambda's lexical visibility ends where its block ends (issue #227
+        C5); calls after block exit must never bind the identity.
+        """
+        current = node
+        while current is not None and current.type != "compound_statement":
+            current = current.parent
+        return current if current is not None else node
 
     def _is_function_pointer_declarator(self, declarator: Any | None) -> bool:
         function = self._find_function_declarator(declarator)
@@ -417,13 +456,19 @@ class CppExtractor:
         arguments = self._argument_identifiers(node, function)
         if self.language != "c":
             # A3 classification is a C semantic; other languages keep their
-            # legacy shape so their foundation behavior is unchanged.
+            # legacy callee_shape so the analysis-layer gates stay unchanged.
+            # call_shape is the syntactic shape the resolver's local-lambda
+            # gate (issue #227 C3) reads: only a bare identifier call may
+            # bind a local lambda identity.
             metadata = {"syntax": "call_expression", "call_kind": "direct",
-                        "callee_shape": "legacy"}
+                        "callee_shape": "legacy",
+                        "call_shape": self._call_shape(function),
+                        "call_byte": node.start_byte}
         else:
             call_kind, callee_shape, callee_detail = self._classify_callee(function)
             metadata = {"syntax": "call_expression", "call_kind": call_kind,
-                        "callee_shape": callee_shape, **callee_detail}
+                        "callee_shape": callee_shape, "call_byte": node.start_byte,
+                        **callee_detail}
         if arguments:
             metadata["argument_identifiers"] = arguments
         target = self._normalize(self.text(function)).replace("::", ".")
@@ -434,6 +479,31 @@ class CppExtractor:
         for child in node.named_children:
             if not self.same_node(child, function):
                 self._walk(child)
+
+    @staticmethod
+    def _call_shape(function: Any | None) -> str:
+        """Syntactic shape of a call expression's callee (issue #227 C3).
+
+        Only ``identifier`` is a bare direct call that may bind a local
+        lambda. Qualified / member / pointer forms keep their normal name
+        lookup and must never be captured by short-name matching.
+        """
+        if function is None:
+            return "missing"
+        if function.type == "identifier":
+            return "identifier"
+        if function.type in {"qualified_identifier", "qualified_type_identifier",
+                             "template_function", "namespace_identifier"}:
+            return "qualified"
+        if function.type == "field_expression":
+            return "member"
+        if function.type == "pointer_expression":
+            return "pointer"
+        if function.type == "parenthesized_expression":
+            return "parenthesized"
+        if function.type == "call_expression":
+            return "nested_call"
+        return "complex"
 
     def _classify_callee(self, function: Any | None) -> tuple[str, str, dict]:
         """Syntax-shape classification; indirect is never name-bound later."""
