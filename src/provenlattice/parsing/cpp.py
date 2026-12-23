@@ -254,10 +254,20 @@ class CppExtractor:
                 # A function-pointer variable declaration (`int (*fp)(int);`)
                 # declares a callable, not a function.
                 self.local_callables.add(short_name)
+            inside_function = any(item[1] in {"Function", "Method"} for item in self.scope)
             for child in node.named_children:
                 if child.type == "init_declarator":
                     value = child.child_by_field_name("value")
                     if value is not None:
+                        if inside_function and value.type == "lambda_expression":
+                            # Local lambda (issue #225): a direct lambda
+                            # initializer declares a callable identity that is
+                            # lexically scoped to the enclosing function. R1
+                            # semantics preserved: ordinary variables still
+                            # produce no Function/Method symbol.
+                            child_name = self._declarator_name(
+                                child.child_by_field_name("declarator")) or short_name
+                            self._emit_local_lambda(child_name, value)
                         self._walk(value)
             return True
         qualified = ".".join(part for part in (*(item[0] for item in self.scope), *explicit_scope, short_name) if part)
@@ -337,6 +347,30 @@ class CppExtractor:
             if type_name in self.callable_typedefs or self._is_function_pointer_declarator(
                     parameter.child_by_field_name("declarator")):
                 self.local_callables.add(param_name)
+
+    def _emit_local_lambda(self, short_name: str, value: Any) -> None:
+        """Local lambda callable identity, scoped to the enclosing function.
+
+        Issue #225: a C++ local lambda (`auto name = [...](){...}` directly
+        initialized inside a function body) gets a Symbol-kind callable node
+        whose qualified name embeds its lexical scope (owner().name), so the
+        resolver can bind same-scope direct calls and never leak the identity
+        into unrelated functions. ``Symbol`` is an existing node kind not
+        included in query SYMBOL_KINDS, so global symbol queries stay clean.
+        """
+        scope = self.owner()
+        qualified = f"{scope}.{short_name}" if scope else short_name
+        self.local_callables.add(short_name)
+        self.symbols.append(ParsedSymbol(
+            "Symbol", short_name, qualified,
+            self.line(value), self.line(value, end=True),
+            signature=f"lambda@{self.line(value)}",
+            public=False,
+            metadata={
+                "syntax": "lambda_expression", "local_lambda": True,
+                "local_scope": scope, "definition": True,
+            },
+        ))
 
     def _is_function_pointer_declarator(self, declarator: Any | None) -> bool:
         function = self._find_function_declarator(declarator)
