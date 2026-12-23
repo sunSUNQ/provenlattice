@@ -1,6 +1,6 @@
 """Canonical Evidence IR V2 (Issue #87).
 
-A pure, deterministic transformer that projects the five *file-level*
+A pure, deterministic transformer that projects the six *file-level*
 concurrency fact classes (already produced by the graph, but never before
 projected into the skill-facing evidence interface) into a typed, versioned IR.
 
