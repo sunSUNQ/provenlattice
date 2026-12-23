@@ -9,7 +9,7 @@
 
 - **确定性事实生产**：同一输入产生字节稳定的图谱输出（CodeGraph 政策的核心红线）。
 - **语法解析**：C / C++ / Java / Python 的语法级事实提取（tree-sitter）。
-- **可验证的质量**：resolved/ambiguous/unresolved 三分状态；无证据不猜测；未知显式 unresolved。
+- **可验证的质量**：resolved/ambiguous/unresolved 三分状态（ambiguous 允许单候选降级，见 [docs/graph-data-model.md](docs/graph-data-model.md)）；无证据不猜测；未知显式 unresolved。
 - **增量维护**：无变更快返、定向局部写入、版本门自动缓存升级。
 - **证据消费接口**：E-CODE/E-DOC/E-CALL/E-DEP/E-XLINK/E-DEFECT 证据 ID 体系与查询接口。
 
@@ -56,7 +56,7 @@
 
 ## 5. Graph Data Model
 
-节点（nodes）：Repository / Directory / File / Namespace / Class / Struct / Function / Method / Type / Symbol。边（edges）：CONTAINS / DEFINES / CALLS / REFS / DEPENDS / boundary 跨分片边。引用（raw_references）：resolved / ambiguous / unresolved 三分 + 候选集。分片（shards）：按目录策略划分。详见 [docs/graph-data-model.md](docs/graph-data-model.md)。
+节点（nodes）：Repository / Directory / File / Namespace / Class / Struct / Function / Method / Type / Symbol。边（edges）：CONTAINS / DEFINES / CALLS / REFS / DEPENDS / boundary 跨分片边。引用（raw_references）：resolved / ambiguous / unresolved 三分 + 候选集（ambiguous 允许单候选，语义详见 [docs/graph-data-model.md](docs/graph-data-model.md)）。分片（shards）：按目录策略划分。详见 [docs/graph-data-model.md](docs/graph-data-model.md)。
 
 ## 6. Incremental Update
 
