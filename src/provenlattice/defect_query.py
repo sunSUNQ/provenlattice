@@ -36,6 +36,94 @@ UPSTREAM_FEATURES = ("events:cpp", "sparse_cfg:cpp", "sparse_dfg:cpp")
 CAPABILITY_GRADE = "local-only, diagnostic"
 
 
+def _owner_is_test_map(store: Any, owner_ids: set[str]) -> dict[str, bool]:
+    """`is_test` per owner symbol id, read from the graph fact (#216).
+
+    The marker is the S2 classification published on the node; the query layer
+    never re-derives it from a path or a name.
+    """
+    ids = sorted(owner for owner in owner_ids if owner)
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    rows = store.storage.rows(
+        f"SELECT id, metadata FROM nodes WHERE id IN ({placeholders})", tuple(ids))
+    flags: dict[str, bool] = {}
+    for row in rows:
+        metadata = row.get("metadata") or {}
+        if isinstance(metadata, str):
+            try:
+                metadata = json_loads(metadata)
+            except ValueError:
+                metadata = {}
+        flags[str(row["id"])] = bool(
+            metadata.get("is_test") if isinstance(metadata, dict) else False)
+    return flags
+
+
+def _candidate_owner(candidate: Any) -> str:
+    subject = getattr(candidate, "subject", None) or {}
+    return str(subject.get("owner_symbol_id") or "")
+
+
+def _apply_test_boundary(candidates: list, store: Any, *,
+                         include_test: bool) -> tuple[list, dict, dict]:
+    """Drop (or keep and mark) candidates whose owner is test code (#216).
+
+    The filter runs *before* the window cut, so a production budget is not
+    spent on test candidates. Returns the kept candidates, coverage stats and
+    an ``id(candidate) -> is_test`` map for the output marker.
+    """
+    flags = _owner_is_test_map(store, {_candidate_owner(c) for c in candidates})
+    kept: list = []
+    marks: dict[int, bool] = {}
+    excluded = 0
+    unknown = 0
+    total_test = 0
+    for candidate in candidates:
+        owner = _candidate_owner(candidate)
+        if not owner or owner not in flags:
+            unknown += 1
+            is_test = False
+        else:
+            is_test = flags[owner]
+        if is_test:
+            total_test += 1
+            if not include_test:
+                excluded += 1
+                continue
+        kept.append(candidate)
+        marks[id(candidate)] = is_test
+    stats = {
+        "include_test": bool(include_test),
+        "test_candidates_total": total_test,
+        "test_candidates_excluded": excluded,
+        "test_classification_unknown": unknown,
+    }
+    return kept, stats, marks
+
+
+def _filter_mechanism_facts(mechanism_facts: dict, store: Any, *,
+                            include_test: bool) -> dict:
+    """Apply the same boundary to the additive `mechanism_facts` block."""
+    owners: set[str] = set()
+    for items in mechanism_facts.values():
+        for item in items:
+            owners.add(str((item.get("subject") or {}).get("owner_symbol_id") or ""))
+    flags = _owner_is_test_map(store, owners)
+    result: dict = {}
+    for name, items in mechanism_facts.items():
+        kept = []
+        for item in items:
+            owner = str((item.get("subject") or {}).get("owner_symbol_id") or "")
+            is_test = bool(flags.get(owner))
+            if is_test and not include_test:
+                continue
+            kept.append({**item, "is_test": is_test})
+        result[name] = kept
+    return result
+
+
 class RaceFactBundle(TypedDict):
     """One producer-owned fact set shared by race verdict and evidence."""
 
@@ -439,6 +527,7 @@ def query_defect_candidates(
     confidence_gate: float | None = defect.DEFAULT_CONFIDENCE_THRESHOLD,
     suppress_below: bool = True,
     allow_partial: bool = False,
+    include_test: bool = False,
     resolution_version: str = defect.RACE_RESOLUTION_LEGACY,
 ) -> dict:
     """Run the ported defect queries over the cached derived graph.
@@ -755,6 +844,11 @@ def query_defect_candidates(
         # family from owning the window; the limit is *global*, so
         # ``max_candidates`` finally means what its name says instead of
         # "per family, ×8 families".
+        # #216: the test boundary runs before the window cut, so a
+        # production budget is not spent on candidates owned by test code.
+        merged, test_stats, test_marks = _apply_test_boundary(
+            merged, store, include_test=include_test)
+        coverage = {**coverage, **test_stats}
         population_by_family = defect._count_by_key(merged)
         candidates, suppressed, window = _select_window(
             merged, limit=max_candidates, gate=confidence_gate,
@@ -762,6 +856,8 @@ def query_defect_candidates(
         truncated = truncated or window["window_truncated"]
         mechanism_facts = _gate_mechanism_facts(
             mechanism_facts, gate=confidence_gate, suppress_below=suppress_below)
+        mechanism_facts = _filter_mechanism_facts(
+            mechanism_facts, store, include_test=include_test)
 
     with SQLiteStorage(database) as storage:
         generation = storage.current_generation(repo_id)
@@ -778,7 +874,8 @@ def query_defect_candidates(
             ),
         )
         candidate_dict = {**candidate.to_dict(),
-                          "evidence_id": evidence.evidence_id}
+                          "evidence_id": evidence.evidence_id,
+                          "is_test": test_marks.get(id(candidate), False)}
         if candidate.query == defect.RACE_CONDITION and race_facts is not None:
             # P1: the race candidate now exposes its access citations and the
             # shared producer's held-lockset/relations, so evidence_v2's access
