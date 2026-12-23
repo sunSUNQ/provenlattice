@@ -123,6 +123,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-candidates", type=int, default=20,
         help="budget cap: truncation is reported, never hidden as an empty result")
     defect_query_cmd.add_argument(
+        "--include-test", action="store_true",
+        help="keep candidates owned by test code (default: production only; "
+             "every candidate carries an is_test marker either way")
+    defect_query_cmd.add_argument(
         "--allow-partial", action="store_true",
         help="return candidates from covered files when the only stale reason is "
              "files_not_covered; uncovered files are reported in coverage.partial_stale. "
@@ -338,6 +342,7 @@ def _run(args: argparse.Namespace) -> dict:
                 max_hops=args.max_hops, max_paths=args.max_paths,
                 max_candidates=args.max_candidates, database=database,
                 allow_partial=args.allow_partial,
+                include_test=getattr(args, "include_test", False),
             )
         except AnalysisRequestError as error:
             return {
