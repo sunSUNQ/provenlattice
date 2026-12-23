@@ -56,11 +56,11 @@
 
 | 情况 | 进入主指标 | 进入诊断指标 | 分母处理 | 已有评分规则依据 | 历史结果兼容性 |
 |---|---|---|---|---|---|
-| canonical 身份可用且一致（28） | 是（canonical 命中判定） | 是（raw 敏感度行） | 计入 56 评估分母 | EXP-007 canonical 归一化 | 兼容（历史 0.878 同规则） |
-| canonical 与 raw 路径冲突（9） | 是（canonical 身份判定，raw 冲突不否决） | 是（raw/path-only 敏感度行） | 计入 56 评估分母 | EXP-007 canonical + SENSITIVITY_NOT_PRIMARY | 兼容 |
+| canonical 身份可用且一致（28） | 是（canonical 命中判定） | 是（raw 敏感度行） | 纳入 56 条共同参考记录 | EXP-007 canonical 归一化 | 兼容（历史 0.878 同规则） |
+| canonical 与 raw 路径冲突（9） | 是（canonical 身份判定，raw 冲突不否决） | 是（raw/path-only 敏感度行） | 纳入 56 条共同参考记录 | EXP-007 canonical + SENSITIVITY_NOT_PRIMARY | 兼容 |
 | 无 symbol_id（6） | 是（current canonical 计分已恢复：**1 TP / 1 FP / 5 FN**，RECONSTRUCTED） | 是（path 口径 + UNKNOWN；raw 计分 **0 TP / 2 FP / 6 FN**，RECONSTRUCTED） | 六条全部进入 Recall 正例分母（43） | REG-002-C2 恢复 + EXP-006:129 通用规则 | 当前 RESOLVED；**历史逐条计分仍为证据缺口（UNRESOLVED）** |
 | 复合键无法唯一映射 | 合同规则：不作猜测性命中，计入不可映射披露 | 是（披露行） | 按 EXP-007 复合键 56/56 唯一匹配，当前 0 实例 | EXP-007 复合键核验 | 兼容（0 实例） |
-| ABSENT（13） | 是（**11 条 JUSTIFIED_ABSTENTION → TN；2 条 FALSE_RESOLUTION_ON_ABSENT → FP**，DIRECT） | 是 | TN 计入 56 分母（**不进入 Recall 正例分母**）；2 FP 计入 Precision 分母 | EXP-007 排除规则 | 兼容（历史/当前一致） |
+| ABSENT（13） | 是（**11 条 JUSTIFIED_ABSTENTION → TN；2 条 FALSE_RESOLUTION_ON_ABSENT → FP**，DIRECT） | 是 | **TN 仅参与 56 条共同参考记录的样本统计，不进入 Precision、Recall 与 F1 计算**；2 FP 计入 Precision 分母 | EXP-007 排除规则 | 兼容（历史/当前一致） |
 
 ABSENT 的 2 条 FP（FALSE_RESOLUTION_ON_ABSENT，均 CALLS / unique_symbol_resolution）：
 `FQV1-rocksdb-8e526ba5ac0d956a`（`8e526ba5`）、`FQV1-rocksdb-aa505d4616aede0b`（`aa505d46`）；
@@ -90,6 +90,19 @@ ABSENT 的 2 条 FP（FALSE_RESOLUTION_ON_ABSENT，均 CALLS / unique_symbol_res
 - `ecb7a689` 同时贡献 FP 与 FN 的原因：关系级口径"正确目标未命中"
   （EXP-006 FINAL_SUMMARY.md:129），即解析到了错误目标（FP）且正确目标未命中（FN）。
 - raw 口径六条计分 **0 TP / 2 FP / 6 FN**（RECONSTRUCTED，引用 REG-002-C2 逐条恢复证据）。
+
+raw 口径六条计分**逐条**（证据等级：状态列 DIRECT——冻结 `GOLD_COMMON_SCOPE.csv` `current_raw_path_line_state`；归属 RECONSTRUCTED——文档化规则确定性恢复，与冻结总数闭合）：
+
+| 样本（完整 sample_id） | 简称 | current raw 状态 | raw 计分 | 证据等级 |
+|---|---|---|---|---|
+| `FQV1-rocksdb-657008a8ca392740` | `657008a8` | MISSED_RESOLUTION_OPPORTUNITY | FN | DIRECT（状态）+ RECONSTRUCTED（归属） |
+| `FQV1-rocksdb-ec017de0157014f4` | `ec017de0` | MISSED_RESOLUTION_OPPORTUNITY | FN | DIRECT + RECONSTRUCTED |
+| `FQV1-rocksdb-ecb7a6891b617490` | `ecb7a689` | WRONG_TARGET_RESOLUTION | **FP + FN** | DIRECT + RECONSTRUCTED |
+| `FQV1-rocksdb-8b4ca63de7918ec9` | `8b4ca63d` | MISSED_RESOLUTION_OPPORTUNITY | FN | DIRECT + RECONSTRUCTED |
+| `FQV1-rocksdb-7c9c116938584ddb` | `7c9c1169` | WRONG_TARGET_RESOLUTION | **FP + FN** | DIRECT + RECONSTRUCTED |
+| `FQV1-rocksdb-3b90b89381b8d13d` | `3b90b893` | MISSED_RESOLUTION_OPPORTUNITY | FN | DIRECT + RECONSTRUCTED |
+
+合计 **0 TP / 2 FP / 6 FN**（逐条来自冻结状态列，非合计反推）。
 
 ### 计分事实的区分（不得混用）
 
@@ -125,13 +138,15 @@ ABSENT 的 2 条 FP（FALSE_RESOLUTION_ON_ABSENT，均 CALLS / unique_symbol_res
 **TN 不进入 Precision、Recall 与 F1 的计算**（TN 仅计入 56 参考记录总数说明）。
 F1 计算式：**2TP / (2TP + FP + FN)**。
 
-| 口径 | 版本 | TP | FP | FN | Precision 分母（TP+FP） | Recall 分母（TP+FN） | F1 | 状态 |
+| 口径 | 版本 | TP | FP | FN | Precision（TP/分母=TP+FP） | Recall（TP/分母=TP+FN） | F1 | 状态 |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | canonical（主） | historical V0.2 | 36 | 3 | 7 | 36/39 | 36/43 | 0.878049 | MEASURED |
 | canonical（主） | current 1.9.0 | 32 | 3 | 11 | 32/35 | 32/43 | 0.820513 | MEASURED |
 | raw（诊断） | current 1.9.0 | 27 | 8 | 16 | 27/35 | 27/43 | 0.692308 | PARTIAL / SENSITIVITY_NOT_PRIMARY |
 | path-only（敏感度） | current 1.9.0 | 29 | 6 | 14 | 29/35 | 29/43 | 0.74359 | PARTIAL / SENSITIVITY_NOT_PRIMARY |
 
+- 上表 Precision/Recall 列为**指标表达**（TP/分母 的分数形式，如 36/39 = TP 36 ÷ Precision 分母 39）；
+  实际分母：Precision 分母（TP+FP）= 39/35/35；Recall 分母（TP+FN）= 43/43/43。
 - 数据来源与恢复方式：TP/FP/FN 冻结总数取自 `GOLD_SAME_SCOPE_COMPARISON.csv`
   （DIRECT）；逐行算术闭合（TP+FP / TP+FN / F1 计算式）为 RECONSTRUCTED。
 - 保持原始历史指标不变（0.878 / 0.821 / 0.692 为既有观测，不设为强制目标）。
