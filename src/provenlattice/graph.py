@@ -29,7 +29,11 @@ from .storage import SQLiteStorage
 # 7: S2 #190 — File/symbol metadata now carries is_test/test_role/
 #    test_pattern (test-code classification); forces a rebuild so existing
 #    graphs stop silently lacking the marker.
-PARSER_FACTS_VERSION = 7
+# 8: issue #225 — C++ extractor now emits a Symbol-kind node for local
+#    lambdas (local_lambda/local_scope metadata); forces a rebuild so
+#    existing graphs gain the lambda identity instead of reusing stale
+#    parser facts for unchanged files.
+PARSER_FACTS_VERSION = 8
 
 
 class StaleGraphError(RuntimeError):

@@ -13,7 +13,10 @@ from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
 # lacks the current version are re-resolved so full and incremental index
 # runs converge on identical classification.
 # 6: S2 #190 — production call sites no longer bind test-code candidates.
-CALL_KIND_VERSION = 6
+# 7: issue #225 — local lambda callable identity: a same-scope direct CALLS
+#    now binds the lexically-scoped lambda (local_lambda_resolution) instead
+#    of staying unresolved or binding a same-named global.
+CALL_KIND_VERSION = 7
 
 # Reference syntaxes that can only ever bind to a type-shaped target. Emitted
 # by the Java extractor (type usages and `new` constructions); no other
@@ -585,7 +588,30 @@ class ReferenceResolver:
         if receiver_unsafe:
             metadata = reference.metadata or {}
             metadata.setdefault("demote_reason", "receiver_type_unknown")
-        same_file = [candidate for candidate in by_name.get(short, []) if candidate.file_id == source.file_id]
+        # Local lambda identities (issue #225) are lexically scoped to their
+        # declaring function: a same-scope direct call binds the local lambda
+        # before any same-named global, and the identity never enters the
+        # candidates of another function (scope isolation). Multiple
+        # same-scope matches (nested/shadowing) stay ambiguous, never guessed.
+        # Declaration-order guard (L10): a call before the lambda definition
+        # must not bind the later-declared identity -- either a visible outer/
+        # global target wins (normal name lookup) or the call stays unresolved.
+        call_line = reference.start_line
+        local_lambdas = [
+            candidate for candidate in by_name.get(short, [])
+            if (candidate.metadata or {}).get("local_lambda")
+            and (candidate.metadata or {}).get("local_scope") == source.qualified_name
+            and (call_line is None or (candidate.start_line or 0) <= call_line)
+        ]
+        if local_lambdas:
+            if len(local_lambdas) == 1 and not receiver_unsafe:
+                return local_lambdas, local_lambdas[0], "local_lambda_resolution", 0.98
+            return local_lambdas, None, "local_lambda_resolution", 0.0
+        non_local = [
+            candidate for candidate in by_name.get(short, [])
+            if not (candidate.metadata or {}).get("local_lambda")
+        ]
+        same_file = [candidate for candidate in non_local if candidate.file_id == source.file_id]
         if wants_type_target:
             # A type usage or `new` construction can only bind to a type node;
             # a same-file member with the same name must not capture it (P1).
@@ -640,7 +666,7 @@ class ReferenceResolver:
             return imported_candidates, imported_candidates[0], "unique_imported_symbol_resolution", 0.95
         if len(imported_candidates) > 1:
             return imported_candidates, None, "unique_imported_symbol_resolution", 0.0
-        candidates = self._visible_candidates(by_name.get(short, []), source)
+        candidates = self._visible_candidates(non_local, source)
         if wants_type_target:
             # Mirror the same-file guard for the bare global-name ladder (P1).
             candidates = [c for c in candidates if c.kind not in _CALLABLE_KINDS]
