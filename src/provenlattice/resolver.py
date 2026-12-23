@@ -590,10 +590,15 @@ class ReferenceResolver:
         # before any same-named global, and the identity never enters the
         # candidates of another function (scope isolation). Multiple
         # same-scope matches (nested/shadowing) stay ambiguous, never guessed.
+        # Declaration-order guard (L10): a call before the lambda definition
+        # must not bind the later-declared identity -- either a visible outer/
+        # global target wins (normal name lookup) or the call stays unresolved.
+        call_line = reference.start_line
         local_lambdas = [
             candidate for candidate in by_name.get(short, [])
             if (candidate.metadata or {}).get("local_lambda")
             and (candidate.metadata or {}).get("local_scope") == source.qualified_name
+            and (call_line is None or (candidate.start_line or 0) <= call_line)
         ]
         if local_lambdas:
             if len(local_lambdas) == 1 and not receiver_unsafe:
