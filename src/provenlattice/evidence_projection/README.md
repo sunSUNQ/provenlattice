@@ -264,14 +264,39 @@ registered on an independent `Registry()` and never enters the production
 `REGISTRY` or the FactBundle `defect_type` schema enum. Test coverage lives in
 `tests/test_evidence_registry.py`.
 
+### Current production registry (post-#106)
+
+The sections above describe the GATE-0 phase (Issues #78/#79/#83): **two**
+initial defect projectors (`race_condition` / `double_free`). Since then, the
+**Projector Registry expansion (Issue #106)** added five generic concurrency
+defect projectors additively, so the current production registry registers
+**seven** defect projectors:
+
+| Entry | Defect type | Added by |
+| ----- | ----------- | -------- |
+| `analyze_shared_access` | `race_condition` | GATE-0 (#78/#83) |
+| `analyze_double_free` | `double_free` | GATE-0 (#78/#83) |
+| `analyze_lock_order` | `lock_order` | #106 |
+| `analyze_resource_lifetime` | `resource_lifetime` | #106 |
+| `analyze_use_after_free` | `use_after_free` | #106 |
+| `analyze_null_flow` | `null_flow` | #106 |
+| `analyze_mismatched_free` | `mismatched_free` | #106 |
+
+`adapter.py` exposes the seven `analyze_*` entry points and `constants.py`
+carries the seven `ENTRY_DEFECT_TYPE` entries. The GATE-0 historical narrative
+(two initial projectors, the fail-closed registry mechanism) is preserved
+verbatim above as phase history; the current production registry is the
+seven-entry set.
+
 ## Canonical Evidence IR V2 + Skill API V1 (Issues #86, #87)
 
 `skill_api.py` (Issue #86) adds the thin Agent/Skill API facade: a truthful
 `list_skill_capabilities()` manifest plus version-dispatched
 `resolve_evidence(...)`. Issue #87 adds, additively and in parallel to the frozen
 IR V1, the **Canonical Evidence IR V2** (`ir_v2.py` + `ir_v2_source.py`) that
-projects the five file-level concurrency fact classes (already produced by the
-graph, never before projected) into typed Facts and Relations.
+projects the six file-level concurrency fact classes plus the candidate-bound
+`shared_access` fact (seven registered fact types in `ir_v2.FACT_TYPES`, eight
+relation types in `ir_v2.RELATION_TYPES`) into typed Facts and Relations.
 
 ### Version negotiation (decision 2)
 

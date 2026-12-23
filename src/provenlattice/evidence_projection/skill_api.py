@@ -527,7 +527,10 @@ STATUS_SEMANTICS = {
 
 
 # The IR V2 capability catalog (Issue #87). The IR V2 path (``ir_version="2"``)
-# exposes six truthfully-decomposed fact types and eight relation types.
+# exposes seven registered fact types and eight relation types: six
+# file-level fact classes (thread_entry_point / thread_spawn / thread_join /
+# resource_lifetime / may_parallel / held_locks, candidate_id=None) plus one
+# candidate-bound fact class (shared_access), and eight relation types.
 _IR_V2_CATALOG = {
     "fact_types": list(ir_v2.FACT_TYPES),
     "relation_types": list(ir_v2.RELATION_TYPES),
