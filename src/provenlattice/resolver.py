@@ -16,7 +16,7 @@ from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
 # 7: issue #225 — local lambda callable identity: a same-scope direct CALLS
 #    now binds the lexically-scoped lambda (local_lambda_resolution) instead
 #    of staying unresolved or binding a same-named global.
-CALL_KIND_VERSION = 7
+CALL_KIND_VERSION = 8
 
 # Reference syntaxes that can only ever bind to a type-shaped target. Emitted
 # by the Java extractor (type usages and `new` constructions); no other
@@ -588,21 +588,34 @@ class ReferenceResolver:
         if receiver_unsafe:
             metadata = reference.metadata or {}
             metadata.setdefault("demote_reason", "receiver_type_unknown")
-        # Local lambda identities (issue #225) are lexically scoped to their
-        # declaring function: a same-scope direct call binds the local lambda
-        # before any same-named global, and the identity never enters the
-        # candidates of another function (scope isolation). Multiple
-        # same-scope matches (nested/shadowing) stay ambiguous, never guessed.
-        # Declaration-order guard (L10): a call before the lambda definition
-        # must not bind the later-declared identity -- either a visible outer/
-        # global target wins (normal name lookup) or the call stays unresolved.
-        call_line = reference.start_line
-        local_lambdas = [
-            candidate for candidate in by_name.get(short, [])
-            if (candidate.metadata or {}).get("local_lambda")
-            and (candidate.metadata or {}).get("local_scope") == source.qualified_name
-            and (call_line is None or (candidate.start_line or 0) <= call_line)
-        ]
+        # Local lambda identities (issue #225/#227) are lexically scoped:
+        # deterministic binding requires ALL of (unified semantics, no
+        # per-case conditions):
+        #   - same file (C2): never cross into another translation unit;
+        #   - same real enclosing function (C1): local_scope must equal the
+        #     call owner's qualified name (with C2, macro test classes that
+        #     share a class-level name stay isolated per file);
+        #   - bare identifier call only (C3): qualified / member / pointer
+        #     calls keep their normal name lookup and never bind a lambda;
+        #   - declaration strictly before the call, byte-level (C4):
+        #     same-line call-before-declaration stays invisible;
+        #   - call inside the lambda's lexical block range (C5): after block
+        #     exit the identity is invisible and outer/global lookup resumes.
+        # Multiple matches or any missing fact stays conservative (ambiguous
+        # with the local candidates only -- never guessed, never a global).
+        call_meta = reference.metadata or {}
+        call_byte = call_meta.get("call_byte")
+        local_lambdas = []
+        if call_byte is not None and call_meta.get("call_shape") == "identifier":
+            local_lambdas = [
+                candidate for candidate in by_name.get(short, [])
+                if (candidate.metadata or {}).get("local_lambda")
+                and candidate.file_id == source.file_id
+                and (candidate.metadata or {}).get("local_scope") == source.qualified_name
+                and ((candidate.metadata or {}).get("decl_byte") or 0) < call_byte
+                and (candidate.metadata or {}).get("scope_start_byte", -1) <= call_byte
+                and (candidate.metadata or {}).get("scope_end_byte", call_byte) >= call_byte
+            ]
         if local_lambdas:
             if len(local_lambdas) == 1 and not receiver_unsafe:
                 return local_lambdas, local_lambdas[0], "local_lambda_resolution", 0.98

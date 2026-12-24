@@ -33,7 +33,7 @@ from .storage import SQLiteStorage
 #    lambdas (local_lambda/local_scope metadata); forces a rebuild so
 #    existing graphs gain the lambda identity instead of reusing stale
 #    parser facts for unchanged files.
-PARSER_FACTS_VERSION = 8
+PARSER_FACTS_VERSION = 9
 
 
 class StaleGraphError(RuntimeError):

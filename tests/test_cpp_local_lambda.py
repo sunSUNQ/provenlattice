@@ -141,13 +141,23 @@ class LocalLambdaCallableIdentityTests(unittest.TestCase):
         row = self.call("testCase", 9)
         self.assertEqual(row["resolved_qualified_name"], "ns.f.testCase")
 
-    def test_l10_shadowing_inside_one_function_stays_ambiguous(self) -> None:
-        # Two same-name lambdas in the same function: never guessed.
-        for line in (30, 32):
-            with self.subTest(line=line):
-                row = self.call("testCase", line)
-                self.assertEqual(row["status"], "ambiguous")
-                self.assertIsNone(row["resolved_symbol_id"])
+    def test_l10_shadowing_inside_one_function(self) -> None:
+        # Issue #227 lexical-range semantics: inside the inner block both
+        # same-name lambdas are visible -> ambiguous, never guessed; after
+        # the inner block exits, only the outer lambda is in range -> it
+        # resolves (L08 outer-call expectation from the frozen matrix).
+        row = self.call("testCase", 30)
+        self.assertEqual(row["status"], "ambiguous")
+        self.assertIsNone(row["resolved_symbol_id"])
+        row = self.call("testCase", 32)
+        self.assertEqual(row["status"], "resolved")
+        self.assertEqual(row["resolved_qualified_name"], "ns.s.testCase")
+        with closing(sqlite3.connect(self.database)) as con:
+            start_line = con.execute(
+                "SELECT start_line FROM nodes WHERE id=?",
+                (row["resolved_symbol_id"],),
+            ).fetchone()[0]
+        self.assertEqual(start_line, 27)  # the OUTER lambda, not the inner one
 
     def test_l01_l02_l12_ordinary_variables_and_fp_get_no_identity(self) -> None:
         with closing(sqlite3.connect(self.database)) as con:
@@ -169,7 +179,7 @@ class LocalLambdaCallableIdentityTests(unittest.TestCase):
                 "WHERE e.type='CALLS' AND e.dst_id IN "
                 "(SELECT id FROM nodes WHERE kind='Symbol')"
             ).fetchall()
-        self.assertEqual(len(rows), 2)  # f->f.testCase, h->h.testCase (edge id dedupes per src/dst pair)
+        self.assertEqual(len(rows), 3)  # f->f.testCase, h->h.testCase, s->s.testCase outer (edge id dedupes per src/dst pair)
         self.assertTrue(all('"resolution": "local_lambda_resolution"' in r[0] for r in rows))
 
 
