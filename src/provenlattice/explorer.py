@@ -542,18 +542,32 @@ class GraphExplorer:
         is_test = params.get("is_test")
         if is_test is not None and not isinstance(is_test, bool):
             raise ExplorerError("invalid_parameter", "is_test must be a boolean")
+        # #217: no parameter may be silently dropped. `node_kind` and
+        # `is_test` both describe nodes and combine; `edge_type` counts a
+        # different object and an edge carries no test marker, so the
+        # combinations that cannot be answered are rejected.
+        if edge_type and is_test is not None:
+            raise ExplorerError(
+                "invalid_parameter",
+                "edge_type cannot be combined with is_test: an edge carries "
+                "no test marker")
+        if node_kind and edge_type:
+            raise ExplorerError(
+                "invalid_parameter",
+                "node_kind and edge_type are mutually exclusive")
         with self._query() as query:
             counts: dict[str, int] = {}
-            if node_kind:
-                counts["nodes"] = len([
-                    row for row in query.view.query(
+            if node_kind or is_test is not None:
+                if node_kind:
+                    rows = query.view.query(
                         "Node", "SELECT * FROM nodes WHERE kind=?",
                         (node_kind,),
-                        lambda row: row.get("kind") == node_kind)])
-            elif is_test is not None:
-                counts["nodes"] = len([
-                    row for row in query.view.all("Node")
-                    if _is_test(row) is bool(is_test)])
+                        lambda row: row.get("kind") == node_kind)
+                else:
+                    rows = query.view.all("Node")
+                if is_test is not None:
+                    rows = [row for row in rows if _is_test(row) is is_test]
+                counts["nodes"] = len(rows)
             elif edge_type:
                 counts["edges"] = len([
                     row for row in query.view.query(
