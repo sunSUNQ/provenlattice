@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .analysis_query import ANALYSIS_RESPONSE_NODE_LIMIT, query_analysis
+from .context_budget import DEFAULT_CONTEXT_BUDGET, assemble_context
 from .evidence import Evidence, EvidenceBundle, QueryBudget, evidence_id, rank_evidence
 from .graph import StaleGraphError, graph_freshness
 from .orchestrator import AnalysisRequestError as _AnalysisRequestError
@@ -1532,6 +1533,39 @@ class GraphQuery:
             limit=limit, base_commit=commit, index=self._text_index)
         result["graph_generation"] = self.graph_generation
         return result
+
+    def assemble_context(self, candidates: list[dict],
+                         budget_bytes: int = DEFAULT_CONTEXT_BUDGET,
+                         primary_identities: tuple = ()) -> dict:
+        """PL-03 candidate-level context budget assembly (deterministic).
+
+        Enriches graph candidates with their declaration/definition flag from
+        the graph (``definition`` metadata), then delegates to the pure
+        ``context_budget`` module with this session's repository root.
+        """
+        repository = self.storage.repository()
+        repository_row = dict(repository) if repository else {}
+        root = str(repository_row.get("root_path") or "")
+        flags: dict[str, bool] = {}
+        for candidate in candidates:
+            symbol_id = candidate.get("symbol_id")
+            if not symbol_id or symbol_id in flags:
+                continue
+            row = self.storage.row(
+                "SELECT metadata FROM nodes WHERE id=? LIMIT 1", (symbol_id,))
+            if not row:
+                continue
+            metadata = row.get("metadata") or {}
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except (TypeError, ValueError):
+                    metadata = {}
+            flags[symbol_id] = bool(
+                metadata.get("definition")) if isinstance(metadata, dict) else False
+        return assemble_context(candidates, budget_bytes, repo_root=root,
+                                definition_flags=flags,
+                                primary_identities=primary_identities)
 
     def explain_symbol(self, symbol: str, *, max_evidence: int = 20, max_symbols: int = 8,
                        max_edges: int = 12, max_sections: int = 6,

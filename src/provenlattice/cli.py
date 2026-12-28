@@ -282,6 +282,13 @@ def build_parser() -> argparse.ArgumentParser:
     retrieval.add_argument(
         "--identifier", action="append", dest="identifiers", default=[],
         help="explicit identifier (repeatable); probed before derived terms")
+    context_budget = command("context-budget")
+    context_budget.add_argument(
+        "--candidates-file", required=True,
+        help="JSON file with a candidate list (or {\"candidates\": [...]})")
+    context_budget.add_argument(
+        "--budget", type=_non_negative_int, default=6000,
+        help="context budget in bytes (default: 6000)")
     execution = command("execution")
     execution.add_argument("repo", nargs="?", default=".")
     execution.add_argument("--file", default=None)
@@ -447,6 +454,34 @@ def _run(args: argparse.Namespace) -> dict:
         except sqlite3.DatabaseError:
             return {"schema": "pl-01-retrieval-v1", "status": "corrupt",
                     "task_text": args.task_text}
+        return result
+    if args.command == "context-budget":
+        candidates_file = Path(args.candidates_file)
+        if not candidates_file.exists():
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "candidates_file_missing",
+                              "detail": str(candidates_file)}}
+        try:
+            payload = json.loads(candidates_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "candidates_file_invalid", "detail": str(error)}}
+        candidates = payload.get("candidates") if isinstance(payload, dict) else payload
+        if not isinstance(candidates, list):
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "candidates_invalid",
+                              "detail": "expected a list or {\"candidates\": [...]}"}}
+        if not database.exists():
+            return {"schema": "pl-03-context-budget-v1", "status": "not_built"}
+        try:
+            with GraphQuery(database) as query:
+                result = query.assemble_context(candidates, args.budget)
+        except StaleGraphError as error:
+            return {"schema": "pl-03-context-budget-v1", "status": "stale",
+                    "error": {"code": "stale_graph", "detail": str(error),
+                              "freshness": error.freshness}}
+        except sqlite3.DatabaseError:
+            return {"schema": "pl-03-context-budget-v1", "status": "corrupt"}
         return result
     try:
         with GraphQuery(database, allow_stale=args.command == "status") as query:
