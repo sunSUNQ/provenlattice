@@ -30,3 +30,13 @@ where = ["src"]
 [tool.setuptools.package-data]
 "provenlattice.semantics" = ["*.toml", "vocabularies/*.toml"]
 "provenlattice.java_semantic_driver" = ["*.java"]
+# The three public Evidence Projection contract documents are data, not code:
+# an installed wheel/sdist must expose them via importlib.resources, exactly
+# like the semantics vocabularies above. Listed explicitly (never a directory
+# glob) so test-only fixtures under evidence_projection/fixtures stay out of
+# the published distributions.
+"provenlattice.evidence_projection" = [
+    "schema/factbundle_v2_1.schema.json",
+    "schema/evidence_ir_v1.schema.json",
+    "schema/evidence_ir_v2.schema.json",
+]
