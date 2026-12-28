@@ -12,7 +12,9 @@ from .graph import StaleGraphError, graph_freshness
 from .orchestrator import AnalysisRequestError as _AnalysisRequestError
 from .overlay import GraphView
 from .resolver import logical_function_group
+from .retrieval import ALL_MODES, CANDIDATE_CAP, hybrid_retrieve
 from .storage import decode_row
+from .text_index import TextIndex
 
 
 SYMBOL_KINDS = ("Namespace", "Class", "Struct", "Interface", "Function", "Method", "Type")
@@ -1510,6 +1512,26 @@ class GraphQuery:
                                        for item in primary], "truncation": {"truncated": False, "omitted": {},
                                        "max_serialized_chars": 6000}}
         return self._task_context_trim(value)
+
+    def retrieve(self, task_text: str, *, identifiers: list[str] = (),
+                 modes: tuple[str, ...] = ALL_MODES, limit: int = CANDIDATE_CAP,
+                 ) -> dict:
+        """PL-01 task-level hybrid retrieval (deterministic).
+
+        Graph side (identifier/path modes) + local BM25 text side, fused
+        under the frozen RRF k=60 contract.  The session keeps one
+        ``TextIndex`` updated incrementally across calls; the reported index
+        fingerprint/version pins the exact derived index a result was
+        produced from.
+        """
+        _, commit = self._context()
+        if getattr(self, "_text_index", None) is None:
+            self._text_index = TextIndex()
+        result = hybrid_retrieve(
+            self, task_text, identifiers=list(identifiers), modes=modes,
+            limit=limit, base_commit=commit, index=self._text_index)
+        result["graph_generation"] = self.graph_generation
+        return result
 
     def explain_symbol(self, symbol: str, *, max_evidence: int = 20, max_symbols: int = 8,
                        max_edges: int = 12, max_sections: int = 6,
