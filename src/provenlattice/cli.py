@@ -17,6 +17,7 @@ from .explorer import OPERATIONS as EXPLORER_OPERATIONS
 from .explorer import explore as run_explorer
 from .orchestrator import AnalysisRequestError, analyze_scope
 from .query import GraphQuery
+from .retrieval import ALL_MODES
 from .shard import BuildAwareShardStrategy, DirectoryShardStrategy, StructuralShardStrategy
 
 
@@ -34,6 +35,16 @@ def _non_negative_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"expected an integer: {value!r}") from error
     if parsed < 0:
         raise argparse.ArgumentTypeError(f"expected a non-negative integer: {value!r}")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"expected an integer: {value!r}") from error
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer: {value!r}")
     return parsed
 
 
@@ -260,6 +271,17 @@ def build_parser() -> argparse.ArgumentParser:
     task_context = command("task-context")
     task_context.add_argument("symbol")
     task_context.add_argument("--expected-base-commit")
+    retrieval = command("retrieval")
+    retrieval.add_argument("task_text")
+    retrieval.add_argument(
+        "--mode", choices=("all", "identifier", "path", "text"), default="all",
+        help="retrieval modes (default: all three)")
+    retrieval.add_argument(
+        "--limit", type=_positive_int, default=15,
+        help="maximum returned candidates (default: 15)")
+    retrieval.add_argument(
+        "--identifier", action="append", dest="identifiers", default=[],
+        help="explicit identifier (repeatable); probed before derived terms")
     execution = command("execution")
     execution.add_argument("repo", nargs="?", default=".")
     execution.add_argument("--file", default=None)
@@ -403,6 +425,28 @@ def _run(args: argparse.Namespace) -> dict:
         if expected and result.get("status") == "available" and result.get("base_commit") != expected:
             return {"version": "task-context-v0", "status": "stale", "anchor": args.symbol,
                     "expected_base_commit": expected, "actual_base_commit": result.get("base_commit")}
+        return result
+    if args.command == "retrieval":
+        if not database.exists():
+            return {"schema": "pl-01-retrieval-v1", "status": "not_built",
+                    "task_text": args.task_text}
+        try:
+            with GraphQuery(database) as query:
+                result = query.retrieve(
+                    args.task_text,
+                    identifiers=args.identifiers,
+                    modes={"all": ALL_MODES, "identifier": ("identifier",),
+                           "path": ("path",), "text": ("text",)}[args.mode],
+                    limit=args.limit,
+                )
+        except StaleGraphError as error:
+            return {"schema": "pl-01-retrieval-v1", "status": "stale",
+                    "task_text": args.task_text,
+                    "error": {"code": "stale_graph", "detail": str(error),
+                              "freshness": error.freshness}}
+        except sqlite3.DatabaseError:
+            return {"schema": "pl-01-retrieval-v1", "status": "corrupt",
+                    "task_text": args.task_text}
         return result
     try:
         with GraphQuery(database, allow_stale=args.command == "status") as query:
