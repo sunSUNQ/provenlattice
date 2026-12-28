@@ -143,8 +143,9 @@ def run(
 def require_build_frontend() -> None:
     import importlib.util
 
+    spec = importlib.util.find_spec("build")
     check(
-        importlib.util.find_spec("build") is not None,
+        spec is not None and spec.origin is not None,
         "the 'build' frontend is missing; run 'python -m pip install build' first",
     )
 

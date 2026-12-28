@@ -34,15 +34,17 @@ SCRIPT = ROOT / "tests" / "verify_package_resources.py"
 def _tool_python(tmp: Path) -> tuple[Path, str | None]:
     """Return an interpreter that can run the verification script.
 
-    Prefers the current interpreter when ``build`` is importable; otherwise
-    creates a disposable venv and installs the build frontend there.
+    Prefers the current interpreter when the real ``build`` frontend is
+    importable; otherwise creates a disposable venv and installs it there.
+    ``spec.origin`` must be set: a local ``build/`` directory left by an
+    earlier wheel step is only a namespace package and must not be mistaken
+    for the installed frontend.
     """
-    try:
-        import build  # noqa: F401  (probe only)
+    import importlib.util
 
+    spec = importlib.util.find_spec("build")
+    if spec is not None and spec.origin is not None:
         return Path(sys.executable), None
-    except ImportError:
-        pass
 
     venv_dir = tmp / "tool-venv"
     venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(venv_dir)
