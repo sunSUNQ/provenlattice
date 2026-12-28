@@ -4,9 +4,11 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from pprint import pprint
 
+from .context_budget import canonical_serialize
 from .graph import StaleGraphError, full_index
 from .incremental import incremental_update
 from .knowledge import index_knowledge
@@ -476,6 +478,9 @@ def _run(args: argparse.Namespace) -> dict:
         try:
             with GraphQuery(database) as query:
                 result = query.assemble_context(candidates, args.budget)
+        except ValueError as error:
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "invalid_input", "detail": str(error)}}
         except StaleGraphError as error:
             return {"schema": "pl-03-context-budget-v1", "status": "stale",
                     "error": {"code": "stale_graph", "detail": str(error),
@@ -564,6 +569,21 @@ def _run(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     result = run(args)
+    if args.command == "context-budget":
+        # Delivery contract (A1 D6 / ruling A): emit exactly the canonical
+        # bytes the budget accounting measured, followed by one terminal
+        # newline.  The terminal newline is NOT counted in serialized_bytes.
+        # No pretty-printing or outer re-expansion is allowed to inflate the
+        # delivered payload; other commands keep their existing output.
+        payload = canonical_serialize(result) + "\n"
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(payload.encode("utf-8"))
+            buffer.flush()
+        else:
+            sys.stdout.write(payload)
+        return 0
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))
     else:

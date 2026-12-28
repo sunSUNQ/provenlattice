@@ -1536,16 +1536,22 @@ class GraphQuery:
 
     def assemble_context(self, candidates: list[dict],
                          budget_bytes: int = DEFAULT_CONTEXT_BUDGET,
-                         primary_identities: tuple = ()) -> dict:
-        """PL-03 candidate-level context budget assembly (deterministic).
+                         primary_identities: tuple = (),
+                         omitted_cursor: dict | None = None) -> dict:
+        """PL-03 candidate-level context budget assembly (A1 amended contract).
 
-        Enriches graph candidates with their declaration/definition flag from
-        the graph (``definition`` metadata), then delegates to the pure
-        ``context_budget`` module with this session's repository root.
+        Enriches graph candidates with their definite declaration/definition
+        flag from the graph (``definition`` metadata; a missing flag stays
+        unknown - ``None`` - and is never inferred), restricts source reads to
+        the graph ``files`` inventory, and binds the pagination digest to the
+        graph snapshot (base commit).
         """
         repository = self.storage.repository()
         repository_row = dict(repository) if repository else {}
         root = str(repository_row.get("root_path") or "")
+        _, commit = self._context()
+        allowed = [str(row["path"]) for row in self.storage.rows(
+            "SELECT path FROM files ORDER BY path")]
         flags: dict[str, bool] = {}
         for candidate in candidates:
             symbol_id = candidate.get("symbol_id")
@@ -1561,11 +1567,13 @@ class GraphQuery:
                     metadata = json.loads(metadata)
                 except (TypeError, ValueError):
                     metadata = {}
-            flags[symbol_id] = bool(
-                metadata.get("definition")) if isinstance(metadata, dict) else False
-        return assemble_context(candidates, budget_bytes, repo_root=root,
-                                definition_flags=flags,
-                                primary_identities=primary_identities)
+            if isinstance(metadata, dict) and "definition" in metadata:
+                flags[symbol_id] = bool(metadata.get("definition"))
+        return assemble_context(
+            candidates, budget_bytes, repo_root=root,
+            definition_flags=flags, primary_identities=primary_identities,
+            omitted_cursor=omitted_cursor, snapshot=commit,
+            allowed_files=allowed)
 
     def explain_symbol(self, symbol: str, *, max_evidence: int = 20, max_symbols: int = 8,
                        max_edges: int = 12, max_sections: int = 6,
