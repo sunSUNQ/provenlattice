@@ -610,12 +610,18 @@ class ContextBudgetTests(unittest.TestCase):
         self.assertTrue(entries)
         entry = entries[0]
         self.assertEqual(entry["command"], "task-context")
+        # A1 R6 留痕（Owner 裁决：同名符号不得经短名静默绑定）：续查按 symbol_id
+        # 精确定位（query._resolve_candidates 先按 node id 匹配），不再传短名。
+        self.assertEqual(entry["status"], "available")
+        self.assertEqual(entry["args"]["symbol"], symbol_id)
         # parse and run the continuation command against the real CLI contract
         argv = ["task-context", entry["args"]["symbol"], "--database", str(database)]
         parsed = build_parser().parse_args(argv)
         outcome = run(parsed)
         self.assertEqual(outcome["status"], "available")
-        self.assertEqual(outcome["anchor"], "make_stable")
+        self.assertEqual(outcome["anchor"], symbol_id)
+        self.assertEqual(outcome["primary_targets"][0]["symbol_id"], symbol_id)
+        self.assertEqual(outcome["primary_targets"][0]["file"], "src/io.py")
         # the file-candidate recovery path uses only real retrieval arguments
         file_entry = {"command": "retrieval",
                       "args": {"task_text": "src/io.py", "mode": "path"}}

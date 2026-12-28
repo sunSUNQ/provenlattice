@@ -1,6 +1,7 @@
 """Candidate-level context budget control and source slicing (PL-03, A1 amended).
 
-Implements the Owner-approved Contract Amendment A1 (D1-D6) for #230.
+Implements the Owner-approved Contract Amendment A1 (D1-D6) for #230, including
+the R1-R6 defect fixes from the independent CHANGES_REQUIRED review.
 
 Public status enum (D1 / ruling D):
     available | empty | budget_forced_minimal | budget_insufficient
@@ -31,43 +32,73 @@ Byte accounting (D3 / D6):
     canonical byte count of the emitted object.  The CLI delivers exactly
     these canonical bytes followed by one terminal newline; the terminal
     newline is explicitly NOT counted in ``serialized_bytes``.
+    Every normal-path response satisfies ``serialized_bytes <=
+    requested_bytes``: pagination trials and the final envelope are built by
+    the SAME envelope constructor (R1), and the final response is re-checked
+    before it is returned.
 
 Omission accounting (D2):
     ``omitted_count``           candidates not delivered for any reason
     ``omitted_by_budget_count`` candidates not delivered because of budget
-    ``omitted_slice_count``     source slices of retained candidates dropped
-                                because of budget (primary exception, D5)
+    ``omitted_slice_count``     distinct source slices of retained candidates
+                                dropped because of budget (unique slice ids;
+                                a shared omitted slice counts once)
     ``dedup_slice_count``       duplicate slice references collapsed; a
                                 separate statistic, never converted into a
                                 candidate omission count.
     Primary identity never enters the candidate omission lists/counts (D5).
 
-Continuation (D4, ruling B):
+Continuation (D4, ruling B / R6):
     ``continuation = {"entries": [...], "cursor": {...}|null,
     "next_record_minimum_bytes": int|null}``.
-    - ``entries`` carry the primary source recovery command: ``task-context``
-      with ``{"symbol": name}`` for symbol candidates (the same deterministic
-      resolution the retrieval probe used) and ``retrieval`` with
-      ``{"task_text": file, "mode": "path"}`` for file candidates (no symbol
-      id is ever forged) - each matches the real CLI argument contract;
+    - ``entries`` carry the primary source recovery command.  A candidate with
+      a real ``symbol_id`` is recovered BY THAT IDENTITY:
+      ``task-context <symbol_id>`` (``query._resolve_candidates`` matches node
+      ids first) - never by the short name, so same-name symbols in different
+      files/classes cannot be silently mis-bound.  When the caller supplies
+      ``symbol_validity`` and the id is not present in the graph the entry is
+      ``{"status": "unavailable", "reason": "symbol_id_not_found"}``; a
+      file-only candidate uses ``retrieval <file> --mode path``; a candidate
+      with no unique identity is ``{"status": "ambiguous", ...}``.  Available
+      entries carry ``"status": "available"``.
     - ``cursor`` = ``{"offset": int, "input_digest": sha256}`` paginates the
       deterministic omitted-candidate list in INPUT candidate order.  Callers
       pass ``omitted_cursor`` back; a digest or offset mismatch is rejected
-      with ``ValueError`` (fail-closed).  A page never repeats or silently
-      skips entries; when zero further records fit the budget the cursor is
-      withheld (no zero-progress loop) and ``next_record_minimum_bytes``
-      states the minimum budget needed for the next record.
+      with ``ValueError`` (fail-closed).  The digest binds every input that
+      affects assembly, ordering, content, pagination or continuation
+      identity (R5): candidate identity sequence and order, ``entry_source``,
+      effective ``definition_flag``, ``text_windows`` content and positions,
+      delivered slice content digests, ``primary_identities``, budget and
+      snapshot.
+    - ``next_record_minimum_bytes`` (R2) is the smallest budget at which
+      re-issuing the same query (same candidates/snapshot; WITHOUT a cursor)
+      delivers at least one omitted record or the complete content.  It is
+      solved against the real re-assembly at that budget (bounded chain
+      iteration plus a bounded descent), not measured in the old budget's
+      trimming state; ``assemble_context(..., budget=X)`` therefore returns
+      at least one record and never exceeds ``X``.
+    - Cursor validity is bound to the budget: after changing the budget the
+      old cursor is rejected (digest mismatch); re-issue the query without a
+      cursor and paginate from offset 0 under the new budget.
 
-Slices (ruling C/E):
+Slices (ruling C/E / R4):
     Slice id = ``slice:<file>:<start>:<end>:<content-sha8>``: a slice is shared
     only when position AND content are identical; same position with different
-    content yields distinct ids (never silently overwritten).  Slices carry
-    ``start_byte``/``end_byte`` where the file is readable.
-    ``slices_status`` per retained unit: ``included`` / ``omitted_by_budget``
-    / ``unavailable`` (missing file, unreadable, invalid range, or outside the
-    repository scope - never mislabelled as a budget omission).
-    Source reads stay inside ``repo_root`` and, when the caller supplies
-    ``allowed_files`` (the graph ``files`` inventory), only that inventory.
+    content yields distinct ids (never silently overwritten).  A slice with an
+    existing id but different content raises a consistency error.
+    ``start_byte`` is inclusive and ``end_byte`` exclusive, expressed in
+    ORIGINAL-FILE UTF-8 byte coordinates: the byte range always points at the
+    real bytes of the source file (CRLF keeps its 2-byte line terminators in
+    the interior of the slice; the terminator of the LAST slice line is NOT
+    part of the range; a slice's end with no trailing newline is EOF).
+    Line splitting is by ``\\n`` only (a trailing ``\\r`` belongs to the
+    terminator, never to a line's content), so form feeds and other Unicode
+    separators never shift line numbers.  ``slices_status`` per retained unit:
+    ``included`` / ``omitted_by_budget`` / ``unavailable`` (missing file,
+    unreadable, invalid range, or outside the repository scope - never
+    mislabelled as a budget omission).  Source reads stay inside ``repo_root``
+    and, when the caller supplies ``allowed_files`` (the graph ``files``
+    inventory), only that inventory.
 
 Missing ``definition_flag`` is reported as ``null`` (unknown), never inferred
 as a definite declaration state (ruling E).
@@ -99,6 +130,7 @@ STATUS_BUDGET_INSUFFICIENT = "budget_insufficient"
 REASON_BELOW_MINIMUM = "requested_below_minimum_legal_response"
 TOKEN_ESTIMATE_NOTE = "estimate only; actual model tokens depend on the consuming model"
 _FINALIZE_LIMIT = 32
+_CHAIN_LIMIT = 64
 
 
 def canonical_serialize(value) -> str:
@@ -114,7 +146,7 @@ def _normalize_path(path) -> str:
     return (path or "").replace("\\", "/")
 
 
-# -- slices ---------------------------------------------------------------------
+# -- source reading and slices ----------------------------------------------------
 
 def _inside_root(root: Path, relative: str) -> bool:
     """Path confinement: the source read must stay inside the repository."""
@@ -126,25 +158,41 @@ def _inside_root(root: Path, relative: str) -> bool:
     return target == resolved_root or resolved_root in target.parents
 
 
-def _byte_offsets(all_lines: list[str], start: int, end: int) -> tuple[int, int]:
-    before = "\n".join(all_lines[:start - 1])
-    text = "\n".join(all_lines[start - 1:end])
-    start_byte = len((before + ("\n" if before else "")).encode("utf-8"))
-    end_byte = start_byte + len(text.encode("utf-8"))
-    return start_byte, end_byte
+def _read_source(root: Path, relative: str, allowed: set[str] | None
+                 ) -> tuple[list[str], list[int], list[int]] | None:
+    """Read original source bytes within the scope.
 
-
-def _read_lines(root: Path, relative: str, allowed: set[str] | None
-                ) -> list[str] | None:
-    """Read repository source within the scope; ``None`` when unavailable."""
+    Returns ``(contents, starts, ends)``:
+    - ``contents[i]``  text of line i (1-based), trailing ``\\r`` removed;
+    - ``starts[i]``    original-file byte offset of line i's first byte;
+    - ``ends[i]``      original-file byte offset just past line i's content
+                       (exclusive; the line terminator - ``\\n`` or ``\\r\\n`` -
+                       is NOT included, while terminators of interior lines
+                       are accounted with their original byte width).
+    Lines are split on ``\\n`` only.  ``None`` when unavailable.
+    """
     if not relative or not _inside_root(root, relative):
         return None
     if allowed is not None and relative not in allowed:
         return None
     try:
-        return (root / relative).read_text(encoding="utf-8", errors="replace").splitlines()
-    except (OSError, UnicodeError):
+        raw = (root / relative).read_bytes()
+    except OSError:
         return None
+    parts = raw.split(b"\n")
+    if parts and parts[-1] == b"":
+        parts.pop()  # a trailing newline does not create a phantom last line
+    contents: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    offset = 0
+    for part in parts:
+        content = part[:-1] if part.endswith(b"\r") else part
+        starts.append(offset)
+        ends.append(offset + len(content))
+        contents.append(content.decode("utf-8", "replace"))
+        offset += len(part) + 1
+    return contents, starts, ends
 
 
 def _slice_id(file: str, start: int, end: int, lines: list[dict]) -> str:
@@ -158,13 +206,13 @@ def _build_slices(candidate: dict, root: Path | None,
     """Derive bound source slices for one candidate (position + content ids).
 
     Priority: explicit ``text_windows`` (13-line windows produced by PL-01),
-    then the symbol span (60-line bound).  Unavailable source yields ``[]``
-    (the unit is then marked ``slices_status="unavailable"``).
+    then the symbol span (60-line bound).  Byte offsets are original-file
+    UTF-8 coordinates (R4).  Unavailable source yields ``[]``.
     """
     file = _normalize_path(candidate.get("file"))
     if not file or root is None:
         return []
-    disk_lines = _read_lines(root, file, allowed)
+    source = _read_source(root, file, allowed)
     slices: list[dict] = []
     windows = candidate.get("text_windows") or []
     for window in windows:
@@ -181,16 +229,18 @@ def _build_slices(candidate: dict, root: Path | None,
         if start < 1 or end < start:
             continue
         start_byte = end_byte = None
-        if disk_lines is not None and end <= len(disk_lines):
-            start_byte, end_byte = _byte_offsets(disk_lines, start, end)
+        if source is not None and end <= len(source[0]):
+            start_byte = source[1][start - 1]
+            end_byte = source[2][end - 1]
         slices.append({"slice_id": _slice_id(file, start, end, items),
                        "file": file, "start_line": start, "end_line": end,
                        "start_byte": start_byte, "end_byte": end_byte,
                        "source": "text", "lines": items})
     if slices:
         return slices
-    if disk_lines is None:
+    if source is None:
         return []
+    contents, starts, ends = source
     start = candidate.get("start_line")
     end = candidate.get("end_line")
     if start is None or end is None:
@@ -200,16 +250,15 @@ def _build_slices(candidate: dict, root: Path | None,
     except (TypeError, ValueError):
         return []
     start = max(start, 1)
-    end = min(max(end, start), len(disk_lines))
+    end = min(max(end, start), len(contents))
     end = min(end, start + GRAPH_SLICE_MAX_LINES - 1)
     if end < start:
         return []
-    items = [{"n": number, "text": disk_lines[number - 1]}
+    items = [{"n": number, "text": contents[number - 1]}
              for number in range(start, end + 1)]
-    start_byte, end_byte = _byte_offsets(disk_lines, start, end)
     slices.append({"slice_id": _slice_id(file, start, end, items),
                    "file": file, "start_line": start, "end_line": end,
-                   "start_byte": start_byte, "end_byte": end_byte,
+                   "start_byte": starts[start - 1], "end_byte": ends[end - 1],
                    "source": "graph", "lines": items})
     return slices
 
@@ -248,41 +297,73 @@ def _light_identity(nav: dict) -> dict:
              "symbol_id", "source", "rank", "definition_flag")}
 
 
-def _continuation_for(nav: dict) -> dict:
+def _continuation_for(nav: dict, symbol_validity: dict | None = None) -> dict:
     """Traceable continuation executable against the real CLI contract.
 
-    - symbol candidates: ``provenlattice task-context <name>`` (the same
-      deterministic name resolution the retrieval probe used);
-    - file candidates (no symbol id - never forged): ``provenlattice retrieval
-      <file> --mode path``.
+    Symbol candidates are restored BY THEIR symbol_id (R6): the query layer
+    resolves ``task-context <symbol_id>`` by node id first, so same-name
+    symbols in different files/classes can never be silently mis-bound.  An
+    explicitly invalid symbol id is expressed as ``unavailable``; a file
+    candidate (no symbol id - never forged) uses the retrieval path contract;
+    a candidate without a unique identity is ``ambiguous``.
     """
-    if nav.get("symbol_id"):
-        return {"command": "task-context", "args": {"symbol": nav["name"]}}
+    symbol_id = nav.get("symbol_id")
+    if symbol_id:
+        if symbol_validity is not None and symbol_validity.get(symbol_id) is False:
+            return {"status": "unavailable", "reason": "symbol_id_not_found"}
+        return {"command": "task-context", "args": {"symbol": symbol_id},
+                "status": "available"}
     if nav.get("file"):
-        return {"command": "retrieval", "args": {"task_text": nav["file"],
-                                                  "mode": "path"}}
-    return {"command": "retrieval", "args": {"task_text": nav["name"]}}
+        return {"command": "retrieval",
+                "args": {"task_text": nav["file"], "mode": "path"},
+                "status": "available"}
+    return {"status": "ambiguous", "reason": "no_unique_identity"}
 
 
-def _input_digest(candidates: list[dict], budget_bytes: int,
-                  protected: set, snapshot: str) -> str:
-    """SHA-256 over the deterministic candidate identity sequence + params.
+def _text_windows_key(candidate: dict) -> list:
+    """Assembly-affecting projection of text_windows (content + positions)."""
+    out = []
+    for window in candidate.get("text_windows") or []:
+        try:
+            start = int(window.get("start_line") or 0)
+            end = int(window.get("end_line") or 0)
+        except (TypeError, ValueError):
+            start, end = 0, 0
+        lines = [[int(item.get("n") or 0), str(item.get("text") or "")]
+                 for item in (window.get("lines") or [])]
+        out.append([start, end, lines])
+    return out
 
-    Binds the cursor to the candidate input, the budget (which determines the
-    trimming result hence pagination), the primary identities and the snapshot
-    identity supplied by the caller (e.g. the base commit).
+
+def _input_digest(candidates: list[dict], budget_bytes: int, protected: set,
+                  snapshot: str, *, units: list[dict],
+                  unit_slice_ids: list[list[str]],
+                  definition_flags: dict | None) -> str:
+    """SHA-256 over every input that affects assembly/pagination (R5).
+
+    Binds: candidate identity + order, entry_source, effective
+    definition_flag, text_windows content/positions, delivered slice content
+    digests (slice ids embed the content sha), primary identities, budget and
+    snapshot.  All values are already computed (no extra source reads).
     """
     identities = []
-    for candidate in candidates:
-        identities.append([
-            str(candidate.get("name") or ""),
-            str(candidate.get("kind") or ""),
-            _normalize_path(candidate.get("file")),
-            candidate.get("start_line"), candidate.get("end_line"),
-            candidate.get("symbol_id"),
-            str(candidate.get("source") or ""),
-            int(candidate.get("rank") or 0),
-        ])
+    for index, candidate in enumerate(candidates):
+        symbol_id = candidate.get("symbol_id")
+        flag = None
+        if symbol_id is not None and definition_flags is not None \
+                and symbol_id in definition_flags:
+            flag = bool(definition_flags[symbol_id])
+        identities.append({
+            "identity": [
+                units[index]["name"], units[index]["kind"], units[index]["file"],
+                units[index]["start_line"], units[index]["end_line"],
+                units[index]["symbol_id"], units[index]["source"],
+                units[index]["rank"]],
+            "entry_source": units[index]["entry_source"],
+            "definition_flag": flag,
+            "text_windows": _text_windows_key(candidate),
+            "slices": list(unit_slice_ids[index]),
+        })
     payload = {"candidates": identities, "budget_bytes": budget_bytes,
                "primary_identities": sorted(str(item) for item in protected),
                "snapshot": str(snapshot or "")}
@@ -323,11 +404,11 @@ def _finalize(envelope: dict) -> dict:
 def _envelope(units: list[dict], unit_slice_ids: list[list[str]],
               slice_store: dict[str, dict], kept: set[int],
               kept_slices: set[str], slices_status: dict[int, str],
-              page: list[dict],
-              counts: dict, truncation: dict, continuation_entries: list[dict],
-              cursor: dict | None, next_record_minimum: int | None,
-              requested: int, minimum_legal: int, status: str,
-              budget_satisfied: bool, exception: dict | None) -> dict:
+              page: list[dict], counts: dict, truncation: dict,
+              continuation_entries: list[dict], cursor: dict | None,
+              next_record_minimum: int | None, requested: int,
+              minimum_legal: int, status: str, budget_satisfied: bool,
+              exception: dict | None) -> dict:
     kept_slice_ids = sorted(
         slice_id for index in kept for slice_id in unit_slice_ids[index]
         if slice_id in kept_slices)
@@ -371,13 +452,17 @@ def assemble_context(
     omitted_cursor: dict | None = None,
     snapshot: str = "",
     allowed_files=None,
+    symbol_validity: dict | None = None,
 ) -> dict:
     """Assemble a candidate delivery under one ``context_budget`` (A1 amended).
 
     ``candidates`` are ``RetrievalCandidate.to_dict()``-shaped dicts (already
     ranked, deterministic input order).  ``omitted_cursor`` is the stateless
-    pagination cursor returned by a previous call.  Raises ``ValueError`` for
-    invalid budgets and for digest / offset cursor mismatches (fail-closed).
+    pagination cursor returned by a previous call.  ``symbol_validity`` maps
+    ``symbol_id -> bool`` (whether the id exists in the graph) and drives the
+    ``unavailable`` continuation entry for stale ids.  Raises ``ValueError``
+    for invalid budgets and for digest / offset cursor mismatches
+    (fail-closed).
     """
     if not isinstance(budget_bytes, int) or isinstance(budget_bytes, bool):
         raise ValueError("budget_bytes must be an int")
@@ -390,18 +475,7 @@ def assemble_context(
     allowed = None if allowed_files is None else {
         _normalize_path(str(item)) for item in allowed_files}
 
-    digest = _input_digest(candidates, budget_bytes, protected, snapshot)
-    cursor_offset = 0
-    if omitted_cursor is not None:
-        if not isinstance(omitted_cursor, dict):
-            raise ValueError("omitted_cursor must be an object")
-        offset = omitted_cursor.get("offset")
-        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-            raise ValueError("omitted_cursor.offset invalid")
-        if omitted_cursor.get("input_digest") != digest:
-            raise ValueError("omitted_cursor digest mismatch")
-        cursor_offset = offset
-
+    # ---- units, slices (R4 original byte coordinates) -----------------------------
     units: list[dict] = []
     unit_slice_ids: list[list[str]] = []
     primary: list[int] = []
@@ -418,8 +492,8 @@ def assemble_context(
             primary.append(len(units) - 1)
 
     # Content-addressed slice pool: sharing happens only for identical
-    # position AND content (the id embeds the content digest); distinct
-    # content at the same position stays distinct, never silently merged.
+    # position AND content; distinct content at the same position stays
+    # distinct, never silently merged, and an id/content mismatch is loud.
     slice_store: dict[str, dict] = {}
     for index in range(len(units)):
         for descriptor in all_slices[index]:
@@ -430,28 +504,38 @@ def assemble_context(
                     ("file", "start_line", "end_line", "start_byte",
                      "end_byte", "source", "lines")}
             elif existing["lines"] != descriptor["lines"]:
-                # Content-addressed ids make this a hashing anomaly: fail
-                # loudly instead of silently overwriting different content.
                 raise RuntimeError(
                     f"slice id content consistency violation: {descriptor['slice_id']}")
     distinct_ids = {slice_id for ids in unit_slice_ids for slice_id in ids}
     total_references = sum(len(ids) for ids in unit_slice_ids)
     dedup_slice_count = total_references - len(distinct_ids)
 
+    # ---- input digest (R5) and cursor validation ----------------------------------
+    digest = _input_digest(candidates, budget_bytes, protected, snapshot,
+                           units=units, unit_slice_ids=unit_slice_ids,
+                           definition_flags=definition_flags)
+    cursor_offset = 0
+    if omitted_cursor is not None:
+        if not isinstance(omitted_cursor, dict):
+            raise ValueError("omitted_cursor must be an object")
+        offset = omitted_cursor.get("offset")
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError("omitted_cursor.offset invalid")
+        if omitted_cursor.get("input_digest") != digest:
+            raise ValueError("omitted_cursor digest mismatch")
+        cursor_offset = offset
+
     primary_set = set(primary)
-    default_status = {index: ("included" if unit_slice_ids[index]
-                              else "unavailable")
-                      for index in range(len(units))}
     droppable_order = sorted(
         (index for index in range(len(units)) if index not in primary_set),
         key=lambda index: (-units[index]["rank"], units[index]["name"]))
 
-    def counts_of(omitted_full: list[dict], omitted_slice_count: int) -> dict:
-        return {"omitted_count": len(omitted_full),
+    def counts_of(omitted_list: list[dict], omitted_slices: int) -> dict:
+        return {"omitted_count": len(omitted_list),
                 "omitted_by_budget_count": sum(
-                    1 for item in omitted_full
+                    1 for item in omitted_list
                     if item["reason"] == "budget_unit"),
-                "omitted_slice_count": omitted_slice_count,
+                "omitted_slice_count": omitted_slices,
                 "dedup_slice_count": dedup_slice_count}
 
     def truncation_of(total: int, returned: int, next_offset: int | None,
@@ -460,53 +544,97 @@ def assemble_context(
                 "omitted_by_budget": {"returned": returned, "total": total},
                 "next_offset": next_offset}
 
-    def continuation_entries_of(kept: set[int], kept_slices: set[str]) -> list[dict]:
+    # R3: every retained unit's slice status is DERIVED from the kept slices,
+    # so a shared slice dropped by budget marks ALL associated candidates.
+    def statuses_for(kept_units: set[int], kept_slice_set: set[str]) -> dict[int, str]:
+        status: dict[int, str] = {}
+        for index in kept_units:
+            ids = unit_slice_ids[index]
+            if not ids:
+                status[index] = "unavailable"
+            elif kept_slice_set.intersection(ids):
+                status[index] = "included"
+            else:
+                status[index] = "omitted_by_budget"
+        return status
+
+    def continuation_entries_for(kept_units: set[int],
+                                 kept_slice_set: set[str]) -> list[dict]:
         entries: list[dict] = []
         for index in primary:
-            if index in kept and unit_slice_ids[index] \
-                    and not kept_slices.intersection(unit_slice_ids[index]):
-                entries.append(_continuation_for(units[index]))
+            if index in kept_units and unit_slice_ids[index] \
+                    and not kept_slice_set.intersection(unit_slice_ids[index]):
+                entries.append(_continuation_for(units[index], symbol_validity))
         return entries
 
-    # ---- minimum legal response (A1.1) -------------------------------------------
+    def content_status_of(kept_units: set[int], kept_slice_set: set[str],
+                          omitted_list: list[dict], omitted_slices: int) -> str:
+        trimmed = bool(omitted_list) or bool(omitted_slices)
+        minimal_delivery = (trimmed and kept_units <= primary_set and not any(
+            kept_slice_set.intersection(unit_slice_ids[index])
+            for index in kept_units))
+        return (STATUS_BUDGET_FORCED_MINIMAL if minimal_delivery
+                else STATUS_AVAILABLE)
+
+    # ---- the single envelope constructor (R1: trials and final share it) ----------
+    def state_envelope(kept_units: set[int], kept_slice_set: set[str],
+                       ordered: list[dict], omitted_slices: int,
+                       page: list[dict], next_min: int | None, withhold: bool,
+                       status: str, requested: int, minimum_legal: int, *,
+                       satisfied: bool = True, exception: dict | None = None,
+                       offset: int | None = None) -> dict:
+        off = cursor_offset if offset is None else offset
+        total = len(ordered)
+        end = off + len(page)
+        more = end < total
+        next_offset = end if more else None
+        cursor = None if (withhold or not more) else {
+            "offset": end, "input_digest": digest}
+        flagged = (bool(ordered) or bool(omitted_slices)
+                   or off > 0 or next_offset is not None)
+        truncation = truncation_of(total, len(page), next_offset, flagged)
+        envelope = _envelope(
+            units, unit_slice_ids, slice_store, kept_units, kept_slice_set,
+            statuses_for(kept_units, kept_slice_set), page,
+            counts_of(ordered, omitted_slices), truncation,
+            continuation_entries_for(kept_units, kept_slice_set), cursor,
+            next_min, requested, minimum_legal, status, satisfied, exception)
+        return _finalize(envelope)
+
+    # ---- minimal legal response data -----------------------------------------------
     minimal_kept = set(primary)
-    minimal_status = {index: ("omitted_by_budget" if unit_slice_ids[index]
-                              else "unavailable") for index in primary}
     minimal_omitted = [{"identity": _light_identity(units[index]),
                         "reason": "budget_unit"}
                        for index in sorted(
                            (i for i in range(len(units)) if i not in primary_set))]
-    minimal_omitted_slice_count = sum(len(unit_slice_ids[index]) for index in primary)
-    minimal_counts = counts_of(minimal_omitted, minimal_omitted_slice_count)
-    minimal_entries = continuation_entries_of(minimal_kept, set())
+    minimal_omitted_slice_count = len({slice_id for index in primary
+                                      for slice_id in unit_slice_ids[index]})
     if cursor_offset > len(minimal_omitted):
         raise ValueError("omitted_cursor offset out of range")
 
-    def minimal_envelope(minimum_legal: int, status: str, budget_satisfied: bool,
-                         exception: dict | None, *,
-                         next_record_minimum: int | None = None,
-                         page: list[dict] | None = None, returned: int = 0,
-                         cursor: dict | None = None,
-                         next_offset: int | None = None,
-                         flagged: bool | None = None) -> dict:
-        """Minimal-content envelope: primary units only, slices omitted."""
-        page_entries = list(page or [])
-        if flagged is None:
-            flagged = bool(minimal_omitted) or minimal_omitted_slice_count > 0
-        truncation = truncation_of(len(minimal_omitted), returned,
-                                   next_offset, flagged)
-        envelope = _envelope(
-            units, unit_slice_ids, slice_store, minimal_kept, set(),
-            minimal_status, page_entries, minimal_counts,
-            truncation, minimal_entries, cursor, next_record_minimum,
-            budget_bytes, minimum_legal, status, budget_satisfied, exception)
-        return _finalize(envelope)
+    def mlr_for(requested: int, embed_next: int | None,
+                offset: int | None = None) -> int:
+        """Minimum legal response bytes (fixed point over the number itself)."""
+        m = 0
+        for _ in range(_FINALIZE_LIMIT):
+            probe = state_envelope(
+                minimal_kept, set(), minimal_omitted,
+                minimal_omitted_slice_count, [], embed_next, True,
+                STATUS_BUDGET_FORCED_MINIMAL, requested, m, offset=offset)
+            measured = canonical_bytes(probe)
+            if measured == m:
+                return m
+            m = measured
+        raise RuntimeError("minimum_legal_bytes fixed point did not converge")
 
     if not candidates:
         value = 0
         probe = None
         for _ in range(_FINALIZE_LIMIT):
-            probe = minimal_envelope(value, STATUS_EMPTY, True, None)
+            probe = state_envelope(
+                minimal_kept, set(), minimal_omitted,
+                minimal_omitted_slice_count, [], None, True, STATUS_EMPTY,
+                budget_bytes, value)
             measured = canonical_bytes(probe)
             if measured == value:
                 break
@@ -519,169 +647,229 @@ def assemble_context(
         exception = {"requested_bytes": budget_bytes,
                      "minimum_legal_bytes": minimum_legal,
                      "serialized_bytes": 0, "reason": REASON_BELOW_MINIMUM}
-        return minimal_envelope(minimum_legal, STATUS_BUDGET_INSUFFICIENT,
-                                False, exception)
+        return state_envelope(
+            minimal_kept, set(), minimal_omitted,
+            minimal_omitted_slice_count, [], None, True,
+            STATUS_BUDGET_INSUFFICIENT, budget_bytes, minimum_legal,
+            satisfied=False, exception=exception)
 
-    def next_record_probe(minimum_legal: int, position: int) -> dict:
-        """Envelope that delivers exactly the next omitted record: its byte
-        size is the minimum budget needed to make progress at ``position``."""
-        entry = minimal_omitted[position]
-        end = position + 1
-        more = end < len(minimal_omitted)
-        return minimal_envelope(
-            minimum_legal, STATUS_BUDGET_FORCED_MINIMAL, True, None,
-            page=[entry], returned=1,
-            cursor={"offset": end, "input_digest": digest} if more else None,
-            next_offset=end if more else None, flagged=True)
+    # ---- pipeline at an arbitrary budget (shared by the real call and the R2 solver)
+    def run_pipeline(budget: int, embed_next: int | None,
+                     minimum_legal: int, offset: int) -> dict:
+        """Trim + paginate at ``budget`` for a cursor position ``offset``.
 
-    # MLR fixed point: minimum_legal_bytes is the canonical size of the
-    # minimal legal response; that response withholds the pagination cursor
-    # (zero-progress rule) and states next_record_minimum_bytes, which is
-    # itself measured against the same number - both resolve together.
-    minimum_legal = 0
-    for _ in range(_FINALIZE_LIMIT):
-        next_min = (canonical_bytes(next_record_probe(minimum_legal, 0))
-                    if minimal_omitted else None)
-        floor = minimal_envelope(
-            minimum_legal, STATUS_BUDGET_FORCED_MINIMAL, True, None,
-            next_record_minimum=next_min, page=[], returned=0, cursor=None,
-            next_offset=0 if minimal_omitted else None)
-        measured = canonical_bytes(floor)
-        if measured == minimum_legal:
-            break
-        minimum_legal = measured
-    else:
-        raise RuntimeError("minimum_legal_bytes fixed point did not converge")
-    next_min_at_cursor = (
-        canonical_bytes(next_record_probe(minimum_legal, cursor_offset))
-        if minimal_omitted and cursor_offset < len(minimal_omitted) else None)
+        ``embed_next`` is the next_record_minimum value written into
+        zero-progress envelopes; ``None`` uses the per-state probe T (the
+        cheaper probe mode used while solving the minimum).
+        """
+        kept = set(range(len(units)))
+        kept_slices = set(slice_store)
+        omitted: list[dict] = []
+        omitted_slices = 0
 
-    if budget_bytes < minimum_legal:
-        exception = {"requested_bytes": budget_bytes,
-                     "minimum_legal_bytes": minimum_legal,
-                     "serialized_bytes": 0, "reason": REASON_BELOW_MINIMUM}
-        return minimal_envelope(
-            minimum_legal, STATUS_BUDGET_INSUFFICIENT, False, exception,
-            next_record_minimum=next_min_at_cursor, page=[], returned=0,
-            cursor=None,
-            next_offset=cursor_offset if minimal_omitted else None)
+        def ordered_now() -> list[dict]:
+            return sorted(omitted, key=lambda item: item["_index"])
 
-    # ---- normal path: requested >= minimum legal ----------------------------------
-    kept: set[int] = set(range(len(units)))
-    kept_slices: set[str] = set(slice_store)
-    slices_status = dict(default_status)
-    omitted_full: list[dict] = []
-    omitted_slice_count = 0
+        def probe_t(ordered: list[dict]) -> int | None:
+            if offset >= len(ordered):
+                return None
+            env = state_envelope(
+                kept, kept_slices, ordered, omitted_slices,
+                [ordered[offset]], None, False,
+                content_status_of(kept, kept_slices, omitted, omitted_slices),
+                budget, minimum_legal, offset=offset)
+            return canonical_bytes(env)
 
-    def build(kept_units: set[int], kept_slice_set: set[str],
-              omitted_list: list[dict], slice_omissions: int,
-              page: list[dict], next_offset: int | None,
-              next_record_minimum: int | None, status: str,
-              cursor: dict | None, flagged: bool) -> dict:
-        truncation = truncation_of(len(omitted_list), len(page),
-                                   next_offset, flagged)
-        entries = continuation_entries_of(kept_units, kept_slice_set)
-        envelope = _envelope(
-            units, unit_slice_ids, slice_store, kept_units, kept_slice_set,
-            slices_status, page,
-            counts_of(omitted_list, slice_omissions), truncation, entries,
-            cursor, next_record_minimum, budget_bytes, minimum_legal,
-            status, True, None)
-        return _finalize(envelope)
+        def next_min_for(ordered: list[dict]) -> int | None:
+            if offset >= len(ordered):
+                return None
+            if embed_next is not None:
+                return embed_next
+            return probe_t(ordered)
 
-    def content_status_now() -> str:
-        trimmed = bool(omitted_full) or bool(omitted_slice_count)
-        minimal_delivery = (trimmed and kept <= primary_set and not any(
-            kept_slices.intersection(unit_slice_ids[index]) for index in kept))
-        return (STATUS_BUDGET_FORCED_MINIMAL if minimal_delivery
-                else STATUS_AVAILABLE)
+        def zero_progress_size() -> int:
+            ordered = ordered_now()
+            env = state_envelope(
+                kept, kept_slices, ordered, omitted_slices, [],
+                next_min_for(ordered), True,
+                content_status_of(kept, kept_slices, omitted, omitted_slices),
+                budget, minimum_legal, offset=offset)
+            return canonical_bytes(env)
 
-    def one_record_probe(ordered: list[dict], position: int,
-                         status: str) -> dict:
-        end = position + 1
-        more = end < len(ordered)
-        return build(
-            kept, kept_slices, ordered, omitted_slice_count,
-            [ordered[position]], end if more else None, None, status,
-            {"offset": end, "input_digest": digest} if more else None, True)
-
-    def zero_progress_shape() -> dict:
-        """Envelope shape when no further omitted record fits the budget: the
-        cursor is withheld (no zero-progress loop) and the minimum budget for
-        the next record is stated."""
-        ordered = sorted(omitted_full, key=lambda item: item["_index"])
-        status = content_status_now()
-        if cursor_offset < len(ordered):
-            next_minimum = canonical_bytes(one_record_probe(
-                ordered, cursor_offset, status))
-            return build(kept, kept_slices, ordered, omitted_slice_count, [],
-                         cursor_offset, next_minimum, status, None, True)
-        return build(kept, kept_slices, ordered, omitted_slice_count, [], None,
-                     None, status, None,
-                     bool(ordered) or bool(omitted_slice_count)
-                     or cursor_offset > 0)
-
-    while canonical_bytes(zero_progress_shape()) > budget_bytes and kept:
-        progress = False
-        for index in droppable_order:
-            if index in kept:
-                kept.discard(index)
-                omitted_full.append({"identity": _light_identity(units[index]),
-                                     "reason": "budget_unit",
-                                     "_index": index})
-                progress = True
-                break
-        if progress:
-            continue
-        for index in primary:
-            removed = kept_slices.intersection(unit_slice_ids[index])
-            if removed:
-                kept_slices -= removed
-                slices_status[index] = "omitted_by_budget"
-                omitted_slice_count += len(removed)
-                progress = True
-                break
-        if not progress:
-            break
-
-    # Omitted list presented in INPUT candidate order (A1.3 pagination order).
-    omitted_full.sort(key=lambda item: item["_index"])
-    output_omitted = [{"identity": item["identity"], "reason": item["reason"]}
-                      for item in omitted_full]
-    total_omitted = len(output_omitted)
-    content_status = content_status_now()
-
-    # Phase 2: pagination (deterministic, input order, no repeats/skips).
-    page: list[dict] = []
-    next_record_minimum: int | None = None
-    next_offset: int | None = None
-    cursor: dict | None = None
-    if cursor_offset < total_omitted:
-        for entry in output_omitted[cursor_offset:]:
-            trial = page + [entry]
-            end = cursor_offset + len(trial)
-            trial_cursor = ({"offset": end, "input_digest": digest}
-                            if end < total_omitted else None)
-            trial_envelope = build(kept, kept_slices, output_omitted,
-                                   omitted_slice_count, trial, end, None,
-                                   content_status, trial_cursor, True)
-            if canonical_bytes(trial_envelope) <= budget_bytes:
-                page = trial
+        while zero_progress_size() > budget and kept:
+            progress = False
+            for index in droppable_order:
+                if index in kept:
+                    kept.discard(index)
+                    omitted.append({"identity": _light_identity(units[index]),
+                                    "reason": "budget_unit", "_index": index})
+                    progress = True
+                    break
+            if progress:
                 continue
-            break
-        if page:
-            end = cursor_offset + len(page)
-            next_offset = end if end < total_omitted else None
-            cursor = ({"offset": end, "input_digest": digest}
-                      if next_offset is not None else None)
-        else:
-            next_record_minimum = canonical_bytes(one_record_probe(
-                output_omitted, cursor_offset, content_status))
-            next_offset = cursor_offset
-            cursor = None
+            for index in primary:
+                removed = kept_slices.intersection(unit_slice_ids[index])
+                if removed:
+                    kept_slices -= removed
+                    omitted_slices += len(removed)
+                    progress = True
+                    break
+            if not progress:
+                break
 
-    flagged = bool(output_omitted) or bool(omitted_slice_count) \
-        or cursor_offset > 0 or (next_offset is not None)
-    return build(kept, kept_slices, output_omitted, omitted_slice_count, page,
-                 next_offset, next_record_minimum, content_status, cursor,
-                 flagged)
+        ordered = ordered_now()
+        total = len(ordered)
+        status = content_status_of(kept, kept_slices, omitted, omitted_slices)
+        page: list[dict] = []
+        if offset < total:
+            for entry in ordered[offset:]:
+                trial = page + [entry]
+                env = state_envelope(
+                    kept, kept_slices, ordered, omitted_slices, trial, None,
+                    False, status, budget, minimum_legal, offset=offset)
+                if canonical_bytes(env) <= budget:
+                    page = trial
+                    continue
+                break
+
+        def final_envelope() -> dict:
+            more = offset + len(page) < total
+            next_min = next_min_for(ordered) if (not page and more) else None
+            return state_envelope(
+                kept, kept_slices, ordered, omitted_slices, page, next_min,
+                withhold=(not page and more), status=status,
+                requested=budget, minimum_legal=minimum_legal, offset=offset)
+
+        final = final_envelope()
+        # R1 guard: the final envelope is re-measured; fall back by the
+        # established priority (drop page records, then trim content) until
+        # it fits or no further fallback is possible.
+        guard = 0
+        while canonical_bytes(final) > budget and guard < (len(units) + len(page) + 4):
+            guard += 1
+            if page:
+                page.pop()
+            else:
+                progress = False
+                for index in droppable_order:
+                    if index in kept:
+                        kept.discard(index)
+                        omitted.append({"identity": _light_identity(units[index]),
+                                        "reason": "budget_unit", "_index": index})
+                        progress = True
+                        break
+                if not progress:
+                    for index in primary:
+                        removed = kept_slices.intersection(unit_slice_ids[index])
+                        if removed:
+                            kept_slices -= removed
+                            omitted_slices += len(removed)
+                            progress = True
+                            break
+                if not progress:
+                    break
+                ordered = ordered_now()
+                total = len(ordered)
+                status = content_status_of(kept, kept_slices, omitted, omitted_slices)
+            final = final_envelope()
+        return final
+
+    # ---- R2: minimum deliverable budget (solved against re-assembly) -------------
+    # T0: one-record trial size at the minimal legal state (seed estimate and
+    # digit proxy for minimum_legal computation).
+    t0: int | None = None
+    if minimal_omitted:
+        seed = state_envelope(
+            minimal_kept, set(), minimal_omitted, minimal_omitted_slice_count,
+            [minimal_omitted[0]], None, False, STATUS_BUDGET_FORCED_MINIMAL,
+            budget_bytes, 0)
+        t0 = canonical_bytes(seed)
+
+    def evaluate_probe(budget: int) -> dict:
+        # deliverability is evaluated for a FRESH re-issue (offset 0): a
+        # budget change invalidates the previous cursor (digest binds the
+        # budget), so the caller restarts pagination without a cursor.
+        mlr_x = mlr_for(budget, t0, 0)
+        if budget < mlr_x:
+            return {"deliverable": False, "next_estimate": mlr_x}
+        probe_final = run_pipeline(budget, None, mlr_x, 0)
+        if probe_final["omitted_by_budget"] \
+                or probe_final["omitted_by_budget_count"] == 0:
+            return {"deliverable": True, "next_estimate": None}
+        return {"deliverable": False,
+                "next_estimate": probe_final["continuation"].get(
+                    "next_record_minimum_bytes")}
+
+    def solve_next_minimum() -> int | None:
+        if not minimal_omitted or t0 is None:
+            return None
+        x = t0
+        result = None
+        seen: set[int] = set()
+        for _ in range(_CHAIN_LIMIT):
+            if x in seen:
+                break
+            seen.add(x)
+            ev = evaluate_probe(x)
+            if ev["deliverable"]:
+                result = x
+                break
+            nxt = ev["next_estimate"]
+            if nxt and nxt > x and nxt not in seen:
+                x = nxt
+            elif (x + 1) not in seen:
+                x = x + 1
+            else:
+                break
+        if result is None:
+            return None
+        # bounded descent: non-monotone deliverability and digit effects
+        steps = 0
+        while steps < _CHAIN_LIMIT and result - 1 >= 0:
+            if not evaluate_probe(result - 1)["deliverable"]:
+                break
+            result -= 1
+            steps += 1
+        return result
+
+    # ---- caller budget vs minimum legal response ---------------------------------
+    minimum_legal = mlr_for(budget_bytes, t0, cursor_offset)
+    unsolved = object()
+    next_minimum = unsolved
+    if budget_bytes < minimum_legal:
+        next_minimum = solve_next_minimum()
+        if next_minimum is not None:
+            minimum_legal = mlr_for(budget_bytes, next_minimum, cursor_offset)
+        if budget_bytes < minimum_legal:
+            exception = {"requested_bytes": budget_bytes,
+                         "minimum_legal_bytes": minimum_legal,
+                         "serialized_bytes": 0, "reason": REASON_BELOW_MINIMUM}
+            return state_envelope(
+                minimal_kept, set(), minimal_omitted,
+                minimal_omitted_slice_count, [], next_minimum, True,
+                STATUS_BUDGET_INSUFFICIENT, budget_bytes, minimum_legal,
+                satisfied=False, exception=exception)
+
+    embed = next_minimum if (next_minimum is not unsolved
+                             and next_minimum is not None) else t0
+    final = run_pipeline(budget_bytes, embed, minimum_legal, cursor_offset)
+    if (next_minimum is unsolved
+            and final["continuation"].get("next_record_minimum_bytes") is not None):
+        # zero-progress response: resolve the true minimum deliverable budget
+        # (fresh re-issue semantics: offset 0)
+        next_minimum = solve_next_minimum()
+        if next_minimum is not None:
+            new_mlr = mlr_for(budget_bytes, next_minimum, cursor_offset)
+            if budget_bytes < new_mlr:
+                exception = {"requested_bytes": budget_bytes,
+                             "minimum_legal_bytes": new_mlr,
+                             "serialized_bytes": 0, "reason": REASON_BELOW_MINIMUM}
+                return state_envelope(
+                    minimal_kept, set(), minimal_omitted,
+                    minimal_omitted_slice_count, [], next_minimum, True,
+                    STATUS_BUDGET_INSUFFICIENT, budget_bytes, new_mlr,
+                    satisfied=False, exception=exception)
+            minimum_legal = new_mlr
+            final = run_pipeline(budget_bytes, next_minimum, minimum_legal,
+                                 cursor_offset)
+    return final

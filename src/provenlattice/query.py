@@ -1553,12 +1553,14 @@ class GraphQuery:
         allowed = [str(row["path"]) for row in self.storage.rows(
             "SELECT path FROM files ORDER BY path")]
         flags: dict[str, bool] = {}
+        validity: dict[str, bool] = {}
         for candidate in candidates:
             symbol_id = candidate.get("symbol_id")
-            if not symbol_id or symbol_id in flags:
+            if not symbol_id or symbol_id in validity:
                 continue
             row = self.storage.row(
                 "SELECT metadata FROM nodes WHERE id=? LIMIT 1", (symbol_id,))
+            validity[symbol_id] = row is not None
             if not row:
                 continue
             metadata = row.get("metadata") or {}
@@ -1573,7 +1575,7 @@ class GraphQuery:
             candidates, budget_bytes, repo_root=root,
             definition_flags=flags, primary_identities=primary_identities,
             omitted_cursor=omitted_cursor, snapshot=commit,
-            allowed_files=allowed)
+            allowed_files=allowed, symbol_validity=validity)
 
     def explain_symbol(self, symbol: str, *, max_evidence: int = 20, max_symbols: int = 8,
                        max_edges: int = 12, max_sections: int = 6,
