@@ -49,6 +49,29 @@ release/version/tag is modified.
 * `schema/evidence_ir_v1.schema.json` — JSON Schema for the Canonical Evidence IR V1.
 * `fixtures/` — real captured candidate records + real FactBundle v2.1 bundles.
 
+### Public schema resources in installed packages (#228)
+
+The three `schema/*.schema.json` documents are public contract resources and
+ship as package data in both wheel and sdist. Read them from an installed
+ProvenLattice with the standard `importlib.resources` interface rather than
+assuming a source-checkout layout:
+
+```python
+from importlib.resources import files
+
+schema_dir = files("provenlattice.evidence_projection").joinpath("schema")
+factbundle_schema = schema_dir.joinpath("factbundle_v2_1.schema.json").read_text(
+    encoding="utf-8")
+```
+
+The distributions carry exactly these three JSON documents; the captured
+`fixtures/` are test-only and are never published. The permanent regression is
+`tests/test_package_resources.py` (run by the full test suite on both CI
+platforms); it drives `tests/verify_package_resources.py`, which builds and
+installs a wheel, an sdist, the sdist→wheel path and a source-ZIP tree and
+verifies resource completeness, byte identity and JSON validity through
+`importlib.resources`.
+
 ## Dependency closure (audit trail)
 
 The projection chain's exact inputs, so the delivered bundle can be traced back
