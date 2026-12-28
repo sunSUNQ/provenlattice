@@ -124,11 +124,27 @@ def sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def sanitized_env(overrides: dict | None = None) -> dict:
+    """Return the environment without Python path overrides.
+
+    The CI suite exports ``PYTHONPATH=src``; inheriting it would let pip see
+    ``src/provenlattice.egg-info`` and skip installing the wheel as "already
+    satisfied", which would invalidate every installed-state assertion.
+    """
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    if overrides:
+        env.update(overrides)
+    return env
+
+
 def run(
     command: list[str], cwd: Path | None = None, env: dict | None = None
 ) -> subprocess.CompletedProcess:
     proc = subprocess.run(
-        command, cwd=cwd, env=env, capture_output=True, text=True,
+        command, cwd=cwd, env=env if env is not None else sanitized_env(),
+        capture_output=True, text=True,
         encoding="utf-8", errors="replace",
     )
     if proc.returncode != 0:
@@ -267,10 +283,7 @@ def install_into_venv(python: Path, target: Path) -> None:
 def verify_installed(
     python: Path, venv_dir: Path, source: Path, work: Path, label: str
 ) -> None:
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
-    env.pop("PYTHONHOME", None)
-    env["PYTHONNOUSERSITE"] = "1"
+    env = sanitized_env({"PYTHONNOUSERSITE": "1"})
     neutral = work / f"neutral-{label}"
     neutral.mkdir(exist_ok=True)
     proc = run(
