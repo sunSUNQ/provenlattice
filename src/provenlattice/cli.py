@@ -329,7 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="byte budget delegated to PL-03 context-budget (default: 6000)")
     composite_query.add_argument(
         "--continuation", type=_json_object, default=None,
-        help="pagination cursor from a previous task-mode result (JSON object)")
+        help="pagination cursor from a previous composite-query result (JSON object)")
     execution = command("execution")
     execution.add_argument("repo", nargs="?", default=".")
     execution.add_argument("--file", default=None)
@@ -634,7 +634,7 @@ def _run(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     result = run(args)
-    if args.command == "context-budget":
+    if args.command in ("context-budget", "composite-query"):
         # Delivery contract (A1 D6 / ruling A): emit exactly the canonical
         # bytes the budget accounting measured, followed by one terminal
         # newline.  The terminal newline is NOT counted in serialized_bytes.

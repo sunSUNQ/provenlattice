@@ -215,17 +215,25 @@ def _slice_id(file: str, start: int, end: int, lines: list[dict]) -> str:
 
 
 def _build_slices(candidate: dict, root: Path | None,
-                  allowed: set[str] | None) -> list[dict]:
+                  allowed: set[str] | None,
+                  source_cache: dict | None = None) -> list[dict]:
     """Derive bound source slices for one candidate (position + content ids).
 
     Priority: explicit ``text_windows`` (13-line windows produced by PL-01),
     then the symbol span (60-line bound).  Byte offsets are original-file
-    UTF-8 coordinates (R4).  Unavailable source yields ``[]``.
+    UTF-8 coordinates (R4).  Unavailable source yields ``[]``.  ``source_cache``
+    is an optional per-call cache keyed by normalized file path so one
+    assembly pass reads a file once even when several candidates share it.
     """
     file = _normalize_path(candidate.get("file"))
     if not file or root is None:
         return []
-    source = _read_source(root, file, allowed)
+    if source_cache is not None and file in source_cache:
+        source = source_cache[file]
+    else:
+        source = _read_source(root, file, allowed)
+        if source_cache is not None:
+            source_cache[file] = source
     slices: list[dict] = []
     windows = candidate.get("text_windows") or []
     for window in windows:
@@ -394,7 +402,7 @@ def _input_digest(candidates: list[dict], budget_bytes: int, protected: set,
 
 # -- envelope construction and fixed point ------------------------------------------
 
-def _finalize(envelope: dict) -> dict:
+def _finalize(envelope: dict, view=None) -> dict:
     """Resolve ``serialized_bytes`` by a bounded fixed point.
 
     The byte count includes the ``serialized_bytes`` fields themselves, the
@@ -402,6 +410,11 @@ def _finalize(envelope: dict) -> dict:
     object.  Iteration starts from 0; the byte length is monotone in the
     written value, so the sequence converges to the least fixed point.  The
     loop is bounded; failure to converge would be a programming error.
+
+    ``view`` is the optional externally-shaped final object transform
+    (``final_view`` of ``assemble_context``): when supplied, the fixed point is
+    measured on ``view(envelope)`` so the emitted view - not the internal
+    envelope - is what the budget accounts for.
     """
     budget = envelope["budget"]
     exception = budget.get("exception")
@@ -416,7 +429,7 @@ def _finalize(envelope: dict) -> dict:
         envelope["token_estimate"] = {
             "estimated": round(value / 4), "method": "bytes/4",
             "note": TOKEN_ESTIMATE_NOTE}
-        measured = canonical_bytes(envelope)
+        measured = canonical_bytes(view(envelope) if view is not None else envelope)
         if measured == value:
             return envelope
         value = measured
@@ -475,6 +488,7 @@ def assemble_context(
     snapshot: str = "",
     allowed_files=None,
     symbol_validity: dict | None = None,
+    final_view=None,
 ) -> dict:
     """Assemble a candidate delivery under one ``context_budget`` (A1 amended).
 
@@ -494,6 +508,18 @@ def assemble_context(
     verified against the real re-assembly (never an unverified estimate) and
     has a bounded desc/refinement.  A budget change invalidates the previous
     cursor (the digest binds the budget).
+
+    ``final_view`` (optional callable, PL-02 composite entry): a pure
+    envelope -> final-object transform.  When supplied, every budget
+    measurement - the ``serialized_bytes`` fixed point, the minimum legal
+    response, the trim/guard sizes, pagination trials and the
+    ``next_record_minimum_bytes`` solver - is taken on ``final_view(envelope)``
+    instead of the internal envelope, so the FINAL externally-shaped object
+    (including any wrapper fields) is what respects the budget; the delivered
+    result is ``final_view(envelope)`` with ``serialized_bytes`` /
+    ``budget.serialized_bytes`` / ``budget.exception.serialized_bytes`` equal
+    to its canonical UTF-8 byte count.  ``final_view`` must not mutate the
+    envelope.  When ``None`` (default) the #230 behavior is unchanged.
     """
     if not isinstance(budget_bytes, int) or isinstance(budget_bytes, bool):
         raise ValueError("budget_bytes must be an int")
@@ -501,20 +527,29 @@ def assemble_context(
         raise ValueError("budget_bytes must be >= 0")
     if candidates is None:
         raise ValueError("candidates must be a list")
+    if final_view is not None and not callable(final_view):
+        raise ValueError("final_view must be callable")
     root = Path(repo_root) if repo_root else None
     protected = set(primary_identities)
     allowed = None if allowed_files is None else {
         _normalize_path(str(item)) for item in allowed_files}
+
+    def measure(value: dict) -> int:
+        return canonical_bytes(final_view(value) if final_view is not None else value)
+
+    def present(envelope: dict) -> dict:
+        return final_view(envelope) if final_view is not None else envelope
 
     # ---- units, slices (R4 original byte coordinates) -----------------------------
     units: list[dict] = []
     unit_slice_ids: list[list[str]] = []
     primary: list[int] = []
     all_slices: list[list[dict]] = []
+    source_cache: dict = {}
     for candidate in candidates:
         nav = _nav_of(candidate, definition_flags)
         units.append(nav)
-        all_slices.append(_build_slices(candidate, root, allowed))
+        all_slices.append(_build_slices(candidate, root, allowed, source_cache))
         unit_slice_ids.append([descriptor["slice_id"]
                                for descriptor in all_slices[-1]])
         is_primary = (nav["rank"] == 1 or nav["symbol_id"] in protected
@@ -631,7 +666,7 @@ def assemble_context(
             counts_of(ordered, omitted_slices), truncation,
             continuation_entries_for(kept_units, kept_slice_set), cursor,
             next_min, requested, minimum_legal, status, satisfied, exception)
-        return _finalize(envelope)
+        return _finalize(envelope, final_view)
 
     # ---- minimal legal response data -----------------------------------------------
     minimal_kept = set(primary)
@@ -653,7 +688,7 @@ def assemble_context(
                 minimal_kept, set(), minimal_omitted,
                 minimal_omitted_slice_count, [], embed_next, True,
                 STATUS_BUDGET_FORCED_MINIMAL, requested, m, offset=offset)
-            measured = canonical_bytes(probe)
+            measured = measure(probe)
             if measured == m:
                 return m
             m = measured
@@ -667,7 +702,7 @@ def assemble_context(
                 minimal_kept, set(), minimal_omitted,
                 minimal_omitted_slice_count, [], None, True, STATUS_EMPTY,
                 budget_bytes, value)
-            measured = canonical_bytes(probe)
+            measured = measure(probe)
             if measured == value:
                 break
             value = measured
@@ -675,15 +710,15 @@ def assemble_context(
             raise RuntimeError("minimum_legal_bytes fixed point did not converge")
         minimum_legal = value
         if budget_bytes >= minimum_legal:
-            return probe
+            return present(probe)
         exception = {"requested_bytes": budget_bytes,
                      "minimum_legal_bytes": minimum_legal,
                      "serialized_bytes": 0, "reason": REASON_BELOW_MINIMUM}
-        return state_envelope(
+        return present(state_envelope(
             minimal_kept, set(), minimal_omitted,
             minimal_omitted_slice_count, [], None, True,
             STATUS_BUDGET_INSUFFICIENT, budget_bytes, minimum_legal,
-            satisfied=False, exception=exception)
+            satisfied=False, exception=exception))
 
     # T0: one-record trial size at the minimal legal state (seed / digit proxy).
     t0: int | None = None
@@ -692,7 +727,7 @@ def assemble_context(
             minimal_kept, set(), minimal_omitted, minimal_omitted_slice_count,
             [minimal_omitted[0]], None, False, STATUS_BUDGET_FORCED_MINIMAL,
             budget_bytes, 0)
-        t0 = canonical_bytes(seed)
+        t0 = measure(seed)
 
     # ---- state cache + trim (round-3: computed once per (budget, embed
     # digit-count, offset); reused by the solver walk and the post-solve re-run)
@@ -731,7 +766,7 @@ def assemble_context(
             env = state_envelope(
                 kept, kept_slices, ordered, omitted_slices, [], nm, True,
                 status_now(), budget, ml, offset=0)
-            return canonical_bytes(env)
+            return measure(env)
 
         z = zero_size()
         while z > budget and kept:
@@ -792,7 +827,7 @@ def assemble_context(
                 env = state_envelope(
                     kept, kept_slices, ordered, omitted_slices, trial, None,
                     False, status, budget, ml, offset=offset)
-                if canonical_bytes(env) <= budget:
+                if measure(env) <= budget:
                     page = trial
                     continue
                 break
@@ -814,7 +849,7 @@ def assemble_context(
         # R1 guard: re-measure the final envelope; fall back (drop page records,
         # then trim content) until it fits or no further fallback is possible.
         guard = 0
-        while canonical_bytes(final) > budget and guard < (len(units) + len(page) + 4):
+        while measure(final) > budget and guard < (len(units) + len(page) + 4):
             guard += 1
             if page:
                 page.pop()
@@ -890,7 +925,7 @@ def assemble_context(
         oms = state["omitted_slices"]
         need = 0
         for j in range(0, p + 1):
-            size = canonical_bytes(state_envelope(
+            size = measure(state_envelope(
                 kept, kept_slices, ordered, oms, [ordered[j]], None, False,
                 state["status"], x, state["ml"], offset=j))
             need = max(need, size)
@@ -933,7 +968,7 @@ def assemble_context(
         page_route = 0
         for j in range(0, p + 1):
             # entry j is delivered as a single-record page at cursor offset j
-            size = canonical_bytes(state_envelope(
+            size = measure(state_envelope(
                 kept, kept_slices, ordered, oms, [ordered[j]], None, False,
                 state["status"], ref_req, ref_ml, offset=j))
             page_route = max(page_route, size)
@@ -959,7 +994,7 @@ def assemble_context(
                     break
                 seen_c.add(c)
                 ml_c = mlr_for(c, t0, 0)
-                measured = canonical_bytes(state_envelope(
+                measured = measure(state_envelope(
                     kept_u, kept_s_u, list(ordered_u), oms_u, [], t0, True,
                     status_u, c, ml_c, offset=0))
                 if measured == c:
@@ -975,7 +1010,7 @@ def assemble_context(
             ref_ml_min = mlr_for(ref_req, t0, 0)
             a_min = 0
             for j in range(0, p_min + 1):
-                size = canonical_bytes(state_envelope(
+                size = measure(state_envelope(
                     minimal_kept, set(), minimal_omitted,
                     minimal_omitted_slice_count, [minimal_omitted[j]], None,
                     False, STATUS_BUDGET_FORCED_MINIMAL, ref_req, ref_ml_min,
@@ -1026,11 +1061,11 @@ def assemble_context(
             exception = {"requested_bytes": budget_bytes,
                          "minimum_legal_bytes": minimum_legal,
                          "serialized_bytes": 0, "reason": REASON_BELOW_MINIMUM}
-            return state_envelope(
+            return present(state_envelope(
                 minimal_kept, set(), minimal_omitted,
                 minimal_omitted_slice_count, [], next_minimum, True,
                 STATUS_BUDGET_INSUFFICIENT, budget_bytes, minimum_legal,
-                satisfied=False, exception=exception)
+                satisfied=False, exception=exception))
 
     final, state = run_pipeline(budget_bytes, t0, cursor_offset)
     if final["continuation"].get("next_record_minimum_bytes") is not None:
@@ -1046,11 +1081,11 @@ def assemble_context(
                 exception = {"requested_bytes": budget_bytes,
                              "minimum_legal_bytes": new_mlr,
                              "serialized_bytes": 0, "reason": REASON_BELOW_MINIMUM}
-                return state_envelope(
+                return present(state_envelope(
                     minimal_kept, set(), minimal_omitted,
                     minimal_omitted_slice_count, [], next_minimum, True,
                     STATUS_BUDGET_INSUFFICIENT, budget_bytes, new_mlr,
-                    satisfied=False, exception=exception)
+                    satisfied=False, exception=exception))
             final, _ = run_pipeline(budget_bytes, next_minimum, cursor_offset)
         else:
             # no verified minimum: do NOT report an unverified estimate
@@ -1058,4 +1093,4 @@ def assemble_context(
                 set(state["kept"]), set(state["kept_slices"]), state["ordered"],
                 state["omitted_slices"], [], None, True, state["status"],
                 budget_bytes, state["ml"], offset=cursor_offset)
-    return final
+    return present(final)
