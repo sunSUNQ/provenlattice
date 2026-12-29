@@ -18,7 +18,7 @@ from .execution_query import query_execution
 from .explorer import OPERATIONS as EXPLORER_OPERATIONS
 from .explorer import explore as run_explorer
 from .orchestrator import AnalysisRequestError, analyze_scope
-from .query import GraphQuery
+from .query import COMPOSITE_SCHEMA, GraphQuery
 from .retrieval import ALL_MODES
 from .shard import BuildAwareShardStrategy, DirectoryShardStrategy, StructuralShardStrategy
 
@@ -57,6 +57,16 @@ def _bool_choice(value: str) -> bool:
     if lowered in {"false", "0", "no"}:
         return False
     raise argparse.ArgumentTypeError(f"expected true/false: {value!r}")
+
+
+def _json_object(value: str) -> dict:
+    try:
+        parsed = json.loads(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"expected a JSON object: {value!r}") from error
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError(f"expected a JSON object: {value!r}")
+    return parsed
 
 
 def _add_analysis_options(command: argparse.ArgumentParser, *, multi_target: bool) -> None:
@@ -291,6 +301,35 @@ def build_parser() -> argparse.ArgumentParser:
     context_budget.add_argument(
         "--budget", type=_non_negative_int, default=6000,
         help="context budget in bytes (default: 6000)")
+    composite_query = command("composite-query")
+    composite_query.add_argument("query", help="explicit symbol or task text")
+    composite_query.add_argument(
+        "--query-type", required=True, choices=("symbol", "task"),
+        help="explicit input mode: symbol or task (never guessed)")
+    composite_query.add_argument(
+        "--intent", choices=("locate", "context", "relations"), default=None,
+        help="optional intent echo (locate/context/relations)")
+    composite_query.add_argument(
+        "--include-source", type=_bool_choice, default=True,
+        help="include source spans/slices (true/false; default: true)")
+    composite_query.add_argument(
+        "--include-callers", action="store_true",
+        help="include one-hop callers (symbol mode; default off)")
+    composite_query.add_argument(
+        "--include-callees", action="store_true",
+        help="include one-hop callees (symbol mode; default off)")
+    composite_query.add_argument(
+        "--include-references", action="store_true",
+        help="include bounded references list (symbol mode; default off)")
+    composite_query.add_argument(
+        "--candidate-limit", type=_positive_int, default=None,
+        help="candidate / relation list cap (default: 15)")
+    composite_query.add_argument(
+        "--context-budget", type=_non_negative_int, default=None,
+        help="byte budget delegated to PL-03 context-budget (default: 6000)")
+    composite_query.add_argument(
+        "--continuation", type=_json_object, default=None,
+        help="pagination cursor from a previous task-mode result (JSON object)")
     execution = command("execution")
     execution.add_argument("repo", nargs="?", default=".")
     execution.add_argument("--file", default=None)
@@ -487,6 +526,32 @@ def _run(args: argparse.Namespace) -> dict:
                               "freshness": error.freshness}}
         except sqlite3.DatabaseError:
             return {"schema": "pl-03-context-budget-v1", "status": "corrupt"}
+        return result
+    if args.command == "composite-query":
+        payload = {"schema": COMPOSITE_SCHEMA, "query": args.query,
+                   "query_type": args.query_type}
+        if not database.exists():
+            return {**payload, "status": "not_built"}
+        try:
+            with GraphQuery(database) as query:
+                result = query.composite_query(
+                    args.query, query_type=args.query_type, intent=args.intent,
+                    include_source=args.include_source,
+                    include_callers=args.include_callers,
+                    include_callees=args.include_callees,
+                    include_references=args.include_references,
+                    candidate_limit=args.candidate_limit,
+                    context_budget=args.context_budget,
+                    continuation=args.continuation)
+        except ValueError as error:
+            return {**payload, "status": "error",
+                    "error": {"code": "invalid_input", "detail": str(error)}}
+        except StaleGraphError as error:
+            return {**payload, "status": "stale",
+                    "error": {"code": "stale_graph", "detail": str(error),
+                              "freshness": error.freshness}}
+        except sqlite3.DatabaseError:
+            return {**payload, "status": "corrupt"}
         return result
     try:
         with GraphQuery(database, allow_stale=args.command == "status") as query:
