@@ -4,9 +4,11 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from pprint import pprint
 
+from .context_budget import canonical_serialize
 from .graph import StaleGraphError, full_index
 from .incremental import incremental_update
 from .knowledge import index_knowledge
@@ -282,6 +284,13 @@ def build_parser() -> argparse.ArgumentParser:
     retrieval.add_argument(
         "--identifier", action="append", dest="identifiers", default=[],
         help="explicit identifier (repeatable); probed before derived terms")
+    context_budget = command("context-budget")
+    context_budget.add_argument(
+        "--candidates-file", required=True,
+        help="JSON file with a candidate list (or {\"candidates\": [...]})")
+    context_budget.add_argument(
+        "--budget", type=_non_negative_int, default=6000,
+        help="context budget in bytes (default: 6000)")
     execution = command("execution")
     execution.add_argument("repo", nargs="?", default=".")
     execution.add_argument("--file", default=None)
@@ -448,6 +457,37 @@ def _run(args: argparse.Namespace) -> dict:
             return {"schema": "pl-01-retrieval-v1", "status": "corrupt",
                     "task_text": args.task_text}
         return result
+    if args.command == "context-budget":
+        candidates_file = Path(args.candidates_file)
+        if not candidates_file.exists():
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "candidates_file_missing",
+                              "detail": str(candidates_file)}}
+        try:
+            payload = json.loads(candidates_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "candidates_file_invalid", "detail": str(error)}}
+        candidates = payload.get("candidates") if isinstance(payload, dict) else payload
+        if not isinstance(candidates, list):
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "candidates_invalid",
+                              "detail": "expected a list or {\"candidates\": [...]}"}}
+        if not database.exists():
+            return {"schema": "pl-03-context-budget-v1", "status": "not_built"}
+        try:
+            with GraphQuery(database) as query:
+                result = query.assemble_context(candidates, args.budget)
+        except ValueError as error:
+            return {"schema": "pl-03-context-budget-v1", "status": "error",
+                    "error": {"code": "invalid_input", "detail": str(error)}}
+        except StaleGraphError as error:
+            return {"schema": "pl-03-context-budget-v1", "status": "stale",
+                    "error": {"code": "stale_graph", "detail": str(error),
+                              "freshness": error.freshness}}
+        except sqlite3.DatabaseError:
+            return {"schema": "pl-03-context-budget-v1", "status": "corrupt"}
+        return result
     try:
         with GraphQuery(database, allow_stale=args.command == "status") as query:
             if args.command == "status":
@@ -529,6 +569,21 @@ def _run(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     result = run(args)
+    if args.command == "context-budget":
+        # Delivery contract (A1 D6 / ruling A): emit exactly the canonical
+        # bytes the budget accounting measured, followed by one terminal
+        # newline.  The terminal newline is NOT counted in serialized_bytes.
+        # No pretty-printing or outer re-expansion is allowed to inflate the
+        # delivered payload; other commands keep their existing output.
+        payload = canonical_serialize(result) + "\n"
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            sys.stdout.flush()
+            buffer.write(payload.encode("utf-8"))
+            buffer.flush()
+        else:
+            sys.stdout.write(payload)
+        return 0
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))
     else:
