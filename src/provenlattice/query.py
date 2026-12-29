@@ -24,6 +24,10 @@ CROSS_RELATIONS = {"DESCRIBES", "CONSTRAINS", "IMPLEMENTED_BY", "VERIFIED_BY",
 
 RAW_REFERENCE_MATCH_MODES = ("exact", "prefix", "substring")
 
+COMPOSITE_SCHEMA = "pl-02-composite-query-v1"
+COMPOSITE_QUERY_TYPES = ("symbol", "task")
+COMPOSITE_INTENTS = ("locate", "context", "relations")
+
 
 def _candidate_symbol_ids(row: dict) -> set[str]:
     """The candidate symbol ids a raw reference records, decoded."""
@@ -49,6 +53,15 @@ def _row_metadata(row: dict) -> dict:
 
 def _row_is_test(row: dict) -> bool:
     return bool(_row_metadata(row).get("is_test"))
+
+
+def _validate_context_budget(value) -> int:
+    """Same fail-fast rule as the PL-03 budget contract (bytes, int, >= 0)."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError("budget_bytes must be an int")
+    if value < 0:
+        raise ValueError("budget_bytes must be >= 0")
+    return value
 
 
 def _raw_name_clause(match: str, value: str) -> tuple[str, tuple]:
@@ -347,7 +360,7 @@ class GraphQuery:
         chosen, _ = self._resolve_candidates(symbol)
         return chosen
 
-    def get_definition(self, symbol: str) -> dict:
+    def _definition_core(self, symbol: str) -> tuple[dict, list[dict]]:
         started = time.perf_counter()
         chosen, candidates = self._resolve_candidates(symbol)
         data = decode_row(chosen) if chosen else None
@@ -369,7 +382,10 @@ class GraphQuery:
                     {"symbol_id": row["id"], "kind": row["kind"],
                      "qualified_name": row["qualified_name"]}
                     for row in sorted(definitions, key=lambda row: (row["qualified_name"], row["id"]))]
-        return result
+        return result, candidates
+
+    def get_definition(self, symbol: str) -> dict:
+        return self._definition_core(symbol)[0]
 
     def _neighbors(self, symbol: str, edge_type: str, incoming: bool,
                    anchor_row: dict | None = None) -> dict:
@@ -1534,18 +1550,8 @@ class GraphQuery:
         result["graph_generation"] = self.graph_generation
         return result
 
-    def assemble_context(self, candidates: list[dict],
-                         budget_bytes: int = DEFAULT_CONTEXT_BUDGET,
-                         primary_identities: tuple = (),
-                         omitted_cursor: dict | None = None) -> dict:
-        """PL-03 candidate-level context budget assembly (A1 amended contract).
-
-        Enriches graph candidates with their definite declaration/definition
-        flag from the graph (``definition`` metadata; a missing flag stays
-        unknown - ``None`` - and is never inferred), restricts source reads to
-        the graph ``files`` inventory, and binds the pagination digest to the
-        graph snapshot (base commit).
-        """
+    def _budget_inputs(self, candidates: list[dict]) -> dict:
+        """PL-03 wrapper inputs: graph root/inventory, definition flags, validity, snapshot."""
         repository = self.storage.repository()
         repository_row = dict(repository) if repository else {}
         root = str(repository_row.get("root_path") or "")
@@ -1571,11 +1577,460 @@ class GraphQuery:
                     metadata = {}
             if isinstance(metadata, dict) and "definition" in metadata:
                 flags[symbol_id] = bool(metadata.get("definition"))
+        return {"repo_root": root, "snapshot": commit, "allowed_files": allowed,
+                "definition_flags": flags, "symbol_validity": validity}
+
+    def assemble_context(self, candidates: list[dict],
+                         budget_bytes: int = DEFAULT_CONTEXT_BUDGET,
+                         primary_identities: tuple = (),
+                         omitted_cursor: dict | None = None,
+                         *, final_view=None, include_source: bool = True) -> dict:
+        """PL-03 candidate-level context budget assembly (A1 amended contract).
+
+        Enriches graph candidates with their definite declaration/definition
+        flag from the graph (``definition`` metadata; a missing flag stays
+        unknown - ``None`` - and is never inferred), restricts source reads to
+        the graph ``files`` inventory, and binds the pagination digest to the
+        graph snapshot (base commit).
+
+        ``final_view`` / ``include_source`` are additive PL-02 composite
+        parameters: ``final_view`` lets PL-03 budget the final externally
+        shaped object (see ``context_budget.assemble_context``), and
+        ``include_source=False`` skips source slicing/reading entirely
+        (navigation-only assembly, ``slices_status="unavailable"``).
+        """
+        inputs = self._budget_inputs(candidates)
         return assemble_context(
-            candidates, budget_bytes, repo_root=root,
-            definition_flags=flags, primary_identities=primary_identities,
-            omitted_cursor=omitted_cursor, snapshot=commit,
-            allowed_files=allowed, symbol_validity=validity)
+            candidates, budget_bytes,
+            repo_root=inputs["repo_root"] if include_source else "",
+            definition_flags=inputs["definition_flags"],
+            primary_identities=primary_identities,
+            omitted_cursor=omitted_cursor, snapshot=inputs["snapshot"],
+            allowed_files=inputs["allowed_files"] if include_source else None,
+            symbol_validity=inputs["symbol_validity"],
+            final_view=final_view)
+
+    # -- PL-02 composite query (symbol + task dual mode) -------------------------
+
+    @staticmethod
+    def _definition_flag_value(metadata) -> bool | None:
+        """Definite declaration/definition flag; a missing flag stays unknown."""
+        if isinstance(metadata, dict) and "definition" in metadata:
+            return bool(metadata.get("definition"))
+        return None
+
+    @staticmethod
+    def _composite_entry(command: str, args: dict, reason: str) -> dict:
+        return {"command": command, "args": args, "status": "available",
+                "reason": reason}
+
+    def _competing_symbols(self, resolution: list[dict]) -> list[dict]:
+        """Same-name symbols still in competition after declaration pairing.
+
+        A declaration row (``metadata.definition is False``) is paired with its
+        definition and does not compete; every remaining symbol row competes
+        when more than one is left.  Same order as ``definition_candidates``:
+        ``(qualified_name, id)``.
+        """
+        if len(resolution) <= 1:
+            return []
+        symbols = [row for row in resolution if row.get("kind") in SYMBOL_KINDS]
+        if len(symbols) <= 1:
+            return []
+        definitions = [row for row in symbols if self._definition_flag(row)]
+        competing = definitions if definitions else symbols
+        if len(competing) <= 1:
+            return []
+        return sorted(competing, key=lambda row: (row["qualified_name"], row["id"]))
+
+    def composite_query(self, query: str, *, query_type: str, intent: str | None = None,
+                        include_source: bool = True, include_callers: bool = False,
+                        include_callees: bool = False, include_references: bool = False,
+                        candidate_limit: int | None = None,
+                        context_budget: int | None = None,
+                        continuation: dict | None = None) -> dict:
+        """PL-02 unified composite-query entry (explicit symbol or task mode).
+
+        Both modes deliver through PL-03 (``assemble_context``): the final
+        composite object is handed to PL-03 as its ``final_view``, so the byte
+        budget, the ``serialized_bytes`` fixed point, the minimum legal
+        response, omission markers and the pagination cursor are all computed
+        on the delivered object itself (``budget.serialized_bytes`` equals the
+        canonical byte count of the emitted payload; normal-path payloads stay
+        within ``context_budget``).  Symbol mode feeds the resolved anchor
+        symbol as the PL-03 primary candidate unit (source slices carry
+        original-file UTF-8 byte coordinates); task mode feeds PL-01 retrieval
+        candidates.  Composite never trims by itself.
+        """
+        if not isinstance(query, str):
+            raise ValueError("query must be a string")
+        if query_type not in COMPOSITE_QUERY_TYPES:
+            raise ValueError(
+                f"query_type is required and must be one of {COMPOSITE_QUERY_TYPES}")
+        if intent is not None and intent not in COMPOSITE_INTENTS:
+            raise ValueError(f"intent must be one of {COMPOSITE_INTENTS}")
+        for name, value in (("include_source", include_source),
+                            ("include_callers", include_callers),
+                            ("include_callees", include_callees),
+                            ("include_references", include_references)):
+            if not isinstance(value, bool):
+                raise ValueError(f"{name} must be a bool")
+        if candidate_limit is None:
+            limit = CANDIDATE_CAP
+        elif (isinstance(candidate_limit, int) and not isinstance(candidate_limit, bool)
+              and candidate_limit >= 1):
+            limit = candidate_limit
+        else:
+            raise ValueError("candidate_limit must be a positive int")
+        if continuation is not None and not isinstance(continuation, dict):
+            raise ValueError("continuation must be an object")
+        budget_value = DEFAULT_CONTEXT_BUDGET if context_budget is None else context_budget
+        _validate_context_budget(budget_value)
+        if query_type == "task":
+            return self._composite_task(
+                query, intent=intent, include_source=include_source, limit=limit,
+                budget_value=budget_value, continuation=continuation)
+        return self._composite_symbol(
+            query, intent=intent, include_source=include_source,
+            include_callers=include_callers, include_callees=include_callees,
+            include_references=include_references, limit=limit,
+            budget_value=budget_value, continuation=continuation)
+
+    @staticmethod
+    def _composite_truncation(envelope: dict,
+                              relation_omitted: dict | None = None) -> dict:
+        """Truncation report derived from the PL-03 envelope (passthrough)."""
+        pl = envelope["truncation"]
+        truncation = {
+            "truncated": bool(pl.get("truncated")),
+            "omitted_by_budget": pl.get("omitted_by_budget"),
+            "next_offset": pl.get("next_offset"),
+            "omitted_count": envelope["omitted_count"],
+            "omitted_by_budget_count": envelope["omitted_by_budget_count"],
+            "omitted_slice_count": envelope["omitted_slice_count"],
+            "dedup_slice_count": envelope["dedup_slice_count"]}
+        if relation_omitted is not None:
+            # candidate_limit cap on the optional relation lists (not a budget
+            # omission; kept separate from the PL-03 truncation fields).
+            truncation["omitted_relations"] = dict(relation_omitted)
+        return truncation
+
+    @staticmethod
+    def _relation_evidence_index(result: dict) -> dict[str, list[str]]:
+        """Map neighbour node id -> sorted relation edge evidence ids."""
+        index: dict[str, set] = {}
+        for item in result.get("evidence") or []:
+            if not isinstance(item, dict):
+                continue
+            evidence_id = item.get("evidence_id")
+            if not evidence_id:
+                continue
+            for key in (item.get("source_id"), item.get("target_id")):
+                if key:
+                    index.setdefault(str(key), set()).add(str(evidence_id))
+        return {key: sorted(value) for key, value in index.items()}
+
+    def _relation_item(self, row: dict, evidence_index: dict) -> dict:
+        """Compact one-hop relation item: identity, position, relation, evidence.
+
+        Raw ``get_*`` rows carry internal repo/shard/file hashes and large
+        metadata blobs; the composite delivers the agent-facing identity and
+        keeps the edge evidence chain (module-external provenance stays
+        reachable via the existing one-hop commands).
+        """
+        evidence_ids = evidence_index.get(str(row.get("id"))) or []
+        if not evidence_ids:
+            evidence_ids = [self._node_evidence(row).evidence_id]
+        return {
+            "symbol_id": row.get("id"), "name": row.get("name"),
+            "qualified_name": row.get("qualified_name"), "kind": row.get("kind"),
+            "language": row.get("language"), "file": self._source_path(row),
+            "start_line": row.get("start_line"), "end_line": row.get("end_line"),
+            "signature": row.get("signature"), "relation": row.get("relation"),
+            "evidence_ids": list(evidence_ids)}
+
+    @staticmethod
+    def _merge_continuation_entries(base: list[dict], extra: list[dict]) -> list[dict]:
+        """Append composite entries, skipping command+args duplicates."""
+        merged = list(base)
+        seen = {(entry.get("command"), tuple(sorted((entry.get("args") or {}).items())))
+                for entry in merged if isinstance(entry, dict)}
+        for entry in extra:
+            key = (entry.get("command"), tuple(sorted((entry.get("args") or {}).items())))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(entry)
+        return merged
+
+    def _composite_symbol(self, query: str, *, intent, include_source, include_callers,
+                          include_callees, include_references, limit,
+                          budget_value, continuation) -> dict:
+        definition, resolution = self._definition_core(query)
+        anchor = definition["data"]
+        if anchor is None:
+            entries = [
+                self._composite_entry("symbol", {"name": query}, "candidate_navigation"),
+                self._composite_entry("retrieval", {"task_text": query, "mode": "all"},
+                                      "candidate_navigation"),
+                self._composite_entry("raw-references",
+                                      {"raw_name": query, "match": "exact"},
+                                      "candidate_navigation"),
+            ]
+            relation_omitted = {"callers": 0, "callees": 0, "references": 0}
+
+            def view_not_found(envelope: dict) -> dict:
+                return {
+                    "schema": COMPOSITE_SCHEMA, "query": query, "query_type": "symbol",
+                    "intent": intent,
+                    "status": ("budget_insufficient"
+                               if envelope["status"] == "budget_insufficient"
+                               else "not_found"),
+                    "budget_status": envelope["status"],
+                    "source": {
+                        "mode": "symbol",
+                        "components": ["definition", "context-budget"],
+                        "sections": {
+                            "target": None, "definition_flags": None,
+                            "source_spans": "context-budget", "candidates": "context-budget",
+                            "ambiguous": "definition", "callers": None, "callees": None,
+                            "references": None, "truncation": "context-budget",
+                            "continuation": "composite-query"}},
+                    "target": None, "definition_flags": [], "source_spans": [],
+                    "candidates": [], "ambiguous": [], "callers": [], "callees": [],
+                    "references": [], "caller_group": None,
+                    "omitted_by_budget": envelope["omitted_by_budget"],
+                    "truncation": self._composite_truncation(envelope, relation_omitted),
+                    "continuation": {
+                        "entries": entries,
+                        "cursor": envelope["continuation"]["cursor"],
+                        "next_record_minimum_bytes":
+                            envelope["continuation"]["next_record_minimum_bytes"]},
+                    "budget": envelope["budget"],
+                    "serialized_bytes": envelope["serialized_bytes"],
+                    "token_estimate": envelope["token_estimate"],
+                }
+
+            return self.assemble_context(
+                [], budget_value, omitted_cursor=continuation,
+                final_view=view_not_found, include_source=include_source)
+
+        anchor_evidence = self._node_evidence(anchor)
+        anchor_file = self._source_path(anchor)
+        anchor_flag = self._definition_flag_value(anchor.get("metadata"))
+        target = {
+            "symbol_id": anchor["id"], "name": anchor.get("name"),
+            "qualified_name": anchor.get("qualified_name"),
+            "kind": anchor.get("kind"), "language": anchor.get("language"),
+            "file": anchor_file, "start_line": anchor.get("start_line"),
+            "end_line": anchor.get("end_line"), "signature": anchor.get("signature"),
+            "definition_flag": anchor_flag,
+            "evidence_ids": [anchor_evidence.evidence_id]}
+        definition_flags = [{
+            "symbol_id": anchor["id"], "name": anchor.get("name"),
+            "qualified_name": anchor.get("qualified_name"), "kind": anchor.get("kind"),
+            "file": anchor_file, "start_line": anchor.get("start_line"),
+            "end_line": anchor.get("end_line"), "definition_flag": anchor_flag,
+            "origin": "target", "source": "definition",
+            "evidence_ids": [anchor_evidence.evidence_id]}]
+        for declaration in definition.get("related_declarations") or []:
+            definition_flags.append({
+                "symbol_id": declaration["id"], "name": declaration.get("name"),
+                "qualified_name": declaration.get("qualified_name"),
+                "kind": declaration.get("kind"), "file": self._source_path(declaration),
+                "start_line": declaration.get("start_line"),
+                "end_line": declaration.get("end_line"),
+                "definition_flag": self._definition_flag_value(declaration.get("metadata")),
+                "origin": "related_declaration", "source": "definition",
+                "evidence_ids": [self._node_evidence(declaration).evidence_id]})
+        ambiguous = []
+        for raw_row in self._competing_symbols(resolution):
+            row = decode_row(raw_row)
+            ambiguous.append({
+                "symbol_id": row["id"], "name": row.get("name"), "kind": row.get("kind"),
+                "qualified_name": row.get("qualified_name"), "file": self._source_path(row),
+                "start_line": row.get("start_line"), "end_line": row.get("end_line"),
+                "definition_flag": self._definition_flag_value(row.get("metadata")),
+                "source": "definition", "status": "ambiguous",
+                "evidence_ids": [self._node_evidence(row).evidence_id]})
+        relation_lists: dict[str, list] = {}
+        relation_omitted: dict[str, int] = {}
+        relation_sources: dict[str, str | None] = {}
+        components = ["definition", "context-budget"]
+        caller_group = None
+        fetches = (("callers", include_callers, self.get_callers),
+                   ("callees", include_callees, self.get_callees),
+                   ("references", include_references, self.get_references))
+        for section, flag, fetch in fetches:
+            result = fetch(anchor["id"]) if flag else None
+            data = result["data"] if flag else []
+            evidence_index = self._relation_evidence_index(result) if flag else {}
+            relation_lists[section] = [self._relation_item(row, evidence_index)
+                                       for row in data[:limit]]
+            relation_omitted[section] = max(len(data) - limit, 0) if flag else 0
+            relation_sources[section] = section if flag else None
+            if flag:
+                components.append(section)
+            if section == "callers" and flag:
+                caller_group = result.get("caller_group")
+        extra_entries = [
+            self._composite_entry("task-context", {"symbol": anchor["id"]},
+                                  "full_task_context"),
+            self._composite_entry("explain-symbol", {"anchor": anchor["id"]},
+                                  "evidence_bundle"),
+        ]
+        if not include_callers:
+            extra_entries.append(self._composite_entry("callers", {"symbol": anchor["id"]},
+                                                       "on_demand_callers"))
+        if not include_callees:
+            extra_entries.append(self._composite_entry("callees", {"symbol": anchor["id"]},
+                                                       "on_demand_callees"))
+        if not include_references:
+            extra_entries.append(self._composite_entry("references", {"symbol": anchor["id"]},
+                                                       "on_demand_references"))
+        semantic_status = "ambiguous" if ambiguous else "available"
+        anchor_candidate = {
+            "name": anchor.get("name"), "kind": anchor.get("kind"),
+            "file": anchor_file, "start_line": anchor.get("start_line"),
+            "end_line": anchor.get("end_line"), "symbol_id": anchor["id"],
+            "source": "graph", "rank": 1, "entry_source": ["symbol"]}
+        source_section = {
+            "mode": "symbol", "components": components,
+            "sections": {
+                "target": "definition", "definition_flags": "definition",
+                "source_spans": "context-budget", "candidates": "context-budget",
+                "ambiguous": "definition", **relation_sources,
+                "truncation": "context-budget", "continuation": "composite-query"}}
+
+        def view_symbol(envelope: dict) -> dict:
+            slices = envelope["slices"]
+            source_spans = [{"slice_id": slice_id, **slices[slice_id]}
+                            for slice_id in sorted(slices)]
+            entries = self._merge_continuation_entries(
+                envelope["continuation"]["entries"], extra_entries)
+            return {
+                "schema": COMPOSITE_SCHEMA, "query": query, "query_type": "symbol",
+                "intent": intent,
+                "status": ("budget_insufficient"
+                           if envelope["status"] == "budget_insufficient"
+                           else semantic_status),
+                "budget_status": envelope["status"],
+                "source": source_section,
+                "target": target, "definition_flags": definition_flags,
+                "source_spans": source_spans, "candidates": envelope["units"],
+                "ambiguous": ambiguous,
+                "callers": relation_lists["callers"],
+                "callees": relation_lists["callees"],
+                "references": relation_lists["references"],
+                "caller_group": caller_group,
+                "omitted_by_budget": envelope["omitted_by_budget"],
+                "truncation": self._composite_truncation(envelope, relation_omitted),
+                "continuation": {
+                    "entries": entries,
+                    "cursor": envelope["continuation"]["cursor"],
+                    "next_record_minimum_bytes":
+                        envelope["continuation"]["next_record_minimum_bytes"]},
+                "budget": envelope["budget"],
+                "serialized_bytes": envelope["serialized_bytes"],
+                "token_estimate": envelope["token_estimate"]}
+
+        return self.assemble_context(
+            [anchor_candidate], budget_value, primary_identities=(anchor["id"],),
+            omitted_cursor=continuation, final_view=view_symbol,
+            include_source=include_source)
+
+    def _composite_task(self, query: str, *, intent, include_source, limit,
+                        budget_value, continuation) -> dict:
+        retrieval = self.retrieve(query, limit=limit)
+        candidates_in = retrieval["candidates"]
+        status = {"available": "available", "ambiguous": "ambiguous",
+                  "empty": "empty"}[retrieval["status"]]
+        ambiguity = retrieval.get("ambiguity") or []
+        ambiguous = []
+        for group in ambiguity:
+            for candidate in group.get("candidates") or []:
+                ambiguous.append({
+                    "symbol_id": candidate.get("symbol_id"),
+                    "name": group.get("name"),
+                    "kind": candidate.get("kind"),
+                    "qualified_name": candidate.get("qualified_name"),
+                    "source": "retrieval", "status": "ambiguous"})
+        ambiguous_names: list[str] = []
+        for group in ambiguity:
+            name = group.get("name")
+            if name and name not in ambiguous_names:
+                ambiguous_names.append(name)
+        source_section = {
+            "mode": "task", "components": ["retrieval", "context-budget"],
+            "sections": {
+                "target": None, "definition_flags": "context-budget",
+                "source_spans": "context-budget", "candidates": "retrieval+context-budget",
+                "ambiguous": "retrieval", "callers": None, "callees": None,
+                "references": None, "truncation": "context-budget",
+                "continuation": "composite-query"}}
+
+        def view_task(envelope: dict) -> dict:
+            units = envelope["units"]
+            slices = envelope["slices"]
+            spans = [{"slice_id": slice_id, **slices[slice_id]}
+                     for slice_id in sorted(slices)]
+            definition_flags = []
+            for unit in units:
+                nav = unit["nav"]
+                definition_flags.append({
+                    "symbol_id": nav.get("symbol_id"), "name": nav.get("name"),
+                    "kind": nav.get("kind"), "file": nav.get("file"),
+                    "start_line": nav.get("start_line"), "end_line": nav.get("end_line"),
+                    "definition_flag": nav.get("definition_flag"),
+                    "source": "context-budget"})
+            entries = [*envelope["continuation"]["entries"]]
+            if status == "available" and units:
+                top = next((unit["nav"] for unit in units
+                            if unit["nav"].get("symbol_id")), None)
+                if top is not None:
+                    entries.extend([
+                        self._composite_entry("task-context", {"symbol": top["symbol_id"]},
+                                              "primary_candidate_context"),
+                        self._composite_entry("explain-symbol", {"anchor": top["symbol_id"]},
+                                              "primary_candidate_evidence")])
+            elif status == "ambiguous":
+                for name in ambiguous_names[:limit]:
+                    entries.append(self._composite_entry(
+                        "definition", {"symbol": name}, "ambiguous_candidate_navigation"))
+            elif status == "empty":
+                entries.extend([
+                    self._composite_entry("symbol", {"name": query}, "candidate_navigation"),
+                    self._composite_entry("raw-references",
+                                          {"raw_name": query, "match": "substring", "limit": 20},
+                                          "candidate_navigation"),
+                    self._composite_entry("retrieval",
+                                          {"task_text": query, "mode": "text"},
+                                          "candidate_navigation")])
+            return {
+                "schema": COMPOSITE_SCHEMA, "query": query, "query_type": "task",
+                "intent": intent,
+                "status": ("budget_insufficient"
+                           if envelope["status"] == "budget_insufficient"
+                           else status),
+                "budget_status": envelope["status"],
+                "source": source_section,
+                "target": None, "definition_flags": definition_flags,
+                "source_spans": spans, "candidates": units, "ambiguous": ambiguous,
+                "callers": [], "callees": [], "references": [], "caller_group": None,
+                "omitted_by_budget": envelope["omitted_by_budget"],
+                "truncation": self._composite_truncation(envelope),
+                "continuation": {
+                    "entries": entries,
+                    "cursor": envelope["continuation"]["cursor"],
+                    "next_record_minimum_bytes":
+                        envelope["continuation"]["next_record_minimum_bytes"]},
+                "budget": envelope["budget"],
+                "serialized_bytes": envelope["serialized_bytes"],
+                "token_estimate": envelope["token_estimate"]}
+
+        return self.assemble_context(
+            candidates_in, budget_value, omitted_cursor=continuation,
+            final_view=view_task, include_source=include_source)
 
     def explain_symbol(self, symbol: str, *, max_evidence: int = 20, max_symbols: int = 8,
                        max_edges: int = 12, max_sections: int = 6,
