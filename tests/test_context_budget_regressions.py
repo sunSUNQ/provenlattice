@@ -200,27 +200,71 @@ class R1BudgetStrictnessTests(_Base):
 
 
 class R2NextRecordMinimumTests(_Base):
-    """R2: next_record_minimum_bytes must be sufficient in one hop."""
+    """R2: next_record_minimum_bytes must let the BLOCKED TARGET be obtained.
+
+    R3 留痕：按第三轮合同（第二轮回审 Task B/C）将 round-2 的弱判据（“fresh 首页
+    >=1 条任意记录”）更新为**目标身份强验收**：在提示预算下重新查询并完整合法
+    分页后，原阻塞目标（stall 偏移处的 omitted 候选身份）必须实际可得（完整单元
+    或省略页）；不得仅凭首页任意记录判定成功。
+    """
 
     def _deliverable(self, cands: list[dict], budget: int,
                      omitted_cursor: dict | None = None) -> dict:
         return assemble_context(cands, budget, repo_root=self.root,
                                 omitted_cursor=omitted_cursor)
 
-    def _assert_one_hop(self, cands: list[dict], budget: int,
-                        omitted_cursor: dict | None = None) -> int | None:
-        first = self._deliverable(cands, budget, omitted_cursor)
-        nxt = first["continuation"].get("next_record_minimum_bytes")
+    def _walk(self, cands: list[dict], budget: int) -> dict:
+        page = self._deliverable(cands, budget)
+        units = [u["nav"]["name"] for u in page["units"]]
+        names: list[str] = []
+        sizes = [page["serialized_bytes"]]
+        guard = 0
+        while guard < 40:
+            guard += 1
+            names.extend(e["identity"]["name"] for e in page["omitted_by_budget"])
+            cursor = page["continuation"]["cursor"]
+            if cursor is None:
+                break
+            page = self._deliverable(cands, budget, cursor)
+            sizes.append(page["serialized_bytes"])
+        stalled = (page["omitted_by_budget"] == []
+                   and page["continuation"].get("next_record_minimum_bytes") is not None)
+        return {"all_names": set(units) | set(names), "units": units,
+                "sizes": sizes, "stalled": stalled,
+                "tail_nrm": page["continuation"].get("next_record_minimum_bytes")}
+
+    def _stall_target(self, cands: list[dict], budget: int) -> tuple[int | None, str | None]:
+        """Follow the walk to the first zero-progress tail: (nrm, blocked target)."""
+        page = self._deliverable(cands, budget)
+        guard = 0
+        while guard < 40:
+            guard += 1
+            if (page["omitted_by_budget"] == []
+                    and page["continuation"].get("next_record_minimum_bytes") is not None):
+                kept = {u["nav"]["name"] for u in page["units"]}
+                omitted_names = [c["name"] for c in cands
+                                 if c["name"] not in kept and c.get("rank") != 1]
+                offset = page["truncation"].get("next_offset") or 0
+                target = omitted_names[offset] if offset < len(omitted_names) else None
+                return page["continuation"]["next_record_minimum_bytes"], target
+            cursor = page["continuation"]["cursor"]
+            if cursor is None:
+                return None, None
+            page = self._deliverable(cands, budget, cursor)
+        raise AssertionError("walk guard exceeded")
+
+    def _assert_target_obtainable(self, cands: list[dict], budget: int) -> int | None:
+        nxt, target = self._stall_target(cands, budget)
         if nxt is None:
             return None
-        second = self._deliverable(cands, nxt, omitted_cursor)
-        self.assertNotEqual(second["status"], STATUS_BUDGET_INSUFFICIENT,
-                            f"next_record_minimum {nxt} still below MLR")
-        self.assertGreaterEqual(
-            len(second["omitted_by_budget"]), 1,
-            f"R2: minimum {nxt} (from budget {budget}) delivered no record "
-            f"(next={second['continuation'].get('next_record_minimum_bytes')})")
-        self.assertLessEqual(second["serialized_bytes"], nxt)
+        self.assertIsNotNone(target)
+        result = self._walk(cands, nxt)
+        self.assertIn(target, result["all_names"],
+                      f"R2: hint {nxt} (from budget {budget}) does not obtain the blocked "
+                      f"target {target!r}")
+        for size in result["sizes"]:
+            self.assertLessEqual(size, nxt)
+        self.assertLess(result["sizes"].__len__(), 40)
         return nxt
 
     def test_r2_std3_1000_chain_one_hop(self) -> None:
@@ -228,20 +272,20 @@ class R2NextRecordMinimumTests(_Base):
         first = self._deliverable(cands, 1000)
         self.assertEqual(first["omitted_by_budget"], [])
         self.assertIsNotNone(first["continuation"]["next_record_minimum_bytes"])
-        self._assert_one_hop(cands, 1000)
+        self._assert_target_obtainable(cands, 1000)
 
     def test_r2_std2_900_chain_one_hop(self) -> None:
         cands = std2()
         first = self._deliverable(cands, 900)
         self.assertIsNotNone(first["continuation"]["next_record_minimum_bytes"])
-        self._assert_one_hop(cands, 900)
+        self._assert_target_obtainable(cands, 900)
 
     def test_r2_sweep_std2_std3_many9_one_hop(self) -> None:
         checked = 0
         for name, cands in (("std2", std2()), ("std3", std3()),
                             ("many9", many_candidates(8))):
             for budget in range(900, 2600, 11):
-                nxt = self._assert_one_hop(cands, budget)
+                nxt = self._assert_target_obtainable(cands, budget)
                 if nxt is not None:
                     checked += 1
         self.assertGreater(checked, 20)
@@ -252,40 +296,31 @@ class R2NextRecordMinimumTests(_Base):
         self.assertEqual(floor["status"], STATUS_BUDGET_INSUFFICIENT)
         nxt = floor["continuation"]["next_record_minimum_bytes"]
         self.assertIsNotNone(nxt)
-        second = self._deliverable(cands, nxt)
-        self.assertGreaterEqual(len(second["omitted_by_budget"]), 1)
-        self.assertLessEqual(second["serialized_bytes"], nxt)
+        target = next(c["name"] for c in cands if c["rank"] != 1)
+        result = self._walk(cands, nxt)
+        self.assertIn(target, result["all_names"])
+        self.assertLessEqual(max(result["sizes"]), nxt)
 
     def test_r2_minimality_bruteforce_std2(self) -> None:
         cands = std2()
-        probe = self._deliverable(cands, 900)
-        nxt = probe["continuation"]["next_record_minimum_bytes"]
+        nxt, target = self._stall_target(cands, 900)
         self.assertIsNotNone(nxt)
-        # brute force: no smaller budget may deliver a record
+        self.assertIsNotNone(target)
+        # strong brute force: no smaller budget may obtain the blocked target
         for budget in range(900, nxt):
-            r = self._deliverable(cands, budget)
-            if r["status"] == STATUS_BUDGET_INSUFFICIENT:
-                continue
-            self.assertEqual(
-                r["omitted_by_budget"], [],
-                f"budget {budget} < {nxt} already delivers a record "
-                "(next_record_minimum is not minimal)")
-        at = self._deliverable(cands, nxt)
-        self.assertGreaterEqual(len(at["omitted_by_budget"]), 1)
+            self.assertNotIn(target, self._walk(cands, budget)["all_names"],
+                             f"budget {budget} < {nxt} already obtains {target}")
+        self.assertIn(target, self._walk(cands, nxt)["all_names"])
 
     def test_r2_minimality_bruteforce_std3(self) -> None:
         cands = std3()
-        probe = self._deliverable(cands, 900)
-        nxt = probe["continuation"]["next_record_minimum_bytes"]
+        nxt, target = self._stall_target(cands, 900)
         self.assertIsNotNone(nxt)
+        self.assertIsNotNone(target)
         for budget in range(900, nxt):
-            r = self._deliverable(cands, budget)
-            if r["status"] == STATUS_BUDGET_INSUFFICIENT:
-                continue
-            self.assertEqual(r["omitted_by_budget"], [],
-                             f"budget {budget} < {nxt} already delivers a record")
-        at = self._deliverable(cands, nxt)
-        self.assertGreaterEqual(len(at["omitted_by_budget"]), 1)
+            self.assertNotIn(target, self._walk(cands, budget)["all_names"],
+                             f"budget {budget} < {nxt} already obtains {target}")
+        self.assertIn(target, self._walk(cands, nxt)["all_names"])
 
     def test_r2_partial_pagination_next_minimum(self) -> None:
         # make the later omitted record (hub_08 at input index 8) large so a
@@ -309,26 +344,19 @@ class R2NextRecordMinimumTests(_Base):
                 break
         self.assertIsNotNone(found, "no partial-pagination zero-progress state")
         budget, cursor, page2 = found
+        target = (page2["truncation"].get("next_offset") is not None
+                  # the blocked record is the long one at the tail offset 7
+                  and "hub_long_" + "x" * 240)
         nxt = page2["continuation"]["next_record_minimum_bytes"]
-        # a budget change invalidates the old cursor (digest binds the budget);
-        # when the resolved minimum equals the current budget, the old cursor
-        # stays valid for that same budget (documented contract)
+        # a budget change invalidates the old cursor (digest binds the budget)
         if nxt != budget:
             with self.assertRaises(ValueError):
                 assemble_context(cands, nxt, repo_root=self.root,
                                  omitted_cursor=cursor)
-        # re-issuing a fresh query at the stated minimum delivers >= 1 record
-        fresh = self._deliverable(cands, nxt)
-        self.assertGreaterEqual(len(fresh["omitted_by_budget"]), 1)
-        self.assertLessEqual(fresh["serialized_bytes"], nxt)
-        # no smaller budget delivers a record (fresh call brute force window)
-        for b in range(max(0, nxt - 40), nxt):
-            rb = self._deliverable(cands, b)
-            if rb["status"] == STATUS_BUDGET_INSUFFICIENT:
-                continue
-            self.assertEqual(rb["omitted_by_budget"], [],
-                             f"budget {b} < {nxt} already delivers a record "
-                             "(next_record_minimum is not minimal)")
+        # strong: fresh re-issue at the stated minimum obtains the blocked target
+        fresh = self._walk(cands, nxt)
+        self.assertIn(target, fresh["all_names"])
+        self.assertLessEqual(max(fresh["sizes"]), nxt)
 
 
 class R3SharedSliceConsistencyTests(_Base):

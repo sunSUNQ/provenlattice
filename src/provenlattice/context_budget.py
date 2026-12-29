@@ -66,17 +66,28 @@ Continuation (D4, ruling B / R6):
       pass ``omitted_cursor`` back; a digest or offset mismatch is rejected
       with ``ValueError`` (fail-closed).  The digest binds every input that
       affects assembly, ordering, content, pagination or continuation
-      identity (R5): candidate identity sequence and order, ``entry_source``,
-      effective ``definition_flag``, ``text_windows`` content and positions,
-      delivered slice content digests, ``primary_identities``, budget and
-      snapshot.
-    - ``next_record_minimum_bytes`` (R2) is the smallest budget at which
-      re-issuing the same query (same candidates/snapshot; WITHOUT a cursor)
-      delivers at least one omitted record or the complete content.  It is
-      solved against the real re-assembly at that budget (bounded chain
-      iteration plus a bounded descent), not measured in the old budget's
-      trimming state; ``assemble_context(..., budget=X)`` therefore returns
-      at least one record and never exceeds ``X``.
+      identity (R5; round 3): candidate identity sequence and order,
+      ``entry_source``, effective ``definition_flag``, effective
+      ``symbol_validity``, ``text_windows`` content and positions, delivered
+      slice content digests AND effective byte coordinates
+      (``start_byte``/``end_byte`` of every computed slice),
+      ``primary_identities``, budget and snapshot.  An unrelated append that
+      leaves delivered content, coordinates and pagination unchanged keeps
+      the digest (the cursor stays valid).
+    - ``next_record_minimum_bytes`` (R2; round 3) is the smallest budget at
+      which the BLOCKED TARGET - the omitted candidate identity at the
+      current cursor offset - is actually obtainable after re-issuing the
+      query at that budget (fresh, offset 0) and paginating legally (the
+      target is delivered as a full unit or appears in an obtained omitted
+      page; obtaining some other record is NOT success).  Candidates are
+      verified against the real re-assembly (never an unverified estimate),
+      with a bounded refinement and a bounded descent; the solver does not
+      assume monotonicity.  Candidates come from the current trim state
+      (alone-trial page route at the target position, the zero-progress size
+      and the recorded pre-drop size for the unit route).  Trim states are
+      cached within one call by (budget, embed digit count, offset) so the
+      solver walk and the post-solve re-run do not re-run the whole pipeline
+      for an already computed state.
     - Cursor validity is bound to the budget: after changing the budget the
       old cursor is rejected (digest mismatch); re-issue the query without a
       cursor and paginate from offset 0 under the new budget.
@@ -337,14 +348,16 @@ def _text_windows_key(candidate: dict) -> list:
 
 def _input_digest(candidates: list[dict], budget_bytes: int, protected: set,
                   snapshot: str, *, units: list[dict],
-                  unit_slice_ids: list[list[str]],
-                  definition_flags: dict | None) -> str:
-    """SHA-256 over every input that affects assembly/pagination (R5).
+                  all_slices: list[list[dict]],
+                  definition_flags: dict | None,
+                  symbol_validity: dict | None = None) -> str:
+    """SHA-256 over every input that affects assembly/pagination (R5 / round 3).
 
     Binds: candidate identity + order, entry_source, effective
-    definition_flag, text_windows content/positions, delivered slice content
-    digests (slice ids embed the content sha), primary identities, budget and
-    snapshot.  All values are already computed (no extra source reads).
+    definition_flag, effective symbol_validity, text_windows content/positions,
+    delivered slice content digests AND effective byte coordinates
+    (start_byte/end_byte of every computed slice), primary identities, budget
+    and snapshot.  All values are already computed (no extra source reads).
     """
     identities = []
     for index, candidate in enumerate(candidates):
@@ -353,6 +366,10 @@ def _input_digest(candidates: list[dict], budget_bytes: int, protected: set,
         if symbol_id is not None and definition_flags is not None \
                 and symbol_id in definition_flags:
             flag = bool(definition_flags[symbol_id])
+        validity = None
+        if symbol_id is not None and symbol_validity is not None:
+            if symbol_id in symbol_validity:
+                validity = bool(symbol_validity[symbol_id])
         identities.append({
             "identity": [
                 units[index]["name"], units[index]["kind"], units[index]["file"],
@@ -361,8 +378,11 @@ def _input_digest(candidates: list[dict], budget_bytes: int, protected: set,
                 units[index]["rank"]],
             "entry_source": units[index]["entry_source"],
             "definition_flag": flag,
+            "symbol_validity": validity,
             "text_windows": _text_windows_key(candidate),
-            "slices": list(unit_slice_ids[index]),
+            "slices": [[descriptor["slice_id"], descriptor.get("start_byte"),
+                        descriptor.get("end_byte")]
+                       for descriptor in all_slices[index]],
         })
     payload = {"candidates": identities, "budget_bytes": budget_bytes,
                "primary_identities": sorted(str(item) for item in protected),
@@ -463,6 +483,15 @@ def assemble_context(
     ``unavailable`` continuation entry for stale ids.  Raises ``ValueError``
     for invalid budgets and for digest / offset cursor mismatches
     (fail-closed).
+
+    ``next_record_minimum_bytes`` (round 3) is the smallest budget at which the
+    ACTUAL BLOCKED TARGET - the omitted candidate identity at the current
+    cursor offset - can be obtained after re-issuing the query at that budget
+    (fresh, offset 0) and paginating legally: either the target is delivered
+    as a full unit or it appears in an obtained omitted page.  The value is
+    verified against the real re-assembly (never an unverified estimate) and
+    has a bounded desc/refinement.  A budget change invalidates the previous
+    cursor (the digest binds the budget).
     """
     if not isinstance(budget_bytes, int) or isinstance(budget_bytes, bool):
         raise ValueError("budget_bytes must be an int")
@@ -512,8 +541,9 @@ def assemble_context(
 
     # ---- input digest (R5) and cursor validation ----------------------------------
     digest = _input_digest(candidates, budget_bytes, protected, snapshot,
-                           units=units, unit_slice_ids=unit_slice_ids,
-                           definition_flags=definition_flags)
+                           units=units, all_slices=all_slices,
+                           definition_flags=definition_flags,
+                           symbol_validity=symbol_validity)
     cursor_offset = 0
     if omitted_cursor is not None:
         if not isinstance(omitted_cursor, dict):
@@ -604,7 +634,7 @@ def assemble_context(
     # ---- minimal legal response data -----------------------------------------------
     minimal_kept = set(primary)
     minimal_omitted = [{"identity": _light_identity(units[index]),
-                        "reason": "budget_unit"}
+                        "reason": "budget_unit", "_index": index}
                        for index in sorted(
                            (i for i in range(len(units)) if i not in primary_set))]
     minimal_omitted_slice_count = len({slice_id for index in primary
@@ -653,59 +683,66 @@ def assemble_context(
             STATUS_BUDGET_INSUFFICIENT, budget_bytes, minimum_legal,
             satisfied=False, exception=exception)
 
-    # ---- pipeline at an arbitrary budget (shared by the real call and the R2 solver)
-    def run_pipeline(budget: int, embed_next: int | None,
-                     minimum_legal: int, offset: int) -> dict:
-        """Trim + paginate at ``budget`` for a cursor position ``offset``.
+    # T0: one-record trial size at the minimal legal state (seed / digit proxy).
+    t0: int | None = None
+    if minimal_omitted:
+        seed = state_envelope(
+            minimal_kept, set(), minimal_omitted, minimal_omitted_slice_count,
+            [minimal_omitted[0]], None, False, STATUS_BUDGET_FORCED_MINIMAL,
+            budget_bytes, 0)
+        t0 = canonical_bytes(seed)
 
-        ``embed_next`` is the next_record_minimum value written into
-        zero-progress envelopes; ``None`` uses the per-state probe T (the
-        cheaper probe mode used while solving the minimum).
+    # ---- state cache + trim (round-3: computed once per (budget, embed
+    # digit-count, offset); reused by the solver walk and the post-solve re-run)
+    _cache: dict = {}
+
+    def _digits(value: int | None):
+        return None if value is None else len(str(value))
+
+    def trim_state(budget: int, embed_next: int | None) -> dict:
+        """Trim at ``budget``; the state is independent of the cursor offset.
+
+        The trim measurement always uses the cursor offset 0 envelope shape with
+        the given embed value (its digit width enters the canonical bytes), so
+        every pagination page at this budget reuses ONE computed state; the
+        final per-offset envelope is re-measured by the callers (R1 guard).
         """
+        embed = embed_next if embed_next is not None else t0
+        key = ("trim", budget, _digits(embed))
+        cached = _cache.get(key)
+        if cached is not None:
+            return cached
+        ml = mlr_for(budget, embed, 0)
         kept = set(range(len(units)))
         kept_slices = set(slice_store)
         omitted: list[dict] = []
         omitted_slices = 0
+        z_before_drop: dict[int, int] = {}
 
-        def ordered_now() -> list[dict]:
-            return sorted(omitted, key=lambda item: item["_index"])
+        def status_now() -> str:
+            return content_status_of(kept, kept_slices, omitted, omitted_slices)
 
-        def probe_t(ordered: list[dict]) -> int | None:
-            if offset >= len(ordered):
-                return None
+        def zero_size() -> int:
+            ordered = sorted(omitted, key=lambda item: item["_index"])
+            nm = embed if ordered else None
             env = state_envelope(
-                kept, kept_slices, ordered, omitted_slices,
-                [ordered[offset]], None, False,
-                content_status_of(kept, kept_slices, omitted, omitted_slices),
-                budget, minimum_legal, offset=offset)
+                kept, kept_slices, ordered, omitted_slices, [], nm, True,
+                status_now(), budget, ml, offset=0)
             return canonical_bytes(env)
 
-        def next_min_for(ordered: list[dict]) -> int | None:
-            if offset >= len(ordered):
-                return None
-            if embed_next is not None:
-                return embed_next
-            return probe_t(ordered)
-
-        def zero_progress_size() -> int:
-            ordered = ordered_now()
-            env = state_envelope(
-                kept, kept_slices, ordered, omitted_slices, [],
-                next_min_for(ordered), True,
-                content_status_of(kept, kept_slices, omitted, omitted_slices),
-                budget, minimum_legal, offset=offset)
-            return canonical_bytes(env)
-
-        while zero_progress_size() > budget and kept:
+        z = zero_size()
+        while z > budget and kept:
             progress = False
             for index in droppable_order:
                 if index in kept:
+                    z_before_drop.setdefault(index, z)
                     kept.discard(index)
                     omitted.append({"identity": _light_identity(units[index]),
                                     "reason": "budget_unit", "_index": index})
                     progress = True
                     break
             if progress:
+                z = zero_size()
                 continue
             for index in primary:
                 removed = kept_slices.intersection(unit_slice_ids[index])
@@ -716,34 +753,58 @@ def assemble_context(
                     break
             if not progress:
                 break
+            z = zero_size()
+        ordered = sorted(omitted, key=lambda item: item["_index"])
+        state = {"kept": kept, "kept_slices": kept_slices, "ordered": ordered,
+                 "omitted_slices": omitted_slices, "status": status_now(),
+                 "ml": ml, "z": z, "z_before_drop": z_before_drop}
+        _cache[key] = state
+        return state
 
-        ordered = ordered_now()
+    def run_pipeline(budget: int, embed_next: int | None, offset: int) -> tuple[dict, dict]:
+        """Paginate the (cached, offset-independent) trim state at ``budget``.
+
+        ``embed_next`` is the next_record_minimum value written into
+        zero-progress envelopes (the digit width is used for trimming; when
+        None the trim uses the t0 digit proxy and no unverified estimate is
+        reported).
+        """
+        state = trim_state(budget, embed_next)
+        kept = set(state["kept"])
+        kept_slices = set(state["kept_slices"])
+        ordered = list(state["ordered"])
+        omitted_slices = state["omitted_slices"]
+        status = state["status"]
+        ml = state["ml"]
         total = len(ordered)
-        status = content_status_of(kept, kept_slices, omitted, omitted_slices)
         page: list[dict] = []
         if offset < total:
             for entry in ordered[offset:]:
                 trial = page + [entry]
                 env = state_envelope(
                     kept, kept_slices, ordered, omitted_slices, trial, None,
-                    False, status, budget, minimum_legal, offset=offset)
+                    False, status, budget, ml, offset=offset)
                 if canonical_bytes(env) <= budget:
                     page = trial
                     continue
                 break
 
+        def next_min_now() -> int | None:
+            # embed_next is the verified minimum (or the t0 digit proxy during
+            # an unsolved measurement pass); never an unverified estimate
+            return embed_next
+
         def final_envelope() -> dict:
             more = offset + len(page) < total
-            next_min = next_min_for(ordered) if (not page and more) else None
+            next_min = next_min_now() if (not page and more) else None
             return state_envelope(
                 kept, kept_slices, ordered, omitted_slices, page, next_min,
-                withhold=(not page and more), status=status,
-                requested=budget, minimum_legal=minimum_legal, offset=offset)
+                withhold=(not page and more), status=status, requested=budget,
+                minimum_legal=ml, offset=offset)
 
         final = final_envelope()
-        # R1 guard: the final envelope is re-measured; fall back by the
-        # established priority (drop page records, then trim content) until
-        # it fits or no further fallback is possible.
+        # R1 guard: re-measure the final envelope; fall back (drop page records,
+        # then trim content) until it fits or no further fallback is possible.
         guard = 0
         while canonical_bytes(final) > budget and guard < (len(units) + len(page) + 4):
             guard += 1
@@ -768,76 +829,169 @@ def assemble_context(
                             break
                 if not progress:
                     break
-                ordered = ordered_now()
+                ordered = sorted(omitted, key=lambda item: item["_index"])
                 total = len(ordered)
                 status = content_status_of(kept, kept_slices, omitted, omitted_slices)
             final = final_envelope()
-        return final
+        return final, state
 
-    # ---- R2: minimum deliverable budget (solved against re-assembly) -------------
-    # T0: one-record trial size at the minimal legal state (seed estimate and
-    # digit proxy for minimum_legal computation).
-    t0: int | None = None
-    if minimal_omitted:
-        seed = state_envelope(
-            minimal_kept, set(), minimal_omitted, minimal_omitted_slice_count,
-            [minimal_omitted[0]], None, False, STATUS_BUDGET_FORCED_MINIMAL,
-            budget_bytes, 0)
-        t0 = canonical_bytes(seed)
+    # ---- R2 round 3: target-identity-aware minimum deliverable budget ------------
+    def _unit_identities(kept: set) -> list[dict]:
+        return [_light_identity(units[index]) for index in kept]
 
-    def evaluate_probe(budget: int) -> dict:
-        # deliverability is evaluated for a FRESH re-issue (offset 0): a
-        # budget change invalidates the previous cursor (digest binds the
-        # budget), so the caller restarts pagination without a cursor.
-        mlr_x = mlr_for(budget, t0, 0)
-        if budget < mlr_x:
-            return {"deliverable": False, "next_estimate": mlr_x}
-        probe_final = run_pipeline(budget, None, mlr_x, 0)
-        if probe_final["omitted_by_budget"] \
-                or probe_final["omitted_by_budget_count"] == 0:
-            return {"deliverable": True, "next_estimate": None}
-        return {"deliverable": False,
-                "next_estimate": probe_final["continuation"].get(
-                    "next_record_minimum_bytes")}
+    def obtain_at(x: int, target: dict) -> bool:
+        """Fresh re-issue at budget x: is ``target`` (light identity) obtainable?
 
-    def solve_next_minimum() -> int | None:
-        if not minimal_omitted or t0 is None:
+        Either delivered as a full unit or reached in a legal pagination walk.
+        """
+        if x < 1:
+            return False
+        if x < mlr_for(x, t0, 0):
+            return False
+        offset = 0
+        guard = 0
+        first = True
+        while guard <= len(units) + 3:
+            guard += 1
+            final, state = run_pipeline(x, t0, offset)
+            if first:
+                if any(_light_identity(units[index]) == target for index in state["kept"]):
+                    return True
+                first = False
+            if any(entry["identity"] == target for entry in final["omitted_by_budget"]):
+                return True
+            cursor = final["continuation"]["cursor"]
+            if cursor is None:
+                return False
+            offset = cursor["offset"]
+        return False
+
+    def _target_position(ordered: list[dict], target: dict) -> int | None:
+        for j, entry in enumerate(ordered):
+            if entry["identity"] == target:
+                return j
+        return None
+
+    def _needed_at_state(x: int, state: dict, target: dict) -> int | None:
+        """Budget needed to walk to ``target`` at the trim state of budget x."""
+        p = _target_position(state["ordered"], target)
+        if p is None:
             return None
-        x = t0
-        result = None
-        seen: set[int] = set()
-        for _ in range(_CHAIN_LIMIT):
-            if x in seen:
-                break
-            seen.add(x)
-            ev = evaluate_probe(x)
-            if ev["deliverable"]:
-                result = x
-                break
-            nxt = ev["next_estimate"]
-            if nxt and nxt > x and nxt not in seen:
-                x = nxt
-            elif (x + 1) not in seen:
-                x = x + 1
-            else:
-                break
-        if result is None:
-            return None
-        # bounded descent: non-monotone deliverability and digit effects
+        kept, kept_slices = set(state["kept"]), set(state["kept_slices"])
+        ordered = state["ordered"]
+        oms = state["omitted_slices"]
+        need = 0
+        for j in range(0, p + 1):
+            size = canonical_bytes(state_envelope(
+                kept, kept_slices, ordered, oms, [ordered[j]], None, False,
+                state["status"], x, state["ml"], offset=j))
+            need = max(need, size)
+        return need
+
+    def _descent(x: int, target: dict) -> int:
         steps = 0
-        while steps < _CHAIN_LIMIT and result - 1 >= 0:
-            if not evaluate_probe(result - 1)["deliverable"]:
+        while steps < 8 and x - 1 > 0:
+            if not obtain_at(x - 1, target):
                 break
-            result -= 1
+            x -= 1
             steps += 1
-        return result
+        return x
+
+    def solve_target_minimum(target: dict, state: dict) -> int | None:
+        """Smallest budget at which ``target`` is actually obtainable (verified).
+
+        Candidates come from the current trim state (alone-trial page route at
+        the target position; the zero-progress size; the recorded "before the
+        target unit was dropped" size for the unit route).  Candidates are
+        verified with the real fresh re-assembly; a bounded refinement and a
+        bounded descent close digit/non-monotone gaps.  Returns None when no
+        verified budget is found (never an unverified estimate).
+        """
+        ordered = state["ordered"]
+        p = _target_position(ordered, target)
+        if p is None:
+            return None
+        kept, kept_slices = state["kept"], state["kept_slices"]
+        oms = state["omitted_slices"]
+        # representative request/minimum-legal magnitudes for candidate sizing:
+        # keep the digit width close to the eventual answer (digit width enters
+        # the canonical bytes) without assuming anything unverified - every
+        # candidate is still verified with the real re-assembly below.
+        ref_req = budget_bytes
+        if t0 is not None and len(str(ref_req)) != len(str(t0)):
+            ref_req = t0
+        ref_ml = state.get("ml") or mlr_for(ref_req, t0, 0)
+        candidates: set[int] = set()
+        page_route = 0
+        for j in range(0, p + 1):
+            # entry j is delivered as a single-record page at cursor offset j
+            size = canonical_bytes(state_envelope(
+                kept, kept_slices, ordered, oms, [ordered[j]], None, False,
+                state["status"], ref_req, ref_ml, offset=j))
+            page_route = max(page_route, size)
+        candidates.add(page_route)
+        if state.get("z"):
+            candidates.add(int(state["z"]))
+        target_unit = ordered[p]["_index"]
+        if target_unit in state.get("z_before_drop", {}):
+            candidates.add(int(state["z_before_drop"][target_unit]))
+        # page route from the minimal legal state: the target may sit at a
+        # different (later) position in the minimal-state omitted list, so a
+        # budget below the current state's page_route can deliver it there.
+        p_min = _target_position(minimal_omitted, target)
+        if p_min is not None:
+            ref_ml_min = mlr_for(ref_req, t0, 0)
+            a_min = 0
+            for j in range(0, p_min + 1):
+                size = canonical_bytes(state_envelope(
+                    minimal_kept, set(), minimal_omitted,
+                    minimal_omitted_slice_count, [minimal_omitted[j]], None,
+                    False, STATUS_BUDGET_FORCED_MINIMAL, ref_req, ref_ml_min,
+                    offset=j))
+                a_min = max(a_min, size)
+            candidates.add(a_min)
+        ordered_cands = sorted(c for c in candidates if c > 0)
+        tried: set[int] = set()
+        if not ordered_cands:
+            return None
+        x = ordered_cands[0]
+        for _ in range(24):
+            if x <= 0:
+                return None
+            if x not in tried:
+                tried.add(x)
+                if obtain_at(x, target):
+                    return _descent(x, target)
+            ml_x = mlr_for(x, t0, 0)
+            if x < ml_x:
+                x = ml_x
+                continue
+            final, state_x = run_pipeline(x, t0, 0)
+            need = _needed_at_state(x, state_x, target)
+            bigger = [c for c in ordered_cands if c > x]
+            nxt_c = bigger[0] if bigger else None
+            if need is not None and need > x:
+                x = need if (nxt_c is None or need <= nxt_c) else nxt_c
+            elif nxt_c is not None:
+                x = nxt_c
+            else:
+                return None
+        return None
+
+    def _minimal_state_for_solve() -> dict:
+        z = t0 if t0 is not None else 0
+        return {"kept": minimal_kept, "kept_slices": set(),
+                "ordered": minimal_omitted, "omitted_slices": minimal_omitted_slice_count,
+                "status": STATUS_BUDGET_FORCED_MINIMAL, "ml": 0, "z": z,
+                "z_before_drop": {}}
 
     # ---- caller budget vs minimum legal response ---------------------------------
     minimum_legal = mlr_for(budget_bytes, t0, cursor_offset)
-    unsolved = object()
-    next_minimum = unsolved
     if budget_bytes < minimum_legal:
-        next_minimum = solve_next_minimum()
+        target = (minimal_omitted[cursor_offset]["identity"]
+                  if minimal_omitted and cursor_offset < len(minimal_omitted) else None)
+        next_minimum = (solve_target_minimum(target, _minimal_state_for_solve())
+                        if target is not None else None)
         if next_minimum is not None:
             minimum_legal = mlr_for(budget_bytes, next_minimum, cursor_offset)
         if budget_bytes < minimum_legal:
@@ -850,14 +1004,14 @@ def assemble_context(
                 STATUS_BUDGET_INSUFFICIENT, budget_bytes, minimum_legal,
                 satisfied=False, exception=exception)
 
-    embed = next_minimum if (next_minimum is not unsolved
-                             and next_minimum is not None) else t0
-    final = run_pipeline(budget_bytes, embed, minimum_legal, cursor_offset)
-    if (next_minimum is unsolved
-            and final["continuation"].get("next_record_minimum_bytes") is not None):
-        # zero-progress response: resolve the true minimum deliverable budget
-        # (fresh re-issue semantics: offset 0)
-        next_minimum = solve_next_minimum()
+    final, state = run_pipeline(budget_bytes, t0, cursor_offset)
+    if final["continuation"].get("next_record_minimum_bytes") is not None:
+        # zero-progress at the cursor offset: resolve the minimum budget at
+        # which the actual BLOCKED TARGET is obtainable.
+        ordered = state["ordered"]
+        target = ordered[cursor_offset]["identity"] if cursor_offset < len(ordered) else None
+        next_minimum = (solve_target_minimum(target, state)
+                        if target is not None else None)
         if next_minimum is not None:
             new_mlr = mlr_for(budget_bytes, next_minimum, cursor_offset)
             if budget_bytes < new_mlr:
@@ -869,7 +1023,11 @@ def assemble_context(
                     minimal_omitted_slice_count, [], next_minimum, True,
                     STATUS_BUDGET_INSUFFICIENT, budget_bytes, new_mlr,
                     satisfied=False, exception=exception)
-            minimum_legal = new_mlr
-            final = run_pipeline(budget_bytes, next_minimum, minimum_legal,
-                                 cursor_offset)
+            final, _ = run_pipeline(budget_bytes, next_minimum, cursor_offset)
+        else:
+            # no verified minimum: do NOT report an unverified estimate
+            final = state_envelope(
+                set(state["kept"]), set(state["kept_slices"]), state["ordered"],
+                state["omitted_slices"], [], None, True, state["status"],
+                budget_bytes, state["ml"], offset=cursor_offset)
     return final
