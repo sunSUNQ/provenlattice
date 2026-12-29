@@ -83,11 +83,13 @@ Continuation (D4, ruling B / R6):
       verified against the real re-assembly (never an unverified estimate),
       with a bounded refinement and a bounded descent; the solver does not
       assume monotonicity.  Candidates come from the current trim state
-      (alone-trial page route at the target position, the zero-progress size
-      and the recorded pre-drop size for the unit route).  Trim states are
-      cached within one call by (budget, embed digit count, offset) so the
-      solver walk and the post-solve re-run do not re-run the whole pipeline
-      for an already computed state.
+      (alone-trial page route at the target position, the zero-progress size,
+      the recorded pre-drop size for the unit route - re-measured at the
+      candidate budget's OWN digit width with a bounded fixed point from the
+      pre-drop state snapshot, and the minimal-state page route).  Trim
+      states are cached within one call by (budget, embed digit count) and
+      are cursor-offset independent, so the solver walk and the post-solve
+      re-run do not re-run the whole pipeline for an already computed state.
     - Cursor validity is bound to the budget: after changing the budget the
       old cursor is rejected (digest mismatch); re-issue the query without a
       cursor and paginate from offset 0 under the new budget.
@@ -718,6 +720,7 @@ def assemble_context(
         omitted: list[dict] = []
         omitted_slices = 0
         z_before_drop: dict[int, int] = {}
+        drop_snapshots: dict[int, tuple] = {}
 
         def status_now() -> str:
             return content_status_of(kept, kept_slices, omitted, omitted_slices)
@@ -736,6 +739,10 @@ def assemble_context(
             for index in droppable_order:
                 if index in kept:
                     z_before_drop.setdefault(index, z)
+                    drop_snapshots.setdefault(index, (
+                        frozenset(kept), frozenset(kept_slices),
+                        tuple(sorted(omitted, key=lambda item: item["_index"])),
+                        omitted_slices, status_now()))
                     kept.discard(index)
                     omitted.append({"identity": _light_identity(units[index]),
                                     "reason": "budget_unit", "_index": index})
@@ -757,7 +764,8 @@ def assemble_context(
         ordered = sorted(omitted, key=lambda item: item["_index"])
         state = {"kept": kept, "kept_slices": kept_slices, "ordered": ordered,
                  "omitted_slices": omitted_slices, "status": status_now(),
-                 "ml": ml, "z": z, "z_before_drop": z_before_drop}
+                 "ml": ml, "z": z, "z_before_drop": z_before_drop,
+                 "drop_snapshots": drop_snapshots}
         _cache[key] = state
         return state
 
@@ -935,6 +943,30 @@ def assemble_context(
         target_unit = ordered[p]["_index"]
         if target_unit in state.get("z_before_drop", {}):
             candidates.add(int(state["z_before_drop"][target_unit]))
+        # full-unit-route boundary ("the target is kept as a unit at budget X"):
+        # the size recorded during trimming carries the OLD request's digit
+        # width.  Re-measure the pre-drop state's zero-progress envelope at the
+        # candidate budget's OWN digit width (requested_bytes / minimum_legal
+        # bytes and every count field come from the real envelope) with a
+        # bounded fixed point, and add the converged boundary as a candidate.
+        snapshot = state.get("drop_snapshots", {}).get(target_unit)
+        if snapshot is not None and target_unit in state.get("z_before_drop", {}):
+            kept_u, kept_s_u, ordered_u, oms_u, status_u = snapshot
+            c = int(state["z_before_drop"][target_unit])
+            seen_c: set[int] = set()
+            for _ in range(8):
+                if c <= 0 or c in seen_c:
+                    break
+                seen_c.add(c)
+                ml_c = mlr_for(c, t0, 0)
+                measured = canonical_bytes(state_envelope(
+                    kept_u, kept_s_u, list(ordered_u), oms_u, [], t0, True,
+                    status_u, c, ml_c, offset=0))
+                if measured == c:
+                    break
+                c = measured
+            if c > 0:
+                candidates.add(c)
         # page route from the minimal legal state: the target may sit at a
         # different (later) position in the minimal-state omitted list, so a
         # budget below the current state's page_route can deliver it there.
@@ -978,19 +1010,15 @@ def assemble_context(
                 return None
         return None
 
-    def _minimal_state_for_solve() -> dict:
-        z = t0 if t0 is not None else 0
-        return {"kept": minimal_kept, "kept_slices": set(),
-                "ordered": minimal_omitted, "omitted_slices": minimal_omitted_slice_count,
-                "status": STATUS_BUDGET_FORCED_MINIMAL, "ml": 0, "z": z,
-                "z_before_drop": {}}
-
     # ---- caller budget vs minimum legal response ---------------------------------
     minimum_legal = mlr_for(budget_bytes, t0, cursor_offset)
     if budget_bytes < minimum_legal:
         target = (minimal_omitted[cursor_offset]["identity"]
                   if minimal_omitted and cursor_offset < len(minimal_omitted) else None)
-        next_minimum = (solve_target_minimum(target, _minimal_state_for_solve())
+        # the real trim state at this (tiny) budget drops every unit and slice,
+        # so it equals the minimal state AND carries the per-unit pre-drop
+        # snapshots needed by the full-unit-route candidate
+        next_minimum = (solve_target_minimum(target, trim_state(budget_bytes, t0))
                         if target is not None else None)
         if next_minimum is not None:
             minimum_legal = mlr_for(budget_bytes, next_minimum, cursor_offset)

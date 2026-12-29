@@ -427,5 +427,105 @@ class R3DigestBindingTests(_Base):
             audit.unlink()
 
 
+class R4SharedSliceMinimumBudgetTests(_Base):
+    """R4: shared-slice full-unit-route minimum budget must be exact and
+    independent of the request budget's digit width (round-4 narrow fix after
+    the third-round review: shared slice between the primary and non-primary
+    candidates made the full-unit-route boundary 1411 miss the candidate set,
+    so 0/990-999 returned 1429 instead of 1411).
+    """
+
+    def _shared_fixture(self, share_count: int) -> list[dict]:
+        cands = many_candidates(share_count + 1)
+        for k in range(1, share_count + 1):
+            cands[k].update(file="src/io.py", start_line=3, end_line=4)
+        return cands
+
+    def _root_crlf(self) -> Path:
+        root = Path(self.temp.name) / "repo_crlf"
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "io.py").write_bytes(IO_SRC.replace("\n", "\r\n").encode("utf-8"))
+        (root / "src" / "hub.py").write_bytes(HUB_SRC.replace("\n", "\r\n").encode("utf-8"))
+        return root
+
+    def _brute(self, root: Path, cands: list[dict], name: str, hi: int = 2200) -> int:
+        """Independent byte-wise brute force over the public assembly entry."""
+        for budget in range(0, hi + 1):
+            if name in walk(root, cands, budget)["all_names"]:
+                return budget
+        self.fail(f"{name} not obtainable up to {hi}")
+
+    def _hint(self, root: Path, cands: list[dict], budget: int):
+        r = assemble_context(cands, budget, repo_root=root)
+        return r["continuation"].get("next_record_minimum_bytes"), r["status"]
+
+    def test_r4_master_fixture_insufficient_path(self) -> None:
+        cands = self._shared_fixture(1)
+        for budget in (0, 700, 900):
+            hint, status = self._hint(self.root, cands, budget)
+            self.assertEqual(status, STATUS_BUDGET_INSUFFICIENT)
+            self.assertEqual(hint, 1411,
+                             f"budget_insufficient path (budget {budget}): hint {hint} != 1411")
+        self.assertNotIn("hub_01", walk(self.root, cands, 1410)["all_names"])
+        self.assertIn("hub_01", walk(self.root, cands, 1411)["all_names"])
+
+    def test_r4_master_fixture_three_digit_budgets(self) -> None:
+        cands = self._shared_fixture(1)
+        for budget in range(990, 1000):
+            hint, status = self._hint(self.root, cands, budget)
+            self.assertNotEqual(status, STATUS_BUDGET_INSUFFICIENT)
+            self.assertEqual(hint, 1411,
+                             f"three-digit budget {budget}: hint {hint} != 1411")
+
+    def test_r4_master_fixture_four_digit_budgets(self) -> None:
+        cands = self._shared_fixture(1)
+        for budget in (1000, 1100, 1300, 1410):
+            hint, _ = self._hint(self.root, cands, budget)
+            self.assertEqual(hint, 1411,
+                             f"four-digit budget {budget}: hint {hint} != 1411")
+        self.assertNotIn("hub_01", walk(self.root, cands, 1410)["all_names"])
+        self.assertIn("hub_01", walk(self.root, cands, 1411)["all_names"])
+
+    def test_r4_digit_width_independence(self) -> None:
+        cands = self._shared_fixture(1)
+        hints = {}
+        for budget in (0, 9, 99, 990, 999, 1000, 1100, 1300, 1410):
+            hint, _ = self._hint(self.root, cands, budget)
+            self.assertIsNotNone(hint, f"budget {budget}: no hint")
+            hints[budget] = hint
+        self.assertEqual(set(hints.values()), {1411},
+                         f"minimum varies with the request digit width: {hints}")
+
+    def test_r4_share_counts_match_bruteforce(self) -> None:
+        for share_count in (1, 2, 3, 5):
+            cands = self._shared_fixture(share_count)
+            brute = self._brute(self.root, cands, "hub_01")
+            self.assertNotIn("hub_01", walk(self.root, cands, brute - 1)["all_names"],
+                             f"share={share_count}: hub_01 obtainable at {brute - 1}")
+            self.assertIn("hub_01", walk(self.root, cands, brute)["all_names"])
+            probes = [b for b in (0, 500, 990, 995, 999, 1000, 1100, 1200, 1300)
+                      if b < brute]
+            probes.append(brute - 1)
+            for budget in sorted(set(probes)):
+                hint, _ = self._hint(self.root, cands, budget)
+                self.assertEqual(hint, brute,
+                                 f"share={share_count} budget={budget}: hint {hint} != brute {brute}")
+
+    def test_r4_shared_slice_lf_and_crlf(self) -> None:
+        for label, root in (("lf", self.root), ("crlf", self._root_crlf())):
+            cands = self._shared_fixture(1)
+            brute = self._brute(root, cands, "hub_01")
+            self.assertGreater(brute, 0)
+            self.assertNotIn("hub_01", walk(root, cands, brute - 1)["all_names"],
+                             f"{label}: obtainable at {brute - 1}")
+            self.assertIn("hub_01", walk(root, cands, brute)["all_names"])
+            probes = [b for b in (0, 990, 995, 999, 1000, 1100) if b < brute]
+            probes.append(brute - 1)
+            for budget in sorted(set(probes)):
+                hint, _ = self._hint(root, cands, budget)
+                self.assertEqual(hint, brute,
+                                 f"{label} budget {budget}: hint {hint} != brute {brute}")
+
+
 if __name__ == "__main__":
     unittest.main()
