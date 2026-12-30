@@ -650,6 +650,16 @@ class ReferenceResolver:
                 test_only = collision_hidden
             if collision:
                 return collision, None, "static_import_collision", 0.0
+            if collision_hidden:
+                # #215: every collision candidate was test code. Keep them as
+                # ambiguous evidence, never bind, and stay inside the collision
+                # branch (#136 fail-closed: a collision call must not fall
+                # through to an unrelated same-name symbol).
+                return collision_hidden, None, "test_candidates_only", 0.0
+            # A static-import collision whose imported classes are absent from
+            # the graph stays fail-closed here; never fall through to the
+            # same-name ladders (review of PR #186).
+            return [], None, "static_import_collision", 0.0
         qualified_candidates, qualified_hidden = self._split_test_candidates(
             by_qualified.get(target, []), source)
         if qualified_hidden and not test_only:

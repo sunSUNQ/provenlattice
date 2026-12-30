@@ -128,6 +128,41 @@ class StaticImportCollisionTests(unittest.TestCase):
         )
         self.assertNotIn("assertEquals", names)
 
+    def test_missing_imported_collision_classes_stay_fail_closed(self) -> None:
+        # Review of PR #186: when both static-import classes are absent from
+        # the graph, the collision branch must return (fail-closed) instead of
+        # falling through to an unrelated same-name method in the repo.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            write(root, "src/other/Helper.java", (
+                "package other;\n"
+                "public class Helper {\n"
+                "    public void assertEquals(Object a, Object b) {}\n"
+                "}\n"
+            ))
+            write(root, "src/t/RefUpdateTest.java", (
+                "package t;\n"
+                + JUNIT_IMPORT + JGIT_IMPORT
+                + "public class RefUpdateTest {\n"
+                + '    void test() { assertEquals("m", "v"); }\n'
+                + "}\n"
+            ))
+            database = Path(temporary) / "graph.db"
+            full_index(root, database)
+            with closing(sqlite3.connect(database)) as connection:
+                connection.row_factory = sqlite3.Row
+                row = connection.execute(
+                    "SELECT status, candidate_symbols, resolved_symbol_id, metadata "
+                    "FROM raw_references WHERE reference_type='CALLS' "
+                    "AND raw_name='assertEquals'"
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], "unresolved")
+            self.assertIsNone(row["resolved_symbol_id"])
+            self.assertEqual(json.loads(row["candidate_symbols"]), [])
+            self.assertTrue(
+                json.loads(row["metadata"]).get("static_import_collision"))
+
     def test_ordinary_import_class_is_not_a_collision_candidate(self) -> None:
         row, names = self._call_reference(
             JUNIT_IMPORT + JGIT_IMPORT + "import c.m;\n",
