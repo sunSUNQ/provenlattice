@@ -17,11 +17,47 @@ enter graph queries; per-category caps; total term cap 40).  Graph entry
 reuses the product's ``definition`` and ``raw-references`` query paths and
 DB name discovery over the ``nodes`` table; the enhancement probe budget is
 the frozen 80.  No persistence, no external services, no model calls.
+
+PL-04 additive contract (compatible with ``pl-01-retrieval-v1``):
+
+- Semantic probes are cached for the lifetime of one request only; the cache
+  key distinguishes probe type, normalized + raw name, graph snapshot
+  (generation and base_commit) and query parameters (match mode, limit).
+  Repeated semantic inputs reuse the cached outcome without calling the
+  engine and without consuming the derived probe budget.
+- DB name discovery (exact_ci / prefix / substring / component) merges hits
+  by normalized name before probing, keeps every matched level and orders
+  targets by best level (exact > prefix > substring > component), then by
+  normalized name and raw name.  Candidates follow the same match-level
+  order (c0 exact first within a level) with stable name/file/line keys.
+- ``name_discovery`` is an additive top-level list (always present) recording
+  each unique probe target: ``probe_type`` (``definition`` or
+  ``raw_reference``), ``name``, ``normalized_name``, ``sources`` (term_id,
+  term, origin, match_kinds, raw_match_kinds), aggregated ``match_kinds``,
+  ``raw_match_kinds``, ``best_match_kind``, ``probe`` counters
+  (executed/cache_hits/budgeted/skipped_by_budget), ``status`` and a bounded
+  ``result`` summary.  Existing output fields keep their shape and meaning.
+- ``ambiguity`` groups remain keyed by the probed name; their ``candidates``
+  list is deterministically capped at ``AMBIGUITY_CANDIDATE_CAP`` (8), with
+  additive ``candidate_count``, ``truncated`` and ``cap`` fields.  Retained
+  entries keep symbol_id/kind/qualified_name and gain optional file and line
+  location when the node row exists.  An ambiguous chosen definition is
+  delivered as a candidate but is never emitted as a ``graph_facts`` entry.
+- ``query_counts.graph_probes`` reports the actual underlying call count
+  (``get_definition`` + ``get_raw_references``, c0 and derived).  Additive
+  fields ``graph_probes_definition``, ``graph_probes_raw_reference``,
+  ``graph_probe_cache_hits``, ``graph_probe_budget``,
+  ``graph_probe_budget_used`` and ``graph_probe_budget_exhausted`` expose
+  the breakdown.  ``DERIVED_QUERY_BUDGET`` bounds executed derived probes
+  (definition + weak raw-reference); c0 probes stay exempt, cache hits are
+  free, and exhaustion stops all further derived probing deterministically.
 """
 
 from __future__ import annotations
 
+import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -79,6 +115,11 @@ DERIVED_QUERY_BUDGET = 80
 DB_NAMES_PER_TERM = 8
 DB_MATCH_PRIORITY = ("exact_ci", "prefix", "substring", "component")
 DB_MIN_LEN = {"prefix": 3, "substring": 4, "component_parts": 2}
+MATCH_LEVEL_ORDER = {"exact": 0, "prefix": 1, "substring": 2, "component": 3}
+DB_MATCH_TO_LEVEL = {"exact_ci": "exact", "prefix": "prefix",
+                     "substring": "substring", "component": "component"}
+RAW_MATCH_ORDER = {"exact_ci": 0, "prefix": 1, "substring": 2, "component": 3}
+AMBIGUITY_CANDIDATE_CAP = 8
 
 # mode set (identifier / path / text), all enabled by default
 MODE_IDENTIFIER = "identifier"
@@ -255,7 +296,6 @@ class RetrievalCandidate:
 def _file_of(engine, node: dict) -> str | None:
     metadata = node.get("metadata") or {}
     if isinstance(metadata, str):
-        import json
         try:
             metadata = json.loads(metadata)
         except (TypeError, ValueError):
@@ -275,176 +315,632 @@ def _node_candidate(engine, node: dict, *, source: str, rank: int,
     path = _file_of(engine, node)
     if not path:
         return None
+    raw_id = node.get("id")
+    symbol_id = str(raw_id) if raw_id not in (None, "") else None
     return RetrievalCandidate(
         name=str(node.get("name") or node.get("qualified_name") or "?"),
         kind=str(node.get("kind") or "Symbol"), file=_norm(path),
         start_line=node.get("start_line"), end_line=node.get("end_line"),
-        symbol_id=str(node["id"]), source=source, rank=rank,
+        symbol_id=symbol_id, source=source, rank=rank,
         entry_source=entry_source)
 
 
+def _normalize_name(name: str) -> str:
+    return unicodedata.normalize("NFC", str(name or "")).strip()
+
+
+def _graph_snapshot(engine, base_commit: str | None) -> tuple[str, str]:
+    generation = getattr(engine, "graph_generation", None)
+    if callable(generation):
+        generation = generation()
+    return ("" if generation is None else str(generation), str(base_commit or ""))
+
+
+def _definition_probe_key(name: str, snapshot: tuple[str, str]) -> tuple:
+    return ("definition", _normalize_name(name), str(name), snapshot)
+
+
+def _raw_reference_probe_key(raw_name: str, match: str, limit: int,
+                             snapshot: tuple[str, str]) -> tuple:
+    return ("raw_reference", str(raw_name), str(match), int(limit), snapshot)
+
+
+def _candidate_key(candidate: RetrievalCandidate) -> tuple:
+    if candidate.symbol_id:
+        return ("symbol", candidate.symbol_id)
+    return ("location", candidate.name, candidate.kind, candidate.file,
+            candidate.start_line, candidate.end_line)
+
+
+def _unique_definition_items(definitions) -> list[dict]:
+    items: list[dict] = []
+    seen: set[tuple] = set()
+    for item in definitions or []:
+        if not isinstance(item, dict):
+            continue
+        marker = (item.get("symbol_id"), item.get("qualified_name"),
+                  item.get("kind"))
+        if marker in seen:
+            continue
+        seen.add(marker)
+        items.append({"symbol_id": item.get("symbol_id"),
+                      "kind": item.get("kind"),
+                      "qualified_name": item.get("qualified_name")})
+    items.sort(key=lambda item: (str(item.get("qualified_name") or ""),
+                                 str(item.get("symbol_id") or ""),
+                                 str(item.get("kind") or "")))
+    return items
+
+
+def _definition_result_summary(engine, result: dict) -> dict:
+    data = result.get("data") or {}
+    ambiguous = bool(result.get("definition_ambiguous"))
+    definition_items = _unique_definition_items(
+        result.get("definition_candidates") or [])
+    path = _file_of(engine, data) if isinstance(data, dict) else None
+    raw_id = data.get("id") if isinstance(data, dict) else None
+    return {
+        "symbol_id": str(raw_id) if raw_id not in (None, "") else None,
+        "qualified_name": data.get("qualified_name") if isinstance(data, dict) else None,
+        "kind": data.get("kind") if isinstance(data, dict) else None,
+        "file": _norm(path) if path else None,
+        "start_line": data.get("start_line") if isinstance(data, dict) else None,
+        "end_line": data.get("end_line") if isinstance(data, dict) else None,
+        "definition_ambiguous": ambiguous,
+        "definition_candidate_count": len(definition_items),
+        "definition_candidates_truncated": (
+            len(definition_items) > AMBIGUITY_CANDIDATE_CAP),
+    }
+
+
+def _ambiguity_group(engine, name: str, data: dict, definitions, *,
+                     match_rank: int) -> dict:
+    items = _unique_definition_items(definitions)
+    total = len(items)
+    retained = items[:AMBIGUITY_CANDIDATE_CAP]
+    for item in retained:
+        symbol_id = item.get("symbol_id")
+        row = engine.storage.row(
+            "SELECT * FROM nodes WHERE id=? LIMIT 1", (symbol_id,)) if symbol_id else None
+        path = _file_of(engine, row) if row else None
+        item["file"] = _norm(path) if path else None
+        item["start_line"] = row.get("start_line") if row else None
+        item["end_line"] = row.get("end_line") if row else None
+    return {
+        "name": name,
+        "kind": data.get("kind") if isinstance(data, dict) else None,
+        "candidates": retained,
+        "candidate_count": total,
+        "truncated": total > len(retained),
+        "cap": AMBIGUITY_CANDIDATE_CAP,
+        "_match_rank": match_rank,
+        "_normalized_name": _normalize_name(name),
+    }
+
+
+def _parse_candidate_symbols(value) -> list[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    result: list[str] = []
+    for item in value:
+        if isinstance(item, dict):
+            item = item.get("symbol_id") or item.get("id")
+        if item not in (None, ""):
+            result.append(str(item))
+    return result
+
+
+@dataclass
+class _ProbeStats:
+    budget: int
+    definition_calls: int = 0
+    raw_reference_calls: int = 0
+    cache_hits: int = 0
+    budget_used: int = 0
+    budget_exhausted: bool = False
+
+
+_SOURCE_ORIGIN_ORDER = {"c0": 0, "derived_direct": 1, "db_discovered": 2,
+                        "weak_raw_reference": 3}
+
+
+def _source_sort_key(source: dict) -> tuple:
+    levels = source.get("match_kinds") or []
+    return (MATCH_LEVEL_ORDER.get(levels[0], 99) if levels else 99,
+            _SOURCE_ORIGIN_ORDER.get(source.get("origin"), 99),
+            str(source.get("term_id") or ""), str(source.get("term") or ""))
+
+
+class _ProbeSession:
+    """Request-scoped semantic probe cache (never shared across requests)."""
+
+    def __init__(self, engine, *, budget: int, snapshot: tuple[str, str]):
+        self.engine = engine
+        self.snapshot = snapshot
+        self.stats = _ProbeStats(budget=budget)
+        self._definition_cache: dict[tuple, dict] = {}
+        self._raw_cache: dict[tuple, tuple] = {}
+        self.targets: dict[str, dict] = {}
+        self.raw_records: list[dict] = []
+
+    def budget_available(self) -> bool:
+        if self.stats.budget_used >= self.stats.budget:
+            self.stats.budget_exhausted = True
+            return False
+        return True
+
+    @staticmethod
+    def _source(term_id: str | None, term: str | None, origin: str,
+                match_kinds, raw_match_kinds=()) -> dict:
+        levels = sorted({str(item) for item in match_kinds},
+                        key=lambda item: MATCH_LEVEL_ORDER.get(item, 99))
+        raw_levels = sorted({str(item) for item in raw_match_kinds},
+                            key=lambda item: RAW_MATCH_ORDER.get(item, 99))
+        return {"term_id": term_id, "term": term, "origin": origin,
+                "match_kinds": levels, "raw_match_kinds": raw_levels}
+
+    def probe_definition(self, name: str, *, term_id: str | None,
+                         term: str | None, origin: str, match_kinds,
+                         raw_match_kinds=(), budgeted: bool) -> dict:
+        norm = _normalize_name(name)
+        target = self.targets.get(norm)
+        if target is None:
+            target = {
+                "probe_type": "definition", "name": str(name),
+                "normalized_name": norm, "sources": [],
+                "match_kinds": [], "raw_match_kinds": [],
+                "probe": {"executed": False, "cache_hits": 0,
+                          "budgeted": bool(budgeted),
+                          "skipped_by_budget": False},
+                "status": "not_found", "result": None,
+                "_raw_result": None, "_source_sigs": set(),
+            }
+            self.targets[norm] = target
+        source = self._source(term_id, term, origin, match_kinds, raw_match_kinds)
+        signature = (source["term_id"], source["term"], source["origin"],
+                     tuple(source["match_kinds"]),
+                     tuple(source["raw_match_kinds"]))
+        if signature not in target["_source_sigs"]:
+            target["_source_sigs"].add(signature)
+            target["sources"].append(source)
+        for level in source["match_kinds"]:
+            if level not in target["match_kinds"]:
+                target["match_kinds"].append(level)
+        target["match_kinds"].sort(key=lambda item: MATCH_LEVEL_ORDER.get(item, 99))
+        for level in source["raw_match_kinds"]:
+            if level not in target["raw_match_kinds"]:
+                target["raw_match_kinds"].append(level)
+        target["raw_match_kinds"].sort(key=lambda item: RAW_MATCH_ORDER.get(item, 99))
+        if target["probe"]["skipped_by_budget"]:
+            return target
+        if target["probe"]["executed"]:
+            self.stats.cache_hits += 1
+            target["probe"]["cache_hits"] += 1
+            return target
+        if budgeted and not self.budget_available():
+            target["probe"]["budgeted"] = True
+            target["probe"]["skipped_by_budget"] = True
+            target["status"] = "skipped_by_budget"
+            return target
+        key = _definition_probe_key(name, self.snapshot)
+        cached = self._definition_cache.get(key)
+        if cached is not None:
+            self.stats.cache_hits += 1
+            target["probe"]["executed"] = True
+            target["probe"]["cache_hits"] += 1
+            target["_raw_result"] = cached["raw_result"]
+            target["result"] = cached["summary"]
+            target["status"] = "hit" if cached["raw_result"] is not None else "not_found"
+            return target
+        result = self.engine.get_definition(name)
+        self.stats.definition_calls += 1
+        if budgeted:
+            self.stats.budget_used += 1
+        hit = bool(result and result.get("data"))
+        raw_result = result if hit else None
+        summary = (_definition_result_summary(self.engine, result)
+                   if hit else None)
+        self._definition_cache[key] = {"raw_result": raw_result,
+                                       "summary": summary}
+        target["probe"]["executed"] = True
+        target["_raw_result"] = raw_result
+        target["result"] = summary
+        target["status"] = "hit" if hit else "not_found"
+        return target
+
+    def probe_raw_references(self, term: dict, *, match: str, limit: int) -> dict:
+        raw_name = term["lower"]
+        record = {
+            "probe_type": "raw_reference", "name": str(term["raw"]),
+            "normalized_name": _normalize_name(term["raw"]),
+            "sources": [self._source(term["term_id"], term["raw"],
+                                     "weak_raw_reference", (match,))],
+            "match_kinds": [match], "raw_match_kinds": [],
+            "probe": {"executed": False, "cache_hits": 0, "budgeted": True,
+                      "skipped_by_budget": False},
+            "status": "not_found", "result": None,
+            "_resolved_symbol_ids": [],
+        }
+        self.raw_records.append(record)
+        key = _raw_reference_probe_key(raw_name, match, limit, self.snapshot)
+        cached = self._raw_cache.get(key)
+        if cached is not None:
+            resolved, unresolved, summary, status = cached
+            self.stats.cache_hits += 1
+            record["probe"]["executed"] = True
+            record["probe"]["cache_hits"] = 1
+            record["_resolved_symbol_ids"] = list(resolved)
+            record["result"] = dict(summary) if summary else None
+            record["status"] = status
+            return record
+        if not self.budget_available():
+            record["probe"]["skipped_by_budget"] = True
+            record["status"] = "skipped_by_budget"
+            return record
+        result = self.engine.get_raw_references(
+            raw_name=raw_name, match=match, limit=limit)
+        self.stats.raw_reference_calls += 1
+        self.stats.budget_used += 1
+        resolved: list[str] = []
+        unresolved = 0
+        rows = result.get("data") if isinstance(result, dict) else None
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            if row.get("status") != "resolved":
+                unresolved += 1
+                continue
+            symbol_ids = _parse_candidate_symbols(row.get("candidate_symbols"))
+            if not symbol_ids:
+                unresolved += 1
+                continue
+            for symbol_id in symbol_ids:
+                if symbol_id not in resolved:
+                    resolved.append(symbol_id)
+        status = ("hit" if resolved else
+                  "unresolved" if unresolved else "not_found")
+        summary = ({"symbol_ids": list(resolved),
+                    "candidate_count": len(resolved),
+                    "unresolved_count": unresolved}
+                   if resolved or unresolved else None)
+        self._raw_cache[key] = (resolved, unresolved, summary, status)
+        record["probe"]["executed"] = True
+        record["_resolved_symbol_ids"] = list(resolved)
+        record["result"] = dict(summary) if summary else None
+        record["status"] = status
+        return record
+
+
+def discover_names(engine, term: dict) -> list[dict]:
+    """DB name discovery over ``nodes`` (frozen match priority, PL-04 dedup).
+
+    Rows from exact_ci / prefix / substring / component are merged by
+    normalized name before probing; every matched level is retained and
+    targets are ordered by best level (exact > prefix > substring >
+    component), then normalized name and raw name.  At most
+    ``DB_NAMES_PER_TERM`` unique targets are returned.
+    """
+    lowered = term["lower"]
+    found: dict[str, dict] = {}
+
+    def absorb(rows: list[dict], mode: str) -> None:
+        level = DB_MATCH_TO_LEVEL[mode]
+        for row in rows:
+            raw_name = str(row.get("name") or "")
+            norm = _normalize_name(raw_name)
+            if not norm:
+                continue
+            entry = found.get(norm)
+            if entry is None:
+                entry = {"name": raw_name, "normalized_name": norm,
+                         "match_kinds": [], "raw_match_kinds": []}
+                found[norm] = entry
+            elif raw_name < entry["name"]:
+                entry["name"] = raw_name
+            if level not in entry["match_kinds"]:
+                entry["match_kinds"].append(level)
+            if mode not in entry["raw_match_kinds"]:
+                entry["raw_match_kinds"].append(mode)
+
+    for mode in DB_MATCH_PRIORITY:
+        if mode == "exact_ci":
+            rows = engine.storage.rows(
+                "SELECT * FROM nodes WHERE lower(name)=? ORDER BY name, id LIMIT ?",
+                (lowered, DB_NAMES_PER_TERM))
+            absorb(rows, mode)
+        elif mode == "prefix" and len(lowered) >= DB_MIN_LEN["prefix"]:
+            rows = engine.storage.rows(
+                "SELECT * FROM nodes WHERE lower(name) LIKE ? ORDER BY name, id LIMIT ?",
+                (lowered + "%", DB_NAMES_PER_TERM))
+            absorb(rows, mode)
+        elif mode == "substring" and len(lowered) >= DB_MIN_LEN["substring"]:
+            rows = engine.storage.rows(
+                "SELECT * FROM nodes WHERE lower(name) LIKE ? ORDER BY name, id LIMIT ?",
+                ("%" + lowered + "%", DB_NAMES_PER_TERM))
+            absorb(rows, mode)
+        elif mode == "component":
+            seen_components: set[str] = set()
+            for component in term.get("components") or []:
+                if len(component) < DB_MIN_LEN["component_parts"]:
+                    continue
+                if component in seen_components:
+                    continue
+                seen_components.add(component)
+                rows = engine.storage.rows(
+                    "SELECT * FROM nodes WHERE lower(name) LIKE ? ORDER BY name, id LIMIT ?",
+                    ("%" + component + "%", DB_NAMES_PER_TERM))
+                absorb(rows, mode)
+    ordered: list[dict] = []
+    for entry in found.values():
+        entry["match_kinds"].sort(key=lambda item: MATCH_LEVEL_ORDER[item])
+        entry["raw_match_kinds"].sort(key=lambda item: RAW_MATCH_ORDER[item])
+        entry["best_match_kind"] = entry["match_kinds"][0]
+        entry["match_kind"] = entry["raw_match_kinds"][0]
+        ordered.append(entry)
+    ordered.sort(key=lambda entry: (MATCH_LEVEL_ORDER[entry["best_match_kind"]],
+                                    entry["normalized_name"], entry["name"]))
+    return ordered[:DB_NAMES_PER_TERM]
+
+
+def _finalize_name_discovery(session: _ProbeSession) -> list[dict]:
+    records: list[dict] = []
+    for target in session.targets.values():
+        probe = target["probe"]
+        records.append({
+            "probe_type": "definition",
+            "name": target["name"],
+            "normalized_name": target["normalized_name"],
+            "sources": sorted(target["sources"], key=_source_sort_key),
+            "match_kinds": list(target["match_kinds"]),
+            "raw_match_kinds": list(target["raw_match_kinds"]),
+            "best_match_kind": (target["match_kinds"][0]
+                                if target["match_kinds"] else None),
+            "probe": {"executed": bool(probe["executed"]),
+                      "cache_hits": int(probe["cache_hits"]),
+                      "budgeted": bool(probe["budgeted"]),
+                      "skipped_by_budget": bool(probe["skipped_by_budget"])},
+            "status": target["status"],
+            "result": target["result"],
+        })
+    for record in session.raw_records:
+        probe = record["probe"]
+        records.append({
+            "probe_type": "raw_reference",
+            "name": record["name"],
+            "normalized_name": record["normalized_name"],
+            "sources": sorted(record["sources"], key=_source_sort_key),
+            "match_kinds": list(record["match_kinds"]),
+            "raw_match_kinds": list(record["raw_match_kinds"]),
+            "best_match_kind": (record["match_kinds"][0]
+                                if record["match_kinds"] else None),
+            "probe": {"executed": bool(probe["executed"]),
+                      "cache_hits": int(probe["cache_hits"]),
+                      "budgeted": bool(probe["budgeted"]),
+                      "skipped_by_budget": bool(probe["skipped_by_budget"])},
+            "status": record["status"],
+            "result": record["result"],
+        })
+    records.sort(key=lambda record: (
+        MATCH_LEVEL_ORDER.get(record["best_match_kind"], 99),
+        0 if record["probe_type"] == "definition" else 1,
+        record["normalized_name"], record["name"], record["probe_type"]))
+    return records
+
+
 def _graph_candidates(engine, terms: list[dict], identifiers: list[str],
-                      budget: int) -> tuple[list[RetrievalCandidate], list[dict], dict, list[dict]]:
+                      budget: int, *, snapshot: tuple[str, str] | None = None
+                      ) -> tuple[list[RetrievalCandidate], list[dict], dict,
+                                 list[dict], list[dict], dict]:
     """Graph-side candidate generation (deterministic).
 
-    Probes ``definition`` for c0 identifiers first, then derived non-plain
-    terms (direct probe, then DB name discovery over ``nodes``), then weak
-    raw-reference matching for remaining terms.  Path terms match against the
-    graph ``files`` inventory (graph storage).  Plain terms never probe.
-    Returns (candidates, graph_facts, term_hits, ambiguity).
+    Probes ``definition`` for c0 identifiers first (exempt from the derived
+    probe budget), then derived non-plain terms (direct probe, then DB name
+    discovery over ``nodes``), then weak raw-reference matching.  Semantic
+    probes are cached for this request only; DB discovery names are merged by
+    normalized name before probing.  Plain terms never probe.
+    Returns (candidates, graph_facts, term_hits, ambiguity, name_discovery,
+    probe_counts).
     """
-    candidates: list[RetrievalCandidate] = []
-    graph_facts: list[dict] = []
-    ambiguity: list[dict] = []
+    session = _ProbeSession(
+        engine, budget=budget,
+        snapshot=snapshot if snapshot is not None else _graph_snapshot(engine, None))
+    stats = session.stats
+    candidate_map: dict[tuple, RetrievalCandidate] = {}
+    candidate_meta: dict[tuple, dict] = {}
+    fact_map: dict[tuple, dict] = {}
+    ambiguous_keys: set[tuple] = set()
+    ambiguity_map: dict[str, dict] = {}
     term_hits: dict[str, list[str]] = {term["term_id"]: [] for term in terms}
-    used = 0
+    term_hit_seen: dict[str, set[str]] = {term["term_id"]: set() for term in terms}
     by_lower = {term["lower"]: term for term in terms}
 
-    def probe(name: str, *, count: bool = True) -> dict | None:
-        nonlocal used
-        if count and used >= budget:
-            return None
-        if count:
-            used += 1
-        result = engine.get_definition(name)
-        return result if result.get("data") else None
+    def append_term_hit(term_id: str | None, name: str) -> None:
+        if term_id is None or term_id not in term_hits:
+            return
+        if name in term_hit_seen[term_id]:
+            return
+        term_hit_seen[term_id].add(name)
+        term_hits[term_id].append(name)
 
-    def add_from_definition(result: dict, entry: str, name: str) -> None:
-        data = result["data"]
+    def add_from_definition(result: dict, *, entry_tag: str, name: str,
+                            term_id: str | None, raw_hit_name: str,
+                            match_kind: str, is_c0: bool) -> None:
+        data = result.get("data")
         if not data:
             return
-        if result.get("definition_ambiguous"):
-            ambiguity.append({
-                "name": name, "kind": data.get("kind"),
-                "candidates": [
-                    {"symbol_id": item["symbol_id"], "kind": item["kind"],
-                     "qualified_name": item["qualified_name"]}
-                    for item in result.get("definition_candidates") or []],
-            })
+        ambiguous = bool(result.get("definition_ambiguous"))
+        match_rank = MATCH_LEVEL_ORDER.get(match_kind, 99)
+        norm = _normalize_name(name)
+        if ambiguous and norm not in ambiguity_map:
+            ambiguity_map[norm] = _ambiguity_group(
+                engine, name, data, result.get("definition_candidates") or [],
+                match_rank=match_rank)
         candidate = _node_candidate(engine, data, source="graph", rank=0,
-                                    entry_source=[entry])
+                                    entry_source=[entry_tag])
         if candidate is None:
+            append_term_hit(term_id, raw_hit_name)
             return
-        # Deduplicate by (symbol_id, file): keep the first deterministic hit.
-        for existing in candidates:
-            if existing.symbol_id == candidate.symbol_id:
-                return
-        candidates.append(candidate)
-        graph_facts.append({
-            "symbol_id": candidate.symbol_id, "name": candidate.name,
-            "kind": candidate.kind, "file": candidate.file,
-            "start_line": candidate.start_line, "end_line": candidate.end_line,
-            "evidence_ids": result.get("returned_evidence_ids") or [],
-        })
+        key = _candidate_key(candidate)
+        existing = candidate_map.get(key)
+        if existing is None:
+            candidate_map[key] = candidate
+            candidate_meta[key] = {"match_rank": match_rank,
+                                   "is_c0": bool(is_c0)}
+        else:
+            if entry_tag not in existing.entry_source:
+                existing.entry_source.append(entry_tag)
+            meta = candidate_meta[key]
+            meta["match_rank"] = min(meta["match_rank"], match_rank)
+            meta["is_c0"] = meta["is_c0"] or bool(is_c0)
+            candidate = existing
+        if ambiguous:
+            ambiguous_keys.add(key)
+        # A candidate only becomes a graph fact when its definition is
+        # unambiguous and carries a concrete symbol_id.
+        if not ambiguous and candidate.symbol_id:
+            fact = fact_map.get(key)
+            evidence_ids = list(result.get("returned_evidence_ids") or [])
+            if fact is None:
+                fact_map[key] = {
+                    "symbol_id": candidate.symbol_id, "name": candidate.name,
+                    "kind": candidate.kind, "file": candidate.file,
+                    "start_line": candidate.start_line,
+                    "end_line": candidate.end_line,
+                    "evidence_ids": evidence_ids,
+                }
+            else:
+                for evidence_id in evidence_ids:
+                    if evidence_id not in fact["evidence_ids"]:
+                        fact["evidence_ids"].append(evidence_id)
+        append_term_hit(term_id, raw_hit_name)
 
-    def discover_names(term: dict) -> list[dict]:
-        """DB name discovery over ``nodes`` (frozen match priority)."""
-        found: list[dict] = []
-        lowered = term["lower"]
-        for mode in DB_MATCH_PRIORITY:
-            if mode == "exact_ci":
-                rows = engine.storage.rows(
-                    "SELECT * FROM nodes WHERE lower(name)=? ORDER BY name, id LIMIT ?",
-                    (lowered, DB_NAMES_PER_TERM))
-                for row in rows:
-                    found.append({"name": row["name"], "match_kind": "exact_ci"})
-            elif mode == "prefix" and len(lowered) >= DB_MIN_LEN["prefix"]:
-                rows = engine.storage.rows(
-                    "SELECT * FROM nodes WHERE lower(name) LIKE ? ORDER BY name, id LIMIT ?",
-                    (lowered + "%", DB_NAMES_PER_TERM))
-                for row in rows:
-                    found.append({"name": row["name"], "match_kind": "prefix"})
-            elif mode == "substring" and len(lowered) >= DB_MIN_LEN["substring"]:
-                rows = engine.storage.rows(
-                    "SELECT * FROM nodes WHERE lower(name) LIKE ? ORDER BY name, id LIMIT ?",
-                    ("%" + lowered + "%", DB_NAMES_PER_TERM))
-                for row in rows:
-                    found.append({"name": row["name"], "match_kind": "substring"})
-            elif mode == "component":
-                for component in term["components"]:
-                    if len(component) < DB_MIN_LEN["component_parts"]:
-                        continue
-                    rows = engine.storage.rows(
-                        "SELECT * FROM nodes WHERE lower(name) LIKE ? ORDER BY name, id LIMIT ?",
-                        ("%" + component + "%", DB_NAMES_PER_TERM))
-                    for row in rows:
-                        found.append({"name": row["name"], "match_kind": "component"})
-            if len(found) >= DB_NAMES_PER_TERM:
-                found = found[:DB_NAMES_PER_TERM]
+    # Phase 1: c0 identifiers (exact priority, never cut; c0 exempt from the
+    # derived probe budget per the frozen R7 contract).
+    for identifier in identifiers:
+        term = by_lower.get(identifier.lower())
+        term_id = term["term_id"] if term else None
+        target = session.probe_definition(
+            identifier, term_id=term_id, term=identifier, origin="c0",
+            match_kinds=("exact",), budgeted=False)
+        if target["_raw_result"] is not None:
+            add_from_definition(
+                target["_raw_result"], entry_tag="c0_exact",
+                name=target["name"], term_id=term_id,
+                raw_hit_name=identifier, match_kind="exact", is_c0=True)
+
+    derived_terms = [term for term in terms
+                     if term["category"] != "c0" and not term["plain"]]
+
+    # Phase 2: derived non-plain terms, direct probe then DB discovery.
+    for term in derived_terms:
+        if not session.budget_available():
+            break
+        term_id = term["term_id"]
+        target = session.probe_definition(
+            term["raw"], term_id=term_id, term=term["raw"],
+            origin="derived_direct", match_kinds=("exact",), budgeted=True)
+        if target["probe"]["skipped_by_budget"]:
+            break
+        if target["_raw_result"] is not None:
+            add_from_definition(
+                target["_raw_result"], entry_tag=f"derived_{term['category']}",
+                name=target["name"], term_id=term_id,
+                raw_hit_name=term["raw"], match_kind="exact", is_c0=False)
+            continue
+        for discovered in discover_names(engine, term):
+            if not session.budget_available():
                 break
-        return found
+            target = session.probe_definition(
+                discovered["name"], term_id=term_id, term=term["raw"],
+                origin="db_discovered",
+                match_kinds=discovered["match_kinds"],
+                raw_match_kinds=discovered["raw_match_kinds"],
+                budgeted=True)
+            if target["probe"]["skipped_by_budget"]:
+                break
+            if target["_raw_result"] is not None:
+                best_raw = discovered["raw_match_kinds"][0]
+                add_from_definition(
+                    target["_raw_result"],
+                    entry_tag=f"db_{best_raw}",
+                    name=target["name"], term_id=term_id,
+                    raw_hit_name=discovered["name"],
+                    match_kind=discovered["best_match_kind"], is_c0=False)
+        if stats.budget_exhausted:
+            break
 
-    def weak_match(term: dict) -> None:
-        """Weak-identifier support via raw-references prefix/substring."""
+    # Phase 3: weak raw-reference matching (identifier mode).
+    for term in derived_terms:
         lowered = term["lower"]
-        mode = None
         if len(lowered) >= DB_MIN_LEN["substring"]:
             mode = "substring"
         elif len(lowered) >= DB_MIN_LEN["prefix"]:
             mode = "prefix"
-        if mode is None:
-            return
-        result = engine.get_raw_references(raw_name=lowered, match=mode, limit=50)
-        for row in result.get("data") or []:
-            if row.get("status") != "resolved":
-                continue
-            symbol_ids = row.get("candidate_symbols") or []
-            if isinstance(symbol_ids, str):
-                import json
-                try:
-                    symbol_ids = json.loads(symbol_ids)
-                except (TypeError, ValueError):
-                    symbol_ids = []
-            for symbol_id in symbol_ids:
-                node_row = engine.storage.row(
-                    "SELECT * FROM nodes WHERE id=? LIMIT 1", (symbol_id,))
-                if not node_row:
-                    continue
-                candidate = _node_candidate(engine, node_row, source="graph", rank=0,
-                                            entry_source=["weak_raw_reference"])
-                if candidate is None:
-                    continue
-                for existing in candidates:
-                    if existing.symbol_id == candidate.symbol_id:
-                        break
-                else:
-                    candidates.append(candidate)
-
-    # Phase 1: c0 identifiers (exact priority, never cut; c0 exempt from the
-    # enhancement budget per the frozen R7 contract)
-    for identifier in identifiers:
-        result = probe(identifier, count=False)
-        if result is not None:
-            add_from_definition(result, "c0_exact", identifier)
-            term = by_lower.get(identifier.lower())
-            if term:
-                term_hits[term["term_id"]].append(identifier)
-    # Phase 2: derived non-plain terms, direct probe then DB discovery
-    for term in terms:
-        if term["category"] == "c0" or term["plain"]:
+        else:
             continue
-        if used >= budget:
+        if not session.budget_available():
             break
-        entry = f"derived_{term['category']}"
-        result = probe(term["raw"])
-        if result is not None:
-            add_from_definition(result, entry, term["raw"])
-            term_hits[term["term_id"]].append(term["raw"])
-            continue
-        for discovered in discover_names(term):
-            if used + 2 > budget:
-                break
-            hit = probe(discovered["name"])
-            if hit is not None:
-                add_from_definition(hit, f"db_{discovered['match_kind']}",
-                                    discovered["name"])
-                term_hits[term["term_id"]].append(discovered["name"])
-    # Phase 3: weak raw-reference matching (identifier mode)
-    for term in terms:
-        if term["category"] == "c0" or term["plain"]:
-            continue
-        weak_match(term)
-    return candidates, graph_facts, term_hits, ambiguity
+        record = session.probe_raw_references(term, match=mode, limit=50)
+        if record["probe"]["skipped_by_budget"]:
+            break
+        rank = MATCH_LEVEL_ORDER[mode]
+        for symbol_id in record["_resolved_symbol_ids"]:
+            node_row = engine.storage.row(
+                "SELECT * FROM nodes WHERE id=? LIMIT 1", (symbol_id,))
+            if not node_row:
+                continue
+            candidate = _node_candidate(engine, node_row, source="graph", rank=0,
+                                        entry_source=["weak_raw_reference"])
+            if candidate is None:
+                continue
+            key = _candidate_key(candidate)
+            existing = candidate_map.get(key)
+            if existing is None:
+                candidate_map[key] = candidate
+                candidate_meta[key] = {"match_rank": rank, "is_c0": False}
+            else:
+                if "weak_raw_reference" not in existing.entry_source:
+                    existing.entry_source.append("weak_raw_reference")
+                candidate_meta[key]["match_rank"] = min(
+                    candidate_meta[key]["match_rank"], rank)
+
+    def candidate_sort_key(key: tuple) -> tuple:
+        candidate = candidate_map[key]
+        meta = candidate_meta[key]
+        return (meta["match_rank"], 0 if meta["is_c0"] else 1,
+                candidate.name or "", candidate.file or "",
+                candidate.start_line if candidate.start_line is not None else -1,
+                candidate.end_line if candidate.end_line is not None else -1,
+                candidate.symbol_id or "")
+
+    ordered_keys = sorted(candidate_map, key=candidate_sort_key)
+    candidates = [candidate_map[key] for key in ordered_keys]
+    graph_facts = [fact_map[key] for key in ordered_keys
+                   if key in fact_map and key not in ambiguous_keys]
+    ambiguity = [
+        {key: value for key, value in group.items() if not key.startswith("_")}
+        for group in sorted(
+            ambiguity_map.values(),
+            key=lambda group: (group["_match_rank"],
+                               group["_normalized_name"], group["name"]))
+    ]
+    name_discovery = _finalize_name_discovery(session)
+    probe_counts = {
+        "graph_probes": stats.definition_calls + stats.raw_reference_calls,
+        "graph_probes_definition": stats.definition_calls,
+        "graph_probes_raw_reference": stats.raw_reference_calls,
+        "graph_probe_cache_hits": stats.cache_hits,
+        "graph_probe_budget": stats.budget,
+        "graph_probe_budget_used": stats.budget_used,
+        "graph_probe_budget_exhausted": stats.budget_exhausted,
+    }
+    return (candidates, graph_facts, term_hits, ambiguity,
+            name_discovery, probe_counts)
 
 
 def _path_candidates(engine, terms: list[dict]) -> list[RetrievalCandidate]:
@@ -585,8 +1081,10 @@ def hybrid_retrieve(engine, task_text: str, *, identifiers: list[str] = (),
     """
     if limit < 1:
         raise ValueError("limit must be >= 1")
-    terms = extract_terms(task_text, list(identifiers))["terms"]
-    q_components = extract_terms(task_text, list(identifiers))["q_components"]
+    extracted = extract_terms(task_text, list(identifiers))
+    terms = extracted["terms"]
+    q_components = extracted["q_components"]
+    snapshot = _graph_snapshot(engine, base_commit)
     repository = engine.storage.repository()
     repository_row = dict(repository) if repository else {}
     root_value = str(repository_row.get("root_path") or "")
@@ -611,9 +1109,19 @@ def hybrid_retrieve(engine, task_text: str, *, identifiers: list[str] = (),
     graph_facts: list[dict] = []
     term_hits: dict = {}
     ambiguity: list[dict] = []
+    name_discovery: list[dict] = []
+    probe_counts: dict = {
+        "graph_probes": 0, "graph_probes_definition": 0,
+        "graph_probes_raw_reference": 0, "graph_probe_cache_hits": 0,
+        "graph_probe_budget": DERIVED_QUERY_BUDGET,
+        "graph_probe_budget_used": 0,
+        "graph_probe_budget_exhausted": False,
+    }
     if MODE_IDENTIFIER in modes:
-        graph_candidates, graph_facts, term_hits, ambiguity = _graph_candidates(
-            engine, terms, list(identifiers), DERIVED_QUERY_BUDGET)
+        (graph_candidates, graph_facts, term_hits, ambiguity,
+         name_discovery, probe_counts) = _graph_candidates(
+            engine, terms, list(identifiers), DERIVED_QUERY_BUDGET,
+            snapshot=snapshot)
     path_candidates: list[RetrievalCandidate] = []
     if MODE_PATH in modes:
         path_candidates = _path_candidates(engine, terms)
@@ -633,8 +1141,9 @@ def hybrid_retrieve(engine, task_text: str, *, identifiers: list[str] = (),
         "candidates": [candidate.to_dict() for candidate in candidates],
         "graph_facts": graph_facts, "text_evidence": text_evidence,
         "ambiguity": ambiguity,
+        "name_discovery": name_discovery,
         "term_hits": term_hits,
         "fusion_stats": fusion_stats,
         "index_stats": index_stats,
-        "query_counts": {"text_queries": text_queries, "graph_probes": 0},
+        "query_counts": {"text_queries": text_queries, **probe_counts},
     }
