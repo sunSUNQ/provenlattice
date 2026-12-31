@@ -34,6 +34,120 @@ from .storage import SQLiteStorage
 SUPPORTED_DEFECT_QUERIES = tuple(defect.QUERY_NAMES)
 UPSTREAM_FEATURES = ("events:cpp", "sparse_cfg:cpp", "sparse_dfg:cpp")
 CAPABILITY_GRADE = "local-only, diagnostic"
+# #216: each family runs with this internal pre-boundary limit so the test
+# boundary can drop test-owned candidates before the per-family
+# max_candidates cut. The caller-facing max_candidates is then applied to
+# each family's post-boundary survivors (_bound_family_candidates) and again
+# as the global window cut (_select_window).
+_PRE_BOUNDARY_LIMIT = 1_000_000
+
+
+def _owner_is_test_map(store: Any, owner_ids: set[str]) -> dict[str, bool]:
+    """`is_test` per owner symbol id, read from the graph fact (#216).
+
+    The marker is the S2 classification published on the node; the query layer
+    never re-derives it from a path or a name.
+    """
+    ids = sorted(owner for owner in owner_ids if owner)
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    rows = store.storage.rows(
+        f"SELECT id, metadata FROM nodes WHERE id IN ({placeholders})", tuple(ids))
+    flags: dict[str, bool] = {}
+    for row in rows:
+        metadata = row.get("metadata") or {}
+        if isinstance(metadata, str):
+            try:
+                metadata = json_loads(metadata)
+            except ValueError:
+                metadata = {}
+        flags[str(row["id"])] = bool(
+            metadata.get("is_test") if isinstance(metadata, dict) else False)
+    return flags
+
+
+def _candidate_owner(candidate: Any) -> str:
+    subject = getattr(candidate, "subject", None) or {}
+    return str(subject.get("owner_symbol_id") or "")
+
+
+def _apply_test_boundary(candidates: list, store: Any, *,
+                         include_test: bool) -> tuple[list, dict, dict]:
+    """Drop (or keep and mark) candidates whose owner is test code (#216).
+
+    Returns the kept candidates, coverage stats counted over the full
+    pre-boundary list, and an ``id(candidate) -> is_test`` map for the output
+    marker.
+    """
+    flags = _owner_is_test_map(store, {_candidate_owner(c) for c in candidates})
+    kept: list = []
+    marks: dict[int, bool] = {}
+    excluded = 0
+    unknown = 0
+    total_test = 0
+    for candidate in candidates:
+        owner = _candidate_owner(candidate)
+        if not owner or owner not in flags:
+            unknown += 1
+            is_test = False
+        else:
+            is_test = flags[owner]
+        if is_test:
+            total_test += 1
+            if not include_test:
+                excluded += 1
+                continue
+        kept.append(candidate)
+        marks[id(candidate)] = is_test
+    stats = {
+        "include_test": bool(include_test),
+        "test_candidates_total": total_test,
+        "test_candidates_excluded": excluded,
+        "test_classification_unknown": unknown,
+    }
+    return kept, stats, marks
+
+
+def _empty_test_stats(include_test: bool) -> dict:
+    return {
+        "include_test": bool(include_test),
+        "test_candidates_total": 0,
+        "test_candidates_excluded": 0,
+        "test_classification_unknown": 0,
+    }
+
+
+def _add_test_stats(total: dict, part: dict) -> None:
+    for key in ("test_candidates_total", "test_candidates_excluded",
+                "test_classification_unknown"):
+        total[key] = total.get(key, 0) + int(part.get(key, 0))
+
+
+def _bound_family_candidates(
+    candidates: list,
+    store: Any,
+    *,
+    include_test: bool,
+    max_candidates: int,
+) -> tuple[list, bool, dict, dict]:
+    """Apply the #216 test boundary to one family, then that family's cut.
+
+    ``candidates`` is the family's full (pre-boundary) candidate list. The
+    boundary runs first so test-owned candidates never spend the caller's
+    ``max_candidates`` budget (and never push a production candidate out);
+    the survivors are ranked by ``rank_key`` and cut to ``max_candidates`` --
+    the same cut ``defect.run`` makes internally. ``truncated`` reflects the
+    post-boundary population exceeding that budget; coverage stats still
+    count the full pre-boundary population.
+    """
+    filtered, stats, marks = _apply_test_boundary(
+        list(candidates), store, include_test=include_test)
+    ordered = sorted(filtered, key=lambda candidate: candidate.rank_key())
+    truncated = len(ordered) > max_candidates
+    kept = ordered[:max_candidates]
+    kept_marks = {id(candidate): marks[id(candidate)] for candidate in kept}
+    return kept, truncated, stats, kept_marks
 
 
 class RaceFactBundle(TypedDict):
@@ -153,7 +267,9 @@ def _run_query_specs(
     points: object | None = None,
     adjacency: object | None = None,
     resolution_version: str = defect.RACE_RESOLUTION_LEGACY,
-) -> tuple[list, list, bool, dict, dict]:
+    store: Any = None,
+    include_test: bool = False,
+) -> tuple[list, list, bool, dict, dict, dict, dict]:
     """Run ``(query, kwargs)`` specs and merge their results.
 
     Shared by the ``all`` and ``category`` paths; the single-query path keeps
@@ -164,15 +280,25 @@ def _run_query_specs(
     one: every spec reads the same ``(events, edges)``, so building the pair
     once here saves one `materialize_points` and one `build_adjacency` per
     family.
+
+    #216: every family is materialized with ``_PRE_BOUNDARY_LIMIT`` so the
+    test boundary can run before the per-family ``max_candidates`` cut
+    (``_bound_family_candidates``); ``mechanism_facts`` is built from the
+    same filtered + truncated candidates the window cut sees.
     """
     results = []
+    candidates: list = []
     truncated = False
     coverage: dict = {}
+    max_candidates_reported = False
+    test_stats = _empty_test_stats(include_test)
+    test_marks: dict[int, bool] = {}
+    mechanism_facts: dict = {}
     for query_name, extra in specs:
         one = defect.run(
             query_name, events, control_edges,
             subject=subject, max_hops=max_hops, max_paths=max_paths,
-            max_candidates=max_candidates, names=names,
+            max_candidates=_PRE_BOUNDARY_LIMIT, names=names,
             callees=contract_table, signatures=signatures,
             contracts=contract_table,
             race_facts=race_facts,
@@ -180,22 +306,32 @@ def _run_query_specs(
             resolution_version=resolution_version,
             **extra,
         )
+        kept, family_truncated, stats, marks = _bound_family_candidates(
+            list(one.candidates), store, include_test=include_test,
+            max_candidates=max_candidates)
         results.append(one)
-        truncated = truncated or one.truncated
+        candidates.extend(kept)
+        test_marks.update(marks)
+        _add_test_stats(test_stats, stats)
+        truncated = truncated or one.truncated or family_truncated
+        if one.query in MECHANISM_QUERIES:
+            mechanism_facts[one.query] = [
+                {**candidate.to_dict(), "is_test": marks.get(id(candidate), False)}
+                for candidate in kept
+            ]
         for key, value in one.coverage.items():
+            if key == "max_candidates":
+                max_candidates_reported = True
+                continue
             if isinstance(value, (int, float)):
                 coverage[key] = coverage.get(key, 0) + value
             else:
                 coverage.setdefault(key, value)
-    candidates = sorted(
-        (c for r in results for c in r.candidates),
-        key=lambda c: c.sort_key())
-    mechanism_facts = {
-        one.query: [candidate.to_dict() for candidate in one.candidates]
-        for one in results
-        if one.query in MECHANISM_QUERIES
-    }
-    return results, candidates, truncated, coverage, mechanism_facts
+    if max_candidates_reported:
+        coverage["max_candidates"] = max_candidates
+    candidates.sort(key=lambda c: c.sort_key())
+    return (results, candidates, truncated, coverage, mechanism_facts,
+            test_stats, test_marks)
 
 
 def _upstream_state(store: AnalysisStore) -> dict:
@@ -439,6 +575,7 @@ def query_defect_candidates(
     confidence_gate: float | None = defect.DEFAULT_CONFIDENCE_THRESHOLD,
     suppress_below: bool = True,
     allow_partial: bool = False,
+    include_test: bool = False,
     resolution_version: str = defect.RACE_RESOLUTION_LEGACY,
 ) -> dict:
     """Run the ported defect queries over the cached derived graph.
@@ -471,6 +608,12 @@ def query_defect_candidates(
     returned with ``status="partial"`` and the uncovered files under
     ``coverage.partial_stale``; stale hashes, stale dependencies and missing
     features still fail closed.
+
+    #216: candidates owned by test code are excluded by default, before any
+    family's ``max_candidates`` cut, so test candidates do not spend the
+    production budget. ``include_test=True`` keeps them (marked
+    ``is_test=True``) and every candidate carries the ``is_test`` marker read
+    from the node's S2 classification; coverage reports the test counts.
     """
     if category and defect_type not in ("all", ""):
         raise AnalysisRequestError(
@@ -702,7 +845,8 @@ def query_defect_candidates(
         query = defect_type
         if category:
             specs = category_specs or []
-            _, merged, truncated, coverage, mechanism_facts = _run_query_specs(
+            (_, merged, truncated, coverage, mechanism_facts,
+             test_stats, test_marks) = _run_query_specs(
                 specs, events, control_edges,
                 subject=subject, max_hops=max_hops, max_paths=max_paths,
                 max_candidates=max_candidates, names=names,
@@ -710,12 +854,14 @@ def query_defect_candidates(
                 race_facts=race_facts,
                 points=shared_points, adjacency=shared_adjacency,
                 resolution_version=resolution_version,
+                store=store, include_test=include_test,
             )
             query = "category " + category + " (" + ", ".join(
                 dict.fromkeys(name for name, _ in specs)) + ")"
         elif defect_type in ("all", ""):
             specs = [(query_name, {}) for query_name in SUPPORTED_DEFECT_QUERIES]
-            _, merged, truncated, coverage, mechanism_facts = _run_query_specs(
+            (_, merged, truncated, coverage, mechanism_facts,
+             test_stats, test_marks) = _run_query_specs(
                 specs, events, control_edges,
                 subject=subject, max_hops=max_hops, max_paths=max_paths,
                 max_candidates=max_candidates, names=names,
@@ -723,6 +869,7 @@ def query_defect_candidates(
                 race_facts=race_facts,
                 points=shared_points, adjacency=shared_adjacency,
                 resolution_version=resolution_version,
+                store=store, include_test=include_test,
             )
             query = "all (" + ", ".join(SUPPORTED_DEFECT_QUERIES) + ")"
         else:
@@ -730,7 +877,9 @@ def query_defect_candidates(
                 result = defect.run(
                     query, events, control_edges,
                     subject=subject, max_hops=max_hops, max_paths=max_paths,
-                    max_candidates=max_candidates, names=names,
+                    # #216: see _PRE_BOUNDARY_LIMIT; the test boundary and the
+                    # caller's max_candidates cut both run below, in that order.
+                    max_candidates=_PRE_BOUNDARY_LIMIT, names=names,
                     callees=contract_table, signatures=signatures,
                     contracts=contract_table, race_facts=race_facts,
                     resolution_version=resolution_version,
@@ -738,13 +887,22 @@ def query_defect_candidates(
             except ValueError as error:
                 raise AnalysisRequestError(
                     "unknown_defect_query", str(error)) from error
-            merged = list(result.candidates)
-            truncated = result.truncated
+            merged, family_truncated, test_stats, test_marks = (
+                _bound_family_candidates(
+                    list(result.candidates), store,
+                    include_test=include_test, max_candidates=max_candidates))
+            truncated = result.truncated or family_truncated
             coverage = dict(result.coverage)
+            if "max_candidates" in coverage:
+                coverage["max_candidates"] = max_candidates
             # Same additive block as the "all" path, but only the one query that
             # was actually run can have computed state to expose.
             mechanism_facts = (
-                {result.query: [candidate.to_dict() for candidate in result.candidates]}
+                {result.query: [
+                    {**candidate.to_dict(),
+                     "is_test": test_marks.get(id(candidate), False)}
+                    for candidate in merged
+                ]}
                 if result.query in MECHANISM_QUERIES
                 else {}
             )
@@ -755,6 +913,11 @@ def query_defect_candidates(
         # family from owning the window; the limit is *global*, so
         # ``max_candidates`` finally means what its name says instead of
         # "per family, ×8 families".
+        # #216: the test boundary already ran per family, before each
+        # family's max_candidates cut (see ``_bound_family_candidates``), so
+        # the population here -- and therefore ``suppressed`` and the
+        # ``mechanism_facts`` block -- stays bounded by max_candidates.
+        coverage = {**coverage, **test_stats}
         population_by_family = defect._count_by_key(merged)
         candidates, suppressed, window = _select_window(
             merged, limit=max_candidates, gate=confidence_gate,
@@ -778,7 +941,8 @@ def query_defect_candidates(
             ),
         )
         candidate_dict = {**candidate.to_dict(),
-                          "evidence_id": evidence.evidence_id}
+                          "evidence_id": evidence.evidence_id,
+                          "is_test": test_marks.get(id(candidate), False)}
         if candidate.query == defect.RACE_CONDITION and race_facts is not None:
             # P1: the race candidate now exposes its access citations and the
             # shared producer's held-lockset/relations, so evidence_v2's access
