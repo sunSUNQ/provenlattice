@@ -4,6 +4,7 @@ import hashlib
 import json
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 
 from .analysis_query import ANALYSIS_RESPONSE_NODE_LIMIT, query_analysis
@@ -62,6 +63,213 @@ def _validate_context_budget(value) -> int:
     if value < 0:
         raise ValueError("budget_bytes must be >= 0")
     return value
+
+
+_AMBIGUITY_SOURCE_KEYS = ("source", "sources", "entry_source",
+                          "query_source", "origin", "term", "term_id")
+
+
+def _ambiguity_text(value) -> str:
+    if value is None:
+        return ""
+    return unicodedata.normalize("NFC", str(value)).strip()
+
+
+def _ambiguity_path(value) -> str:
+    return _ambiguity_text(value).replace("\\", "/")
+
+
+def _ambiguity_line_key(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return _ambiguity_text(value)
+    if isinstance(value, int):
+        return value
+    text = _ambiguity_text(value)
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+def _ambiguity_line_sort(value) -> tuple:
+    if value is None:
+        return (2, 0, "")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (0, value, "")
+    return (1, 0, str(value))
+
+
+def _ambiguity_identity(candidate: dict, group: dict | None = None) -> tuple:
+    """Unique identity computed from PL-04 ambiguity fields and task input."""
+    group = group if isinstance(group, dict) else {}
+    candidate = candidate if isinstance(candidate, dict) else {}
+    symbol_id = _ambiguity_text(candidate.get("symbol_id") or group.get("symbol_id"))
+    if symbol_id:
+        return ("symbol_id", symbol_id)
+    qualified_name = _ambiguity_text(
+        candidate.get("qualified_name") or group.get("qualified_name"))
+    name = _ambiguity_text(candidate.get("name") or group.get("name"))
+    kind = _ambiguity_text(candidate.get("kind") or group.get("kind"))
+    file_path = _ambiguity_path(candidate.get("file") or group.get("file"))
+    start_line = _ambiguity_line_key(
+        candidate.get("start_line") if candidate.get("start_line") is not None
+        else group.get("start_line"))
+    end_line = _ambiguity_line_key(
+        candidate.get("end_line") if candidate.get("end_line") is not None
+        else group.get("end_line"))
+    return ("location", qualified_name or name, kind, file_path,
+            start_line, end_line)
+
+
+def _add_source_labels(value, labels: set[str]) -> None:
+    if isinstance(value, dict):
+        found = False
+        for key in ("source", "origin", "term", "term_id", "query_source"):
+            label = _ambiguity_text(value.get(key))
+            if label:
+                labels.add(label)
+                found = True
+        if not found:
+            label = _ambiguity_text(value.get("name"))
+            if label:
+                labels.add(label)
+                return
+            for item in value.values():
+                _add_source_labels(item, labels)
+        return
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            _add_source_labels(item, labels)
+        return
+    label = _ambiguity_text(value)
+    if label:
+        labels.add(label)
+
+
+def _collect_ambiguity_sources(container, labels: set[str]) -> None:
+    if not isinstance(container, dict):
+        return
+    for key in _AMBIGUITY_SOURCE_KEYS:
+        if key in container:
+            _add_source_labels(container[key], labels)
+
+
+def _ambiguity_field(entry: dict, field: str, priority: int, value) -> None:
+    if value is None:
+        return
+    if field in ("start_line", "end_line"):
+        normalized = _ambiguity_line_key(value)
+    elif field == "file":
+        normalized = _ambiguity_path(value)
+    else:
+        normalized = _ambiguity_text(value)
+    if normalized in (None, ""):
+        return
+    entry["fields"].setdefault(field, []).append((priority, normalized))
+
+
+def _pick_ambiguity_field(entry: dict, field: str):
+    values = entry["fields"].get(field) or []
+    if not values:
+        return None
+    best_priority = min(priority for priority, _ in values)
+    picked = [value for priority, value in values if priority == best_priority]
+    if field in ("start_line", "end_line"):
+        return min(picked, key=_ambiguity_line_sort)
+    return min(picked, key=str)
+
+
+def _ambiguity_record_sort_key(record: dict) -> tuple:
+    return (
+        _ambiguity_text(record.get("qualified_name")),
+        _ambiguity_text(record.get("symbol_id")),
+        _ambiguity_text(record.get("kind")),
+        _ambiguity_text(record.get("file")),
+        _ambiguity_line_sort(record.get("start_line")),
+        _ambiguity_line_sort(record.get("end_line")),
+        _ambiguity_text(record.get("name")),
+    )
+
+
+def _merge_task_ambiguity(ambiguity, candidates) -> tuple[list[dict], list[str]]:
+    """Deterministically merge duplicate task ambiguity identities."""
+    merged: dict[tuple, dict] = {}
+    group_names: set[str] = set()
+    for group in ambiguity or []:
+        if not isinstance(group, dict):
+            continue
+        group_name = _ambiguity_text(group.get("name"))
+        if group_name:
+            group_names.add(group_name)
+        group_sources: set[str] = set()
+        _collect_ambiguity_sources(group, group_sources)
+        raw_candidates = group.get("candidates") or []
+        if not isinstance(raw_candidates, (list, tuple)):
+            continue
+        for candidate in raw_candidates:
+            if not isinstance(candidate, dict):
+                continue
+            identity = _ambiguity_identity(candidate, group)
+            entry = merged.get(identity)
+            if entry is None:
+                entry = {"identity": identity, "names": set(), "sources": set(),
+                         "fields": {}}
+                merged[identity] = entry
+            if group_name:
+                entry["names"].add(group_name)
+            candidate_name = _ambiguity_text(candidate.get("name"))
+            if candidate_name:
+                entry["names"].add(candidate_name)
+            entry["sources"].update(group_sources)
+            candidate_sources: set[str] = set()
+            _collect_ambiguity_sources(candidate, candidate_sources)
+            entry["sources"].update(candidate_sources)
+            for field in ("symbol_id", "kind", "qualified_name", "file"):
+                _ambiguity_field(entry, field, 0, candidate.get(field))
+                _ambiguity_field(entry, field, 1, group.get(field))
+            for field in ("start_line", "end_line"):
+                _ambiguity_field(entry, field, 0, candidate.get(field))
+                _ambiguity_field(entry, field, 1, group.get(field))
+
+    candidate_sources: dict[tuple, set[str]] = {}
+    if isinstance(candidates, (list, tuple)):
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            labels: set[str] = set()
+            _collect_ambiguity_sources(candidate, labels)
+            if labels:
+                candidate_sources.setdefault(
+                    _ambiguity_identity(candidate), set()).update(labels)
+
+    records: list[dict] = []
+    for entry in merged.values():
+        names = sorted(entry["names"])
+        labels = set(entry["sources"])
+        labels.add("retrieval")
+        labels.update(candidate_sources.get(entry["identity"], ()))
+        records.append({
+            "symbol_id": _pick_ambiguity_field(entry, "symbol_id"),
+            "name": names[0] if names else None,
+            "kind": _pick_ambiguity_field(entry, "kind"),
+            "qualified_name": _pick_ambiguity_field(entry, "qualified_name"),
+            "source": "retrieval",
+            "status": "ambiguous",
+            "file": _pick_ambiguity_field(entry, "file"),
+            "start_line": _pick_ambiguity_field(entry, "start_line"),
+            "end_line": _pick_ambiguity_field(entry, "end_line"),
+            "names": names,
+            "sources": sorted(labels),
+        })
+    records.sort(key=_ambiguity_record_sort_key)
+    all_names = set(group_names)
+    for record in records:
+        all_names.update(record["names"])
+    return records, sorted(all_names)
 
 
 def _raw_name_clause(match: str, value: str) -> tuple[str, tuple]:
@@ -1946,20 +2154,8 @@ class GraphQuery:
         status = {"available": "available", "ambiguous": "ambiguous",
                   "empty": "empty"}[retrieval["status"]]
         ambiguity = retrieval.get("ambiguity") or []
-        ambiguous = []
-        for group in ambiguity:
-            for candidate in group.get("candidates") or []:
-                ambiguous.append({
-                    "symbol_id": candidate.get("symbol_id"),
-                    "name": group.get("name"),
-                    "kind": candidate.get("kind"),
-                    "qualified_name": candidate.get("qualified_name"),
-                    "source": "retrieval", "status": "ambiguous"})
-        ambiguous_names: list[str] = []
-        for group in ambiguity:
-            name = group.get("name")
-            if name and name not in ambiguous_names:
-                ambiguous_names.append(name)
+        ambiguous, ambiguous_names = _merge_task_ambiguity(
+            ambiguity, retrieval.get("candidates") or [])
         source_section = {
             "mode": "task", "components": ["retrieval", "context-budget"],
             "sections": {
