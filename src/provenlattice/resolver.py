@@ -16,7 +16,14 @@ from .models import Edge, Node, ParsedFile, ParsedReference, RawReference
 # 7: issue #225 — local lambda callable identity: a same-scope direct CALLS
 #    now binds the lexically-scoped lambda (local_lambda_resolution) instead
 #    of staying unresolved or binding a same-named global.
-CALL_KIND_VERSION = 9
+# 8: issue #227 — C++ lambda lexical scope / call-shape identity isolation.
+# 9: #215 — test-only candidates are kept as ambiguous evidence
+#    (`test_candidates_only`), never bound; a production file's callers stay
+#    visible with include_ambiguous.
+# 10: issue-pilot #218 — scope-aware C++ qualified target (`a::run`) /
+#     proven receiver type (`a.run` / `a->run`) lookup from the lexical
+#     namespace/class prefix, with shadow sentinels for receiver types.
+CALL_KIND_VERSION = 10
 
 # Reference syntaxes that can only ever bind to a type-shaped target. Emitted
 # by the Java extractor (type usages and `new` constructions); no other
@@ -606,6 +613,58 @@ class ReferenceResolver:
         call_meta = reference.metadata or {}
         test_only: list[Node] = []
         call_byte = call_meta.get("call_byte")
+        # Issue-pilot #218: a syntactically qualified callee (`a::run`) or a
+        # member call whose receiver type is proven (`a.run` / `a->run` with
+        # `a: A`) selects its qualified target before the same-file short-name
+        # ladder can merge same-named symbols from other namespaces/classes.
+        # The lookup is scope-aware (#218 review): the call's lexical
+        # namespace/class prefix is searched from the innermost scope outward,
+        # and when several lexical scopes match different symbols the answer
+        # stays ambiguous (never an arbitrary target). A target that is
+        # missing falls through to the existing fail-closed ladders.
+        qualified_target = ""
+        if reference.type == "CALLS":
+            if call_meta.get("call_shape") == "qualified":
+                qualified_target = target
+            elif call_meta.get("call_shape") == "member" and call_meta.get("receiver_type"):
+                member_name = call_meta.get("member_name") or short
+                qualified_target = f"{call_meta['receiver_type']}.{member_name}"
+        if qualified_target:
+            matched_groups = []
+            qualified_hidden: list[Node] = []
+            for candidate_target in self._scope_qualified_targets(
+                qualified_target, call_meta.get("lexical_scope")
+            ):
+                visible, hidden = self._split_test_candidates(
+                    by_qualified.get(candidate_target, []), source)
+                if visible:
+                    matched_groups.append(visible)
+                if hidden:
+                    qualified_hidden.extend(hidden)
+            if matched_groups:
+                distinct = {
+                    node.id: node for group in matched_groups for node in group
+                }
+                qualified_candidates = list(distinct.values())
+                if len(matched_groups) == 1:
+                    selected = self._select_candidate(matched_groups[0])
+                    return (qualified_candidates, selected,
+                            "qualified_name_resolution",
+                            0.99 if selected else 0.0)
+                # Different lexical scopes name different symbols: keep all
+                # of them as ambiguous evidence and never pick one.
+                return (qualified_candidates, None,
+                        "qualified_name_resolution", 0.0)
+            if qualified_hidden:
+                # #215: every candidate for the qualified target was test
+                # code. Keep them as ambiguous evidence, never bind, and do
+                # not fall through to a shorter name ladder.
+                hidden_distinct = {
+                    node.id: node for node in qualified_hidden
+                }
+                if not test_only:
+                    test_only = list(hidden_distinct.values())
+                return test_only, None, "test_candidates_only", 0.0
         local_lambdas = []
         if call_byte is not None and call_meta.get("call_shape") == "identifier":
             local_lambdas = [
@@ -767,6 +826,23 @@ class ReferenceResolver:
         hidden = [candidate for candidate in candidates
                   if (candidate.metadata or {}).get("is_test")]
         return visible, hidden
+
+    @staticmethod
+    def _scope_qualified_targets(text: str, lexical_scope: Any) -> list[str]:
+        """Qualified targets from the call's lexical scope outward (#218).
+
+        `a::run` inside `namespace b` tries `b.a.run` before the top-level
+        `a.run`; a member call on type `S` inside `namespace n1` tries
+        `n1.S.run` before `S.run`. Duplicate keys are removed.
+        """
+        prefixes: list[str] = []
+        if isinstance(lexical_scope, (list, tuple)):
+            prefixes = [str(part) for part in lexical_scope if part]
+        targets: list[str] = []
+        for index in range(len(prefixes), 0, -1):
+            targets.append(".".join((*prefixes[:index], text)))
+        targets.append(text)
+        return list(dict.fromkeys(targets))
 
     @staticmethod
     def _select_candidate(candidates: list[Node]) -> Node | None:
