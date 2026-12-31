@@ -261,7 +261,7 @@ class LambdaVersionAndIncrementalTests(unittest.TestCase):
 
     def test_version_constants(self) -> None:
         from provenlattice.graph import PARSER_FACTS_VERSION
-        self.assertEqual(CALL_KIND_VERSION, 8)
+        self.assertEqual(CALL_KIND_VERSION, 9)
         self.assertEqual(PARSER_FACTS_VERSION, 9)
 
     def test_incremental_parity_with_lambda_edit(self) -> None:

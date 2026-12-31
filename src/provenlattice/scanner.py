@@ -76,6 +76,17 @@ def _extra_test_patterns() -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _excluded_test_patterns() -> tuple[str, ...]:
+    """fnmatch patterns that opt a path out of test classification (#215).
+
+    The filename rules are repository-wide, so a production file such as
+    `src/test_helpers.c` can be classified as test code. `PL_TEST_EXCLUDE`
+    (comma-separated) wins over every directory and filename rule.
+    """
+    raw = os.environ.get("PL_TEST_EXCLUDE", "")
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
 def classify_test_path(relative_path: str) -> tuple[bool, str]:
     """Whether a repository-relative path names test code, and which rule did.
 
@@ -84,10 +95,14 @@ def classify_test_path(relative_path: str) -> tuple[bool, str]:
     `contest/` do not match; the returned pattern is published for audit.
     """
     parts = relative_path.replace("\\", "/").split("/")
+    name = parts[-1] if parts else ""
+    for pattern in _excluded_test_patterns():
+        if (fnmatch.fnmatchcase(name, pattern)
+                or fnmatch.fnmatchcase(relative_path, pattern)):
+            return False, ""
     for part in parts[:-1]:
         if part.lower() in TEST_DIR_NAMES:
             return True, f"dir:{part.lower()}"
-    name = parts[-1] if parts else ""
     for pattern in (*TEST_FILE_PATTERNS, *_extra_test_patterns()):
         if (fnmatch.fnmatchcase(name, pattern)
                 or fnmatch.fnmatchcase(relative_path, pattern)):
