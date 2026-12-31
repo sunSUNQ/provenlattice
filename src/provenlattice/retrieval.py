@@ -51,6 +51,31 @@ PL-04 additive contract (compatible with ``pl-01-retrieval-v1``):
   the breakdown.  ``DERIVED_QUERY_BUDGET`` bounds executed derived probes
   (definition + weak raw-reference); c0 probes stay exempt, cache hits are
   free, and exhaustion stops all further derived probing deterministically.
+
+PL-05 fusion diversity contract (compatible with ``pl-01-retrieval-v1``):
+
+- Fusion keeps RRF k=60, unit-based merging, normalized-file graph+text
+  merging and the single ``RetrievalCandidate`` shape.  Graph units are
+  deduplicated by exact identity (symbol_id + file/start_line/end_line/kind;
+  file/location/name when symbol_id is absent), so distinct symbols with the
+  same name or different declaration positions are never merged.  Duplicate
+  text files keep the best text rank once.
+- A text BM25-hit file gets one deterministic representative: the best
+  high-value graph unit on that file when present, otherwise its best
+  graph/file unit or text unit.  High-value graph candidates are graph
+  definition/declaration symbols (``c0_exact``, ``derived_*``, ``db_*`` or
+  explicit definition/declaration/symbol tags; path files and weak raw
+  references are excluded).  Protected representatives are selected first,
+  bounded by ``limit`` with deterministic RRF-order truncation.
+- Per-file quota is ``max(1, ceil(limit / 2))`` while other files still have
+  candidate opportunities; protected graph selection visits one high-value
+  representative per file before extra same-file symbols, and remaining
+  slots are filled in unified RRF order (score desc, name asc, path asc,
+  then identity keys).  Quota may relax only when no other file with
+  remaining candidates is under quota, so single-file/single-mode results
+  are not starved.  No new public JSON fields or fusion_stats keys are
+  introduced; ``units_total``/``units_final``/``lost_after_fusion`` continue
+  to reflect the deduplicated unit count, selected count and loss.
 """
 
 from __future__ import annotations
@@ -1007,31 +1032,186 @@ def _text_candidates(index: TextIndex, q_terms: list[str]
 
 # -- fusion ---------------------------------------------------------------------------
 
+def _is_high_value_graph_candidate(candidate: RetrievalCandidate) -> bool:
+    """Graph definition/declaration symbol (not path file or weak ref)."""
+    if candidate.kind == "File" or not candidate.symbol_id:
+        return False
+    tags = [str(tag) for tag in (candidate.entry_source or [])]
+    if not tags:
+        return True
+    if any(tag in {"c0_exact", "c0", "definition", "declaration", "symbol"}
+           or tag.startswith(("derived_", "db_")) for tag in tags):
+        return True
+    return not any(tag in {"weak_raw_reference", "path_term", "bm25"}
+                   for tag in tags)
+
+
+def _candidate_identity(candidate: RetrievalCandidate, file_key: str) -> tuple:
+    if candidate.symbol_id:
+        return ("symbol", candidate.symbol_id, file_key,
+                candidate.start_line, candidate.end_line, candidate.kind)
+    return ("location", file_key, candidate.start_line, candidate.end_line,
+            candidate.kind, candidate.name)
+
+
+def _unit_sort_key(unit: dict) -> tuple:
+    candidate = unit["candidate"]
+    return (-unit["rrf"], candidate.name or "", unit["file"],
+            candidate.start_line if candidate.start_line is not None else -1,
+            candidate.end_line if candidate.end_line is not None else -1,
+            candidate.kind or "", candidate.symbol_id or "")
+
+
+def _select_diverse_units(ordered_units: list[dict], limit: int) -> list[dict]:
+    """Bounded representative protection and per-file quota selection."""
+    if limit <= 0 or not ordered_units:
+        return []
+    if len(ordered_units) <= limit:
+        return list(ordered_units)
+    cap = max(1, (limit + 1) // 2)
+    by_file: dict[str, list[dict]] = {}
+    for unit in ordered_units:
+        by_file.setdefault(unit["file"], []).append(unit)
+    text_files = {unit["file"] for unit in ordered_units
+                  if unit["kind"] == "text" or unit.get("fused")}
+    text_reps: list[dict] = []
+    for file_key in text_files:
+        file_units = by_file.get(file_key) or []
+        graph_units = [unit for unit in file_units if unit["kind"] == "graph"]
+        if graph_units:
+            high = [unit for unit in graph_units
+                    if _is_high_value_graph_candidate(unit["candidate"])]
+            text_reps.append(high[0] if high else graph_units[0])
+        else:
+            text_units = [unit for unit in file_units if unit["kind"] == "text"]
+            if text_units:
+                text_reps.append(text_units[0])
+    text_reps.sort(key=_unit_sort_key)
+    high_graph = [unit for unit in ordered_units
+                  if unit["kind"] == "graph"
+                  and _is_high_value_graph_candidate(unit["candidate"])]
+    graph_file_reps: list[dict] = []
+    seen_graph_files: set[str] = set()
+    for unit in high_graph:
+        if unit["file"] not in seen_graph_files:
+            seen_graph_files.add(unit["file"])
+            graph_file_reps.append(unit)
+    if limit == 1:
+        protected: list[dict] = []
+        seen_markers: set[tuple] = set()
+        for unit in [*text_reps, *graph_file_reps, *high_graph]:
+            marker = unit["identity"]
+            if marker not in seen_markers:
+                seen_markers.add(marker)
+                protected.append(unit)
+        return [min(protected, key=_unit_sort_key)] if protected else [ordered_units[0]]
+    selected: list[dict] = []
+    selected_ids: set[tuple] = set()
+    counts: dict[str, int] = {}
+
+    def add(unit: dict, *, enforce_cap: bool) -> bool:
+        marker = unit["identity"]
+        if marker in selected_ids:
+            return True
+        if len(selected) >= limit:
+            return False
+        file_key = unit["file"]
+        if enforce_cap and counts.get(file_key, 0) >= cap:
+            return False
+        selected.append(unit)
+        selected_ids.add(marker)
+        counts[file_key] = counts.get(file_key, 0) + 1
+        return True
+
+    graph_reserve = (min(len(graph_file_reps), max(1, limit // 2))
+                     if graph_file_reps else 0)
+    text_budget = limit - graph_reserve if graph_file_reps else limit
+    for unit in text_reps[:text_budget]:
+        add(unit, enforce_cap=True)
+    rep_ids = {unit["identity"] for unit in graph_file_reps}
+    protected_graph = [
+        *graph_file_reps,
+        *[unit for unit in high_graph if unit["identity"] not in rep_ids],
+    ]
+    for unit in protected_graph:
+        if len(selected) >= limit:
+            break
+        if unit["identity"] in selected_ids:
+            continue
+        add(unit, enforce_cap=True)
+    while len(selected) < limit:
+        progressed = False
+        for unit in ordered_units:
+            if len(selected) >= limit:
+                break
+            if unit["identity"] in selected_ids:
+                continue
+            file_key = unit["file"]
+            if counts.get(file_key, 0) >= cap:
+                has_other_opportunity = any(
+                    other["identity"] not in selected_ids
+                    and other["identity"] != unit["identity"]
+                    and other["file"] != file_key
+                    and counts.get(other["file"], 0) < cap
+                    for other in ordered_units)
+                if has_other_opportunity:
+                    continue
+            if add(unit, enforce_cap=False):
+                progressed = True
+        if not progressed:
+            break
+    return selected
+
+
 def _fuse(graph: list[RetrievalCandidate], text: list[RetrievalCandidate],
           limit: int) -> tuple[list[RetrievalCandidate], dict]:
-    """RRF k=60 fusion over graph and text units, merged by normalized path.
+    """RRF k=60 fusion with bounded representative protection and diversity.
 
-    A text unit whose file already carries a graph unit is NOT emitted as a
-    separate candidate: it contributes its RRF score and text windows to the
-    graph unit (source becomes ``graph+text``).  Deterministic tie-break:
-    name asc, then path asc.
+    Graph and text units are deduplicated by exact identity (symbol_id plus
+    declaration location; normalized file/location when symbol_id is absent).
+    A text unit whose normalized file already carries graph units contributes
+    its RRF score and text windows once to each graph unit on that file and
+    is not emitted separately (source becomes ``graph+text``).  Selection is
+    deterministic: BM25-hit files get bounded representative protection,
+    high-value graph definition/declaration candidates are protected, one
+    file cannot fill protected slots while other files retain opportunities,
+    and remaining slots are filled in unified RRF order (score desc, name
+    asc, path asc, then identity keys).
     """
     units: list[dict] = []
+    graph_by_identity: dict[tuple, dict] = {}
     graph_files: set[str] = set()
     for rank, candidate in enumerate(graph, start=1):
         file_key = _norm(candidate.file)
         graph_files.add(file_key)
-        units.append({"candidate": candidate, "file": file_key, "kind": "graph",
-                      "rrf": 1.0 / (RRF_K + rank)})
-    text_by_file = {_norm(candidate.file): (rank, candidate)
-                    for rank, candidate in enumerate(text, start=1)}
+        identity = _candidate_identity(candidate, file_key)
+        existing = graph_by_identity.get(identity)
+        if existing is not None:
+            merged = list(existing["candidate"].entry_source or [])
+            for tag in candidate.entry_source or []:
+                if tag not in merged:
+                    merged.append(tag)
+            existing["candidate"].entry_source = merged
+            continue
+        unit = {"candidate": candidate, "file": file_key, "kind": "graph",
+                "rrf": 1.0 / (RRF_K + rank), "identity": identity}
+        graph_by_identity[identity] = unit
+        units.append(unit)
+    text_by_file: dict[str, tuple[int, RetrievalCandidate]] = {}
     for rank, candidate in enumerate(text, start=1):
         file_key = _norm(candidate.file)
-        if file_key in graph_files:
+        text_by_file.setdefault(file_key, (rank, candidate))
+    seen_text_files: set[str] = set()
+    for rank, candidate in enumerate(text, start=1):
+        file_key = _norm(candidate.file)
+        if file_key in graph_files or file_key in seen_text_files:
             continue
+        seen_text_files.add(file_key)
         units.append({"candidate": candidate, "file": file_key, "kind": "text",
-                      "rrf": 1.0 / (RRF_K + rank)})
-    # graph+text merge: add the text contribution to graph units on the same file
+                      "rrf": 1.0 / (RRF_K + rank),
+                      "identity": ("text", file_key)})
+    # graph+text merge: each graph unit on a text-hit file receives the text
+    # contribution once; exact duplicate graph identities were merged above.
     for unit in units:
         if unit["kind"] != "graph":
             continue
@@ -1039,10 +1219,9 @@ def _fuse(graph: list[RetrievalCandidate], text: list[RetrievalCandidate],
         if text_rank is not None:
             unit["rrf"] += 1.0 / (RRF_K + text_rank)
             unit["fused"] = text_candidate
-    units.sort(key=lambda unit: (-unit["rrf"],
-                                 (unit["candidate"].name or ""),
-                                 unit["file"]))
-    final_units = units[:limit]
+    ordered_units = sorted(units, key=_unit_sort_key)
+    selected = _select_diverse_units(ordered_units, limit)
+    final_units = sorted(selected, key=_unit_sort_key)
     only_graph = sum(1 for unit in final_units if unit["kind"] == "graph"
                      and not unit.get("fused"))
     only_text = sum(1 for unit in final_units if unit["kind"] == "text")
