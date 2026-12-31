@@ -33,7 +33,10 @@ from .storage import SQLiteStorage
 #    lambdas (local_lambda/local_scope metadata); forces a rebuild so
 #    existing graphs gain the lambda identity instead of reusing stale
 #    parser facts for unchanged files.
-PARSER_FACTS_VERSION = 9
+# 9: issue #227 — C++ lambda lexical scope / call-shape identity isolation.
+# 10: issue-pilot #218 — C++ member-call receiver_type / member_name facts
+#    (parameter and local-variable named types).
+PARSER_FACTS_VERSION = 10
 
 
 class StaleGraphError(RuntimeError):

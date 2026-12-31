@@ -137,6 +137,11 @@ class CppExtractor:
         self.callable_typedefs: set[str] = set()
         self.local_callables: set[str] = set()
         self.function_names: set[str] = set()
+        # Issue-pilot #218: lightweight receiver-type environment for member
+        # calls (`a.run(1)` with `a: A`). Only simple named parameter/local
+        # types are recorded; a missing or non-named type is simply absent,
+        # so the resolver stays fail-closed (no receiver_type fact).
+        self.type_scopes: list[dict[str, str]] = [{}]
 
     def text(self, node: Any | None) -> str:
         return "" if node is None else self.source[node.start_byte:node.end_byte].decode("utf-8", "replace")
@@ -203,6 +208,32 @@ class CppExtractor:
         if kind == "call_expression":
             self._call(node)
             return
+        if kind == "lambda_expression":
+            # #218: lambda parameters shadow outer receiver types.
+            self._walk_lambda(node)
+            return
+        if kind == "compound_statement":
+            # #218: block-local receiver types stay inside their block.
+            self.type_scopes.append({})
+            for child in node.named_children:
+                self._walk(child)
+            self.type_scopes.pop()
+            return
+        if kind == "for_range_loop":
+            # #218 review: the range-for variable is scoped to the loop.
+            self._walk_for_range(node)
+            return
+        if kind in {"if_statement", "for_statement", "while_statement",
+                    "switch_statement"}:
+            # #218 review: init/condition declarations (`if (B *a = ...)`,
+            # `for (B *a = ...; ...)`, `while (...)`, `switch (...)`) are in
+            # scope for the statement body only; pop them when it ends so a
+            # same-named outer receiver is not poisoned afterwards.
+            self.type_scopes.append({})
+            for child in node.named_children:
+                self._walk(child)
+            self.type_scopes.pop()
+            return
         for child in node.named_children:
             self._walk(child)
 
@@ -266,6 +297,10 @@ class CppExtractor:
                 # declares a callable, not a function.
                 self.local_callables.add(short_name)
             inside_function = any(item[1] in {"Function", "Method"} for item in self.scope)
+            if inside_function:
+                # #218: a local variable's simple named type (`A a;`) is the
+                # minimal receiver-type evidence for `a.run()`.
+                self._record_local_types(node)
             for child in node.named_children:
                 if child.type == "init_declarator":
                     value = child.child_by_field_name("value")
@@ -322,10 +357,16 @@ class CppExtractor:
         # the same element list realizes the design's stated semantics:
         # N+1 flat scope entries, N+1 pops.)
         self.scope.extend((*[(part, kind) for part in explicit_scope], (short_name, kind)))
+        # #218: parameter types form the receiver-type environment of the body.
+        pushed_types = node.type == "function_definition"
+        if pushed_types:
+            self.type_scopes.append(self._parameter_types(name_declarator))
         body = node.child_by_field_name("body")
         if body:
             for child in body.named_children:
                 self._walk(child)
+        if pushed_types:
+            self.type_scopes.pop()
         for _ in range(len(explicit_scope) + 1):
             self.scope.pop()
         if node.type in {"declaration", "field_declaration"}:
@@ -358,6 +399,131 @@ class CppExtractor:
             if type_name in self.callable_typedefs or self._is_function_pointer_declarator(
                     parameter.child_by_field_name("declarator")):
                 self.local_callables.add(param_name)
+
+    def _named_type_name(self, node: Any | None) -> str:
+        """Simple named type spelling (`A`, `demo::Service`) or "" (#218).
+
+        Only a direct type identifier or a qualified identifier is accepted;
+        template types, `auto`, builtin primitives and computed spellings stay
+        unknown so receiver-type evidence never guesses.
+        """
+        if node is None or node.type not in {"type_identifier", "qualified_identifier"}:
+            return ""
+        text = self.text(node).strip().replace("::", ".").lstrip(".")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", text):
+            return ""
+        return text
+
+    def _parameter_list_types(self, parameters: Any | None) -> dict[str, str]:
+        """Parameter name -> named type, or "" as an explicit shadow sentinel.
+
+        A parameter whose type is not a simple named type still shadows an
+        outer receiver of the same name; recording "" makes ``_receiver_type``
+        stop at this scope instead of searching outward (#218 review).
+        """
+        result: dict[str, str] = {}
+        if parameters is None:
+            return result
+        for parameter in parameters.named_children:
+            if parameter.type != "parameter_declaration":
+                continue
+            name = self._declarator_name(parameter.child_by_field_name("declarator"))
+            if not name:
+                continue
+            type_name = self._named_type_name(parameter.child_by_field_name("type"))
+            result[name] = type_name
+        return result
+
+    def _parameter_types(self, declarator: Any | None) -> dict[str, str]:
+        """Parameter name -> named type, for the receiver-type environment."""
+        function = self._find_function_declarator(declarator)
+        if function is None:
+            return {}
+        return self._parameter_list_types(function.child_by_field_name("parameters"))
+
+    def _find_parameter_list(self, node: Any | None) -> Any | None:
+        """The parameter_list of a function or lambda declarator (#218)."""
+        if node is None:
+            return None
+        if node.type == "parameter_list":
+            return node
+        parameters = node.child_by_field_name("parameters")
+        if parameters is not None:
+            return parameters
+        for child in node.named_children:
+            if child.type == "parameter_list":
+                return child
+        return None
+
+    def _walk_lambda(self, node: Any) -> None:
+        """Walk a lambda with its parameter types in scope (#218 review)."""
+        parameters = None
+        for child in node.named_children:
+            if child.type in {
+                "abstract_function_declarator", "function_declarator",
+                "lambda_declarator", "parameter_list",
+            }:
+                parameters = self._find_parameter_list(child)
+                if parameters is not None:
+                    break
+        self.type_scopes.append(self._parameter_list_types(parameters))
+        for child in node.named_children:
+            self._walk(child)
+        self.type_scopes.pop()
+
+    def _walk_for_range(self, node: Any) -> None:
+        """Walk a range-for with its declaration scoped to the loop (#218).
+
+        tree-sitter-cpp gives `for (T &a : range)` the type and declarator
+        directly on `for_range_loop` (not a `declaration`), so the loop
+        variable is recorded here. A non-named type records the shadow
+        sentinel ``""`` so the loop variable never falls through to an outer
+        receiver of the same spelling; the scope covers the range expression
+        and the body and is popped when the loop ends.
+        """
+        scope: dict[str, str] = {}
+        name = self._declarator_name(node.child_by_field_name("declarator"))
+        if name:
+            scope[name] = self._named_type_name(node.child_by_field_name("type"))
+        self.type_scopes.append(scope)
+        for child in node.named_children:
+            self._walk(child)
+        self.type_scopes.pop()
+
+    def _record_local_types(self, node: Any) -> None:
+        """Record local variable types; unknown/auto types shadow with "" (#218).
+
+        Any declaration shadows the same name from an enclosing scope, even
+        when its type is `auto`, a template, or unresolved: a sentinel ""
+        makes `_receiver_type` stop instead of falling through to an outer
+        variable of the same spelling.
+        """
+        type_name = self._named_type_name(node.child_by_field_name("type"))
+        for declarator in node.children_by_field_name("declarator"):
+            inner = declarator
+            if inner.type == "init_declarator":
+                inner = inner.child_by_field_name("declarator") or inner
+            name = self._declarator_name(inner)
+            if name:
+                self.type_scopes[-1][name] = type_name
+
+    def _receiver_type(self, argument: Any | None) -> str:
+        """The declared type of a member call's receiver identifier, or ""."""
+        if argument is None or argument.type != "identifier":
+            return ""
+        name = self.text(argument)
+        for scope in reversed(self.type_scopes):
+            if name in scope:
+                # "" is an explicit shadow sentinel: never search outward.
+                return scope[name]
+        return ""
+
+    def _lexical_scope(self) -> list[str]:
+        """Enclosing namespace/class names at the current walk position (#218)."""
+        entries = list(self.scope)
+        if entries and entries[-1][1] in {"Function", "Method"}:
+            entries = entries[:-1]
+        return [name for name, _kind in entries]
 
     def _emit_local_lambda(self, short_name: str, value: Any) -> None:
         """Local lambda callable identity, scoped to the enclosing function.
@@ -464,6 +630,25 @@ class CppExtractor:
                         "callee_shape": "legacy",
                         "call_shape": self._call_shape(function),
                         "call_byte": node.start_byte}
+            if function is not None and function.type == "field_expression":
+                # #218: member call receiver type, when the receiver is a
+                # simple local/parameter identifier with a named type. This
+                # is syntax-level evidence only (no type inference); absent
+                # when unknown, so the resolver stays fail-closed.
+                receiver = function.child_by_field_name("argument")
+                member = function.child_by_field_name("field")
+                receiver_type = self._receiver_type(receiver)
+                member_name = self.text(member) if member is not None else ""
+                if receiver_type and member_name:
+                    metadata["receiver_type"] = receiver_type
+                    metadata["member_name"] = member_name
+                    lexical_scope = self._lexical_scope()
+                    if lexical_scope:
+                        metadata["lexical_scope"] = lexical_scope
+            elif metadata.get("call_shape") == "qualified":
+                lexical_scope = self._lexical_scope()
+                if lexical_scope:
+                    metadata["lexical_scope"] = lexical_scope
         else:
             call_kind, callee_shape, callee_detail = self._classify_callee(function)
             metadata = {"syntax": "call_expression", "call_kind": call_kind,

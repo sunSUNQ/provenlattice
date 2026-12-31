@@ -92,7 +92,7 @@ class TestCandidatesOnlyTests(unittest.TestCase):
                  for item in by_name["possible_callers"]], ["main"])
 
     def test_call_kind_version_is_bumped(self) -> None:
-        self.assertEqual(CALL_KIND_VERSION, 9)
+        self.assertEqual(CALL_KIND_VERSION, 10)
 
 
 class TestSourceStillBindsProductionTests(unittest.TestCase):
