@@ -196,6 +196,49 @@ class TestClassificationTests(ExplorerBase):
         self.assertFalse(_is_test({"metadata": "{oops"}))
 
 
+class CountParameterCombinationTests(ExplorerBase):
+    # #217: count must combine node_kind + is_test and reject the
+    # combinations it cannot answer, never silently drop a parameter.
+    FIXTURE = {
+        "src/a.c": (
+            "int compute(int x) { return x; }\n"
+            "int main(void) { return compute(1); }\n"
+        ),
+        "tests/test_a.c": "int compute(int x) { (void)x; return 0; }\n",
+    }
+
+    def test_node_kind_and_is_test_combine(self) -> None:
+        functions = self.run_op("count", node_kind="Function")["data"]["nodes"]
+        test_functions = self.run_op(
+            "count", node_kind="Function", is_test=True)["data"]["nodes"]
+        production_functions = self.run_op(
+            "count", node_kind="Function", is_test=False)["data"]["nodes"]
+        self.assertGreater(test_functions, 0)
+        self.assertGreater(production_functions, 0)
+        self.assertEqual(test_functions + production_functions, functions)
+
+    def test_single_parameter_results_are_unchanged(self) -> None:
+        self.assertEqual(
+            self.run_op("count", is_test=True)["data"]["nodes"],
+            self.run_op("count", node_kind="Function", is_test=True)["data"]["nodes"]
+            + self.run_op("count", node_kind="File", is_test=True)["data"]["nodes"],
+        )
+        edges = self.run_op("count", edge_type="CALLS")["data"]
+        self.assertIn("edges", edges)
+        self.assertNotIn("nodes", edges)
+
+    def test_edge_type_with_is_test_is_rejected(self) -> None:
+        result = self.run_op("count", edge_type="CALLS", is_test=True)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"]["code"], "invalid_parameter")
+        self.assertIn("edge_type", result["error"]["detail"])
+
+    def test_node_kind_with_edge_type_is_rejected(self) -> None:
+        result = self.run_op("count", node_kind="Function", edge_type="CALLS")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"]["code"], "invalid_parameter")
+
+
 class DependencyIntegrationTests(ExplorerBase):
     """S1/S2-specific acceptance exercised only when their facts are present."""
 
